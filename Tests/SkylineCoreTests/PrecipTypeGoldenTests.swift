@@ -82,7 +82,7 @@ final class PrecipTypeGoldenTests: XCTestCase {
         }
         XCTAssertEqual(Self.hex(hasher.finalize()), json["classGridSha256"] as? String)
         let classes = try XCTUnwrap(Self.intMap(json["classCounts"]))
-        for (key, count) in classes { XCTAssertEqual(classCounts[Int(key)!], count, key) }
+        for (key, count) in classes { XCTAssertEqual(classCounts[Int(key)!, default: 0], count, key) }
         let samples = try XCTUnwrap(json["samples"] as? [[String: Any]])
         XCTAssertEqual(samples.count, 20)
         for sample in samples {
@@ -113,9 +113,11 @@ final class PrecipTypeGoldenTests: XCTestCase {
         XCTAssertEqual(Self.sha(px), json["outputRGBASha256"] as? String)
         var recoloured = 0
         var colours = Set<UInt32>()
-        for i in 0..<(px.count / 4) where px[i * 4 + 3] > 0 {
-            if types[i] >= 2 { recoloured += 1 }
-            let key = UInt32(px[i * 4]) << 16 | UInt32(px[i * 4 + 1]) << 8 | UInt32(px[i * 4 + 2])
+        for i in 0..<(px.count / 4) {
+            let o = i * 4
+            if px[o + 3] > 0, types[i] >= 2 { recoloured += 1 }
+            // make_golden's uniq is the set of RGBA tuples over every pixel, including transparent ones.
+            let key = UInt32(px[o]) << 24 | UInt32(px[o + 1]) << 16 | UInt32(px[o + 2]) << 8 | UInt32(px[o + 3])
             colours.insert(key)
         }
         XCTAssertEqual(recoloured, json["recoloredPixels"] as? Int)
@@ -163,7 +165,9 @@ final class PrecipTypeGoldenTests: XCTestCase {
         }
         XCTAssertEqual(produced, member.isize)
         XCTAssertNil(PrecipFlagDecoder.decode(Self.regzip(Self.withFDICT(grib)), requestedSlot: nil))
-        XCTAssertNil(PrecipFlagDecoder.decode(Self.regzip(Self.withExtraRow(grib)), requestedSlot: nil))
+        let bomb = Self.withExtraRow(grib)
+        XCTAssertNotEqual(bomb, grib)
+        XCTAssertNil(PrecipFlagDecoder.decode(Self.regzip(bomb), requestedSlot: nil))
     }
 
     /// Sets the zlib FDICT bit inside the first IDAT and repairs that chunk's CRC. IHDR stays 3500×7000.
@@ -182,11 +186,12 @@ final class PrecipTypeGoldenTests: XCTestCase {
         return bytes
     }
 
-    /// Recompresses the inflated rows plus one extra row, leaving IHDR at 3500 so the overflow probe fires.
+    /// Recompresses every IDAT, concatenated, plus one extra row, as a single chunk.
+    /// IHDR stays 3500×7000 so the overflow probe fires.
     private static func withExtraRow(_ grib: [UInt8]) -> [UInt8] {
-        var bytes = grib
-        guard let range = idatPayload(bytes), range.count > 6 else { return bytes }
-        let deflate = Array(bytes[(range.lowerBound + 2)..<(range.upperBound - 4)])
+        guard let span = idatSpan(grib), span.payload.count > 6 else { return grib }
+        let payload = span.payload
+        let deflate = Array(payload[2..<(payload.count - 4)])
         let expected = 3500 * 7001
         var rows = [UInt8](repeating: 0, count: expected + 7001)
         let n = rows.withUnsafeMutableBytes { dst in
@@ -196,8 +201,8 @@ final class PrecipTypeGoldenTests: XCTestCase {
                                           nil, COMPRESSION_ZLIB)
             }
         }
-        guard n == expected else { return bytes }
-        for i in 0..<7001 { rows[expected + i] = 0 }
+        XCTAssertEqual(n, expected)
+        guard n == expected else { return grib }
         var compressed = [UInt8](repeating: 0, count: rows.count)
         let wrote = compressed.withUnsafeMutableBytes { dst in
             rows.withUnsafeBytes { src in
@@ -206,21 +211,15 @@ final class PrecipTypeGoldenTests: XCTestCase {
                                           nil, COMPRESSION_ZLIB)
             }
         }
-        guard wrote > 0 else { return bytes }
-        var idat = [UInt8](bytes[range.lowerBound..<range.lowerBound + 2])
+        XCTAssertGreaterThan(wrote, 0)
+        guard wrote > 0 else { return grib }
+        var idat = [UInt8](payload[0..<2])
         idat.append(contentsOf: compressed.prefix(wrote))
         var adler = PrecipAdler()
         rows.withUnsafeBufferPointer { adler.update($0) }
         idat.append(contentsOf: PrecipBytes.be32(adler.finish()))
-        bytes.replaceSubrange(range, with: idat)
-        // Chunk length and CRC, then section 7 length and the GRIB total.
-        let lengthAt = range.lowerBound - 8
-        let newLen = UInt32(idat.count)
-        bytes[lengthAt] = UInt8((newLen >> 24) & 0xFF)
-        bytes[lengthAt + 1] = UInt8((newLen >> 16) & 0xFF)
-        bytes[lengthAt + 2] = UInt8((newLen >> 8) & 0xFF)
-        bytes[lengthAt + 3] = UInt8(newLen & 0xFF)
-        writeCRC(&bytes, payload: (range.lowerBound)..<(range.lowerBound + idat.count))
+        var bytes = grib
+        bytes.replaceSubrange(span.chunks, with: PrecipSynthetic.chunk("IDAT", idat))
         let sectionAt = 170
         // section 7 length includes its own header; the end marker is the last 4 bytes.
         let s7 = UInt32((bytes.count - 4) - sectionAt)
@@ -233,6 +232,36 @@ final class PrecipTypeGoldenTests: XCTestCase {
             bytes[8 + i] = UInt8((total >> shift) & 0xFF)
         }
         return bytes
+    }
+
+    /// All IDAT payloads in order, and the span from the first chunk's length field through the last chunk's CRC.
+    private static func idatSpan(_ bytes: [UInt8]) -> (chunks: Range<Int>, payload: [UInt8])? {
+        let sig: [UInt8] = [137, 80, 78, 71, 13, 10, 26, 10]
+        guard let png = indexOf(sig, in: bytes) else { return nil }
+        var i = png + 8
+        var start: Int?
+        var end = 0
+        var payload: [UInt8] = []
+        let idat = Array("IDAT".utf8)
+        let iend = Array("IEND".utf8)
+        while i + 12 <= bytes.count {
+            let length = Int(UInt32(bytes[i]) << 24 | UInt32(bytes[i + 1]) << 16 | UInt32(bytes[i + 2]) << 8 | UInt32(bytes[i + 3]))
+            let data = i + 8
+            let next = data + length + 4
+            guard length >= 0, next <= bytes.count else { return nil }
+            let name = Array(bytes[(i + 4)..<data])
+            if name == idat {
+                if start == nil { start = i }
+                end = next
+                payload.append(contentsOf: bytes[data..<(data + length)])
+            } else if start != nil {
+                break
+            }
+            if name == iend { break }
+            i = next
+        }
+        guard let start, end > start else { return nil }
+        return (start..<end, payload)
     }
 
     private static func idatPayload(_ bytes: [UInt8]) -> Range<Int>? {

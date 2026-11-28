@@ -23,16 +23,23 @@ struct IdentityInflate: PrecipRawInflating {
 /// Holds a fetch until `open()`, so a test can purge or call `fieldIfReady` mid-request.
 final class PrecipGate: @unchecked Sendable {
     private let lock = NSLock()
+    private var opened = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
     func wait() async {
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             lock.lock()
+            if opened {
+                lock.unlock()
+                cont.resume()
+                return
+            }
             waiters.append(cont)
             lock.unlock()
         }
     }
     func open() {
         lock.lock()
+        opened = true
         let pending = waiters
         waiters.removeAll()
         lock.unlock()

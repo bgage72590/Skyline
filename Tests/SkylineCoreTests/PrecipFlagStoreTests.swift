@@ -186,6 +186,12 @@ struct PrecipFlagStoreTests {
         _ = await store.resolve(slot: slot.addingTimeInterval(6 * 120))
         #expect(await store.count == 3)
     }
+
+    @Test func waitAfterOpenReturnsImmediately() async {
+        let gate = PrecipGate()
+        gate.open()
+        await gate.wait()
+    }
 }
 
 private final class Counter: @unchecked Sendable {
