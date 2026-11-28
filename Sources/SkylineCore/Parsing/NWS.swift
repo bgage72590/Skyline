@@ -10,6 +10,22 @@ public struct NWSPoint: Codable, Hashable, Sendable {
     public var timeZone: String?
     /// Gridpoint stations list (nearest first), used for forecast verification.
     public var observationStations: URL?
+    /// `forecastGridData` from `/points`. Nil on cached points saved before winter totals. The collector
+    /// fetches it; the forecast path never does.
+    public var forecastGridData: URL? = nil
+
+    public init(forecastURL: URL, forecastHourlyURL: URL, gridID: String, city: String? = nil,
+                state: String? = nil, timeZone: String? = nil, observationStations: URL? = nil,
+                forecastGridData: URL? = nil) {
+        self.forecastURL = forecastURL
+        self.forecastHourlyURL = forecastHourlyURL
+        self.gridID = gridID
+        self.city = city
+        self.state = state
+        self.timeZone = timeZone
+        self.observationStations = observationStations
+        self.forecastGridData = forecastGridData
+    }
 
     struct Raw: Decodable {
         struct Props: Decodable {
@@ -18,6 +34,7 @@ public struct NWSPoint: Codable, Hashable, Sendable {
             var gridId: String
             var timeZone: String?
             var observationStations: URL?
+            var forecastGridData: URL?
             var relativeLocation: RelLoc?
         }
         struct RelLoc: Decodable {
@@ -31,7 +48,36 @@ public struct NWSPoint: Codable, Hashable, Sendable {
         let p = try JSONDecoder().decode(Raw.self, from: data).properties
         return NWSPoint(forecastURL: p.forecast, forecastHourlyURL: p.forecastHourly, gridID: p.gridId,
                         city: p.relativeLocation?.properties.city, state: p.relativeLocation?.properties.state,
-                        timeZone: p.timeZone, observationStations: p.observationStations)
+                        timeZone: p.timeZone, observationStations: p.observationStations,
+                        forecastGridData: p.forecastGridData)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case forecastURL, forecastHourlyURL, gridID, city, state, timeZone, observationStations, forecastGridData
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        forecastURL = try c.decode(URL.self, forKey: .forecastURL)
+        forecastHourlyURL = try c.decode(URL.self, forKey: .forecastHourlyURL)
+        gridID = try c.decode(String.self, forKey: .gridID)
+        city = try c.decodeIfPresent(String.self, forKey: .city)
+        state = try c.decodeIfPresent(String.self, forKey: .state)
+        timeZone = try c.decodeIfPresent(String.self, forKey: .timeZone)
+        observationStations = try c.decodeIfPresent(URL.self, forKey: .observationStations)
+        forecastGridData = try c.decodeIfPresent(URL.self, forKey: .forecastGridData)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(forecastURL, forKey: .forecastURL)
+        try c.encode(forecastHourlyURL, forKey: .forecastHourlyURL)
+        try c.encode(gridID, forKey: .gridID)
+        try c.encode(city, forKey: .city)
+        try c.encode(state, forKey: .state)
+        try c.encode(timeZone, forKey: .timeZone)
+        try c.encode(observationStations, forKey: .observationStations)
+        if let forecastGridData { try c.encode(forecastGridData, forKey: .forecastGridData) }
     }
 }
 

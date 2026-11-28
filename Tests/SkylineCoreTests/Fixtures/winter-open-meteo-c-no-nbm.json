@@ -1,0 +1,20 @@
+{
+  "latitude": 64.84,
+  "longitude": -147.72,
+  "timezone": "America/Anchorage",
+  "utc_offset_seconds": -32400,
+  "hourly": {
+    "time": [1765684800, 1765688400],
+    "snowfall_gfs_seamless": [1.2, 1.0],
+    "snowfall_icon_seamless": [0.8, 1.0],
+    "temperature_850hPa_gfs_seamless": [-15.0, -15.0],
+    "temperature_700hPa_gfs_seamless": [-20.0, -20.0],
+    "temperature_500hPa_gfs_seamless": [-35.0, -35.0],
+    "temperature_850hPa_icon_seamless": [-15.0, -15.0],
+    "temperature_700hPa_icon_seamless": [-20.0, -20.0],
+    "temperature_500hPa_icon_seamless": [-35.0, -35.0],
+    "temperature_850hPa_ecmwf_ifs025": [-15.0, -15.0],
+    "temperature_700hPa_ecmwf_ifs025": [-20.0, -20.0],
+    "temperature_500hPa_ecmwf_ifs025": [-35.0, -35.0]
+  }
+}

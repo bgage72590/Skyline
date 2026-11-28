@@ -135,8 +135,11 @@ public struct DailyForecast: Codable, Hashable, Identifiable, Sendable {
     public var highSpread: Double?
     /// Per-source highs/lows that went into the blend.
     public var sources: [SourceReading] = []
-    /// Blended snowfall for the day (cm of snow). T13.
+    /// Blended snowfall for the day (cm of snow). T13. Replaced by the NBM/Kuchera mix when that total is applied.
     public var snowfallSum: Double?
+    /// The legacy 7:1 total that `snowfallSum` replaced. Omitted from JSON when nil, so a totals-off
+    /// report encodes the same daily bytes as before (A17).
+    public var legacySnowfallSum: Double? = nil
 
     public var id: Date { date }
     /// Worth showing a snow total (≥ 0.5 cm, about 0.2 in).
@@ -153,6 +156,54 @@ public struct DailyForecast: Codable, Hashable, Identifiable, Sendable {
         self.sunrise = sunrise; self.sunset = sunset; self.uvIndexMax = uvIndexMax
         self.windSpeedMax = windSpeedMax; self.windGustMax = windGustMax
         self.windDirectionDominant = windDirectionDominant; self.summary = summary; self.highSpread = highSpread
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case date, weatherCode, high, low, precipitationProbability, precipitationSum
+        case sunrise, sunset, uvIndexMax, windSpeedMax, windGustMax, windDirectionDominant
+        case summary, highSpread, sources, snowfallSum, legacySnowfallSum
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        date = try c.decode(Date.self, forKey: .date)
+        weatherCode = try c.decode(Int.self, forKey: .weatherCode)
+        high = try c.decode(Double.self, forKey: .high)
+        low = try c.decode(Double.self, forKey: .low)
+        precipitationProbability = try c.decodeIfPresent(Double.self, forKey: .precipitationProbability)
+        precipitationSum = try c.decodeIfPresent(Double.self, forKey: .precipitationSum)
+        sunrise = try c.decodeIfPresent(Date.self, forKey: .sunrise)
+        sunset = try c.decodeIfPresent(Date.self, forKey: .sunset)
+        uvIndexMax = try c.decodeIfPresent(Double.self, forKey: .uvIndexMax)
+        windSpeedMax = try c.decodeIfPresent(Double.self, forKey: .windSpeedMax)
+        windGustMax = try c.decodeIfPresent(Double.self, forKey: .windGustMax)
+        windDirectionDominant = try c.decodeIfPresent(Double.self, forKey: .windDirectionDominant)
+        summary = try c.decodeIfPresent(String.self, forKey: .summary)
+        highSpread = try c.decodeIfPresent(Double.self, forKey: .highSpread)
+        sources = try c.decodeIfPresent([SourceReading].self, forKey: .sources) ?? []
+        snowfallSum = try c.decodeIfPresent(Double.self, forKey: .snowfallSum)
+        legacySnowfallSum = try c.decodeIfPresent(Double.self, forKey: .legacySnowfallSum)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(date, forKey: .date)
+        try c.encode(weatherCode, forKey: .weatherCode)
+        try c.encode(high, forKey: .high)
+        try c.encode(low, forKey: .low)
+        try c.encodeIfPresent(precipitationProbability, forKey: .precipitationProbability)
+        try c.encodeIfPresent(precipitationSum, forKey: .precipitationSum)
+        try c.encodeIfPresent(sunrise, forKey: .sunrise)
+        try c.encodeIfPresent(sunset, forKey: .sunset)
+        try c.encodeIfPresent(uvIndexMax, forKey: .uvIndexMax)
+        try c.encodeIfPresent(windSpeedMax, forKey: .windSpeedMax)
+        try c.encodeIfPresent(windGustMax, forKey: .windGustMax)
+        try c.encodeIfPresent(windDirectionDominant, forKey: .windDirectionDominant)
+        try c.encodeIfPresent(summary, forKey: .summary)
+        try c.encodeIfPresent(highSpread, forKey: .highSpread)
+        try c.encode(sources, forKey: .sources)
+        try c.encodeIfPresent(snowfallSum, forKey: .snowfallSum)
+        try c.encodeIfPresent(legacySnowfallSum, forKey: .legacySnowfallSum)
     }
 
     /// Hours of `hourly` that fall on this day in `timeZone`.

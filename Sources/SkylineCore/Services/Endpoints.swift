@@ -117,7 +117,47 @@ public enum Endpoints {
 
     // MARK: Accuracy PR 1 (measurement only)
 
+    /// Request C: pressure-level temperatures plus model snowfall. NBM is added only inside the lower 48.
+    /// The column names stay dynamic; NBM is not a `ForecastModel` case.
+    public static func openMeteoWinter(_ c: Coordinate, inCONUS: Bool) -> URL {
+        var u = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
+        let models = inCONUS
+            ? "gfs_seamless,icon_seamless,ecmwf_ifs025,ncep_nbm_conus"
+            : "gfs_seamless,icon_seamless,ecmwf_ifs025"
+        u.queryItems = [
+            .init(name: "latitude", value: String(format: "%.4f", c.latitude)),
+            .init(name: "longitude", value: String(format: "%.4f", c.longitude)),
+            .init(name: "hourly", value: "snowfall,temperature_850hPa,temperature_700hPa,temperature_500hPa"),
+            .init(name: "models", value: models),
+            .init(name: "timezone", value: "auto"),
+            .init(name: "timeformat", value: "unixtime"),
+            .init(name: "forecast_days", value: "5"),
+        ]
+        return u.url!
+    }
+
+    /// One local day of IEM daily climate. `station` is the id IEM expects (BDR, or PAFA for Alaska).
+    public static func iemDaily(station: String, network: String, date: String) -> URL? {
+        guard date.count == 10, station.allSatisfy({ $0.isLetter || $0.isNumber }), network.allSatisfy({ $0.isLetter || $0 == "_" }) else { return nil }
+        var u = URLComponents(string: "https://mesonet.agron.iastate.edu/api/1/daily.json")!
+        u.queryItems = [
+            .init(name: "station", value: station),
+            .init(name: "network", value: network),
+            .init(name: "date", value: date),
+        ]
+        return u.url
+    }
+
+    /// Station metadata used to find the `_ASOS` network. Cached by the collector per station.
+    public static func iemStation(_ id: String) -> URL? {
+        guard id.allSatisfy({ $0.isLetter || $0.isNumber }), !id.isEmpty else { return nil }
+        var u = URLComponents(string: "https://mesonet.agron.iastate.edu/api/1/stations")!
+        u.queryItems = [.init(name: "station", value: id)]
+        return u.url
+    }
+
     /// Batched METARs from aviationweather.gov. `ids` is a comma-separated ICAO list (≤ 400).
+    /// Winter observations call this with `hours: 36`.
     public static func awcMetar(ids: [String], hours: Double = 3) -> URL {
         var u = URLComponents(string: "https://aviationweather.gov/api/data/metar")!
         u.queryItems = [

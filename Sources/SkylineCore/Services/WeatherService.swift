@@ -10,6 +10,8 @@ public actor WeatherService {
     /// Cache lifetimes. Forecast data only changes when models run, so ~10 min is plenty.
     public enum TTL {
         public static let forecast: TimeInterval = 10 * 60
+        /// Fresh lifetime of request C. A copy younger than `WinterConstants.staleMax` may still fill a total.
+        public static let winterRequestC: TimeInterval = WinterConstants.cacheTTL
         /// Background cities (not viewed / menu-bar / notify): longer OM + AQ cache. Single constant
         /// for AQ background TTL, background stale (+15 min), RefreshPlanner, tests and QA (Decision 2: 3 h).
         public static let background: TimeInterval = 10_800
@@ -130,19 +132,31 @@ public actor WeatherService {
     public nonisolated let verifier: ForecastVerifier?
     /// Recent daily-forecast snapshots for "why the forecast changed" (nil = none kept; used by tests).
     public nonisolated let history: ForecastHistory?
+    private let winterSettings: WinterSettings
+    /// Last meteorological gate, not the QA override (A7).
+    private var winterGateMemory: [String: Bool] = [:]
+    private var winterCTasks: [String: Task<Void, Never>] = [:]
+    private var winterCReady: [String: Fetched] = [:]
+    private var winterCollectTask: Task<Void, Never>?
+    /// Test seam. Forces the shown total to stay on the legacy blend even when request C is ready.
+    var testForceWinterGateClosed = false
+    /// Test seam. Lets a suite pretend the previous refresh already opened the gate, so C starts up front.
+    var testAssumeLastWinterGate = false
 
     public init(client: HTTPClient = URLSessionHTTPClient(),
                 cache: ResponseCache = ResponseCache(directory: ResponseCache.defaultDirectory()),
                 verifier: ForecastVerifier? = nil,
                 history: ForecastHistory? = nil,
                 persistQuotaMarker: Bool = true,
-                now: @escaping @Sendable () -> Date = { Date() }) {
+                now: @escaping @Sendable () -> Date = { Date() },
+                winterSettings: WinterSettings? = nil) {
         self.client = client
         self.cache = cache
         self.verifier = verifier
         self.history = history
         self.persistQuotaMarker = persistQuotaMarker
         self.now = now
+        self.winterSettings = winterSettings ?? WinterSettings()
     }
 
     // MARK: Public API
@@ -389,6 +403,15 @@ public actor WeatherService {
         // Decision 2 L: background (non-force) may send B-only while A < blendMaxAge.
         // Issuance-due background loads pass lightOverride = false so A+B runs and can record.
         let lightBackground = lightOverride ?? (role == .background && !force)
+        let winterKey = VerificationKey.key(for: location)
+        if winterSettings.totalsEnabled {
+            let cURL = Endpoints.openMeteoWinter(coord, inCONUS: location.isInCONUS)
+            let remembered = winterGateMemory[winterKey] == true || testAssumeLastWinterGate
+            let cached = await cache.entry(cURL.absoluteString, maxAge: WinterConstants.staleMax) != nil
+            if remembered || cached || winterSettings.gateOverride {
+                startWinterC(cURL)
+            }
+        }
 
         async let omPairFetch: Result<OpenMeteoPairResult, Error> = {
             do {
@@ -484,6 +507,38 @@ public actor WeatherService {
                 }
             }
         }
+        let totalsOn = winterSettings.totalsEnabled
+        let gateMet = WinterTotals.gate(openMeteo: om, now: issuedNow)
+        if totalsOn { winterGateMemory[key] = gateMet }
+        let winterOverride = winterSettings.gateOverride
+        let winterGate = totalsOn && (gateMet || winterOverride) && !testForceWinterGateClosed
+        let winterURL = Endpoints.openMeteoWinter(coord, inCONUS: location.isInCONUS)
+        var winterReady: Fetched?
+        if winterGate {
+            if let held = winterCReady[winterURL.absoluteString],
+               issuedNow.timeIntervalSince(held.storedAt) <= WinterConstants.staleMax {
+                winterReady = held
+            } else if let entry = await cache.entry(winterURL.absoluteString, maxAge: WinterConstants.staleMax) {
+                let age = issuedNow.timeIntervalSince(entry.storedAt)
+                winterReady = Fetched(data: entry.data, storedAt: entry.storedAt,
+                                      isFallback: age > WinterConstants.cacheTTL)
+            }
+            let fresh = winterReady.map { issuedNow.timeIntervalSince($0.storedAt) <= WinterConstants.cacheTTL } ?? false
+            if !fresh && winterCTasks[winterURL.absoluteString] == nil {
+                startWinterC(winterURL)
+            }
+        }
+        let winterOutcomes: [String: WinterDayOutcome]
+        if winterGate, let data = winterReady?.data, let parsed = OpenMeteoWinter.parse(data) {
+            let winterHours = WinterTotals.hours(from: parsed, blendHourly: hourly, inCONUS: location.isInCONUS)
+            winterOutcomes = WinterTotals.daily(hours: winterHours, timeZone: tz, factory: winterSettings.factory)
+        } else {
+            winterOutcomes = [:]
+        }
+        let winterApplied = WinterTotals.apply(daily: daily, outcomes: winterOutcomes, timeZone: tz,
+                                               issued: issuedNow, gate: winterGate, factory: winterSettings.factory)
+        daily = winterApplied.daily
+        let winterCandidates = winterApplied.candidates
         // The headline temperature is the blend (models + NWS) at the current time, not one model's value.
         // "Feels like" keeps its offset from the air temperature. Sees corrected hourly (B8).
         if let blended = ForecastBlender.temperature(at: current.time, hourly: hourly) {
@@ -524,6 +579,23 @@ public actor WeatherService {
             let measureIsUS = location.isLikelyInNWSCoverage
             let measureElev = om.elevation
             let omForVerify = om
+            if winterSettings.scorecardEnabled {
+                let gridURL = nws?.point.forecastGridData.flatMap { url -> URL? in
+                    url.host == "api.weather.gov" ? url : nil
+                }
+                let snapshot = WinterSnapshot(key: key, timeZoneIdentifier: tz.identifier, issuedAt: issuedNow,
+                                              gate: gateMet, qa: winterOverride, coordinate: coord,
+                                              forecastGridData: gridURL,
+                                              isUSA: AppliedTemperatureWeightStore.isUSALocationKey(key),
+                                              measurementEnabled: true, days: winterCandidates,
+                                              modelKinds: WinterTotals.modelKindString(hourly: hourly, issued: issuedNow))
+                let collector = verifier.winter
+                winterCollectTask = Task.detached(priority: .utility) {
+                    await collector.collect(snapshot) { locationKey in
+                        await verifier.winterStationIfLoaded(for: locationKey)
+                    }
+                }
+            }
             Task.detached(priority: .utility) {
                 if issuanceOK, await verifier.wantsIssuance(key) {
                     let records = ForecastSampler.records(location: key, issued: issued, openMeteo: omForVerify,
@@ -1074,7 +1146,8 @@ public actor WeatherService {
     /// The result carries the data's real download time, so a cached copy is never passed off as new.
     func fetchEntry(_ url: URL, ttl: TimeInterval, force: Bool = false, headers: [String: String] = [:],
                     maxStale: TimeInterval = .infinity, priority: FetchPriority = .background,
-                    allowNetwork: Bool? = nil) async throws -> Fetched {
+                    allowNetwork: Bool? = nil, joinOpenMeteoQueue: Bool = true,
+                    allowDailyLimitProbe: Bool = true) async throws -> Fetched {
         let key = url.absoluteString
         let host = (url.host ?? "").lowercased()
         let isQuotaHost = OpenMeteoQuota.exactHosts.contains(host)
@@ -1100,7 +1173,7 @@ public actor WeatherService {
 
         // Daily-limited quota host: prefer stale; only probe when due (AQ never probes).
         if isQuotaHost, isDailyLimited(host: host) {
-            let canProbe = host == OpenMeteoQuota.forecastHost
+            let canProbe = allowDailyLimitProbe && host == OpenMeteoQuota.forecastHost
                 && mayProbeDailyLimit(host: host, force: force, allowNetwork: allowNetwork)
             if !canProbe {
                 if let stale = await cache.entry(key, maxAge: maxStale) {
@@ -1139,7 +1212,7 @@ public actor WeatherService {
                     throw HTTPError.backingOff(host: host, until: until)
                 }
                 if isQuotaHost, isDailyLimited(host: host),
-                   host == OpenMeteoQuota.airQualityHost
+                   !allowDailyLimitProbe || host == OpenMeteoQuota.airQualityHost
                     || !mayProbeDailyLimit(host: host, force: force, allowNetwork: allowNetwork) {
                     throw HTTPError.dailyLimit(host: host)
                 }
@@ -1184,6 +1257,7 @@ public actor WeatherService {
         // whatever a background GET for the same key had registered (deferred #5 note).
         func turnPriority() -> FetchPriority { force ? priority : (inFlightPriority[key] ?? priority) }
         func attempt() async throws -> Fetched {
+            if !joinOpenMeteoQueue { return try await network() }
             do {
                 return try await withOpenMeteoTurn(host, priority: turnPriority(), key: key, network)
             } catch let error as HTTPError {
@@ -1242,6 +1316,41 @@ public actor WeatherService {
     private func promote(_ key: String) {
         inFlightPriority[key] = .interactive
         for i in openMeteoWaiters.indices where openMeteoWaiters[i].key == key { openMeteoWaiters[i].priority = .interactive }
+    }
+
+    /// Request C. Not awaited by the forecast. An 8 s cap lives inside this task; the report returns with the
+    /// legacy total when C has not landed yet (A1). C does not take the Open-Meteo turn and does not probe a
+    /// daily limit (A2).
+    private func startWinterC(_ url: URL) {
+        let key = url.absoluteString
+        if winterCTasks[key] != nil { return }
+        winterCTasks[key] = Task { await self.runWinterC(url) }
+    }
+
+    private func runWinterC(_ url: URL) async {
+        let key = url.absoluteString
+        defer { winterCTasks[key] = nil }
+        let fetched: Fetched? = await withTaskGroup(of: Fetched?.self) { group in
+            group.addTask {
+                try? await self.fetchEntry(url, ttl: WinterConstants.cacheTTL, force: false,
+                                           maxStale: WinterConstants.staleMax, priority: .background,
+                                           joinOpenMeteoQueue: false, allowDailyLimitProbe: false)
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(WinterConstants.requestCTimeout * 1_000_000_000))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first ?? nil
+        }
+        if let fetched { winterCReady[key] = fetched }
+    }
+
+    /// Tests that need C or the collector to finish. The hung-C test must not call this.
+    func waitForWinterBackgroundForTesting() async {
+        for task in winterCTasks.values { await task.value }
+        await winterCollectTask?.value
     }
 
     /// Test seam: how many GETs are queued for the Open-Meteo lock (ordering tests wait on this, not sleeps).

@@ -1,0 +1,25 @@
+{
+ "timeZone": "America/New_York",
+ "snowfallCmByLocalDay": {
+  "2026-01-24": 4.233333333333333,
+  "2026-01-25": 35.98333333333334,
+  "2026-01-26": 0.4233333333333333
+ },
+ "iceMmByLocalDay": {
+  "2026-01-25": 2.54
+ },
+ "qpfMmByLocalDay": {
+  "2026-01-24": 5.0,
+  "2026-01-25": 26.0
+ },
+ "hourlyTypeSamples": {
+  "2026-01-25T01:00:00+00:00": "snow",
+  "2026-01-25T07:00:00+00:00": "snow",
+  "2026-01-25T10:00:00+00:00": "mix",
+  "2026-01-25T12:30:00+00:00": "freezing",
+  "2026-01-25T14:30:00+00:00": "sleet",
+  "2026-01-25T16:30:00+00:00": "snow",
+  "2026-01-25T19:00:00+00:00": "none"
+ },
+ "note": "snowfallAmount value is mm of snow depth per validTime interval (NWS grids carry mm for snowfall: 1 mm = 0.1 cm). Each interval is spread over local days by time overlap."
+}

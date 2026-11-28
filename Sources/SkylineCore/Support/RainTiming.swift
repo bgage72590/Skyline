@@ -128,7 +128,7 @@ public enum HourlyDisplay {
         popText(probability: day.precipitationProbability, isPrecipitationIcon: day.condition.isPrecipitation)
     }
 
-    /// Caption under a daily icon. Snow depth only for a snow icon with at least 0.5 cm; every other
+    /// Caption under a daily icon. Snowfall total only for a snow icon with at least 0.5 cm; every other
     /// icon uses `popText` (a missing probability stays blank, including when models still have snow).
     public static func dailyCaption(weatherCode: Int, snowfallSum: Double?, precipitationProbability: Double?,
                                      units: DisplayUnits) -> DailyPrecipCaption? {
