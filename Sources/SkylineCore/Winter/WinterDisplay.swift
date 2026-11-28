@@ -246,7 +246,7 @@ public enum WinterDisplay {
         let ice = iceMm.map { $0 >= tuning.iceMinMm } ?? false
         let snowCounted = (counts[.snow] ?? 0) > 0
         let kind: WinterDayKind?
-        if meets(.freezing, oneHour: ice) && ice {
+        if meets(.freezing, oneHour: ice) {
             kind = .freezingRain
         } else if meets(.sleet) {
             kind = .sleet

@@ -340,6 +340,22 @@ final class WinterDisplayTests: XCTestCase {
         XCTAssertTrue(dust.includesSnow)
     }
 
+    func testFreezingWithNoIceStaysFreezingRain() {
+        XCTAssertEqual(kind([.freezing: 6], ice: nil), .freezingRain)
+        XCTAssertEqual(WinterDisplay.conditionLabel(weatherCode: 66, winter: display(.freezingRain, ice: nil), analysed: true), "Freezing Rain")
+    }
+
+    func testFreezingPlusSnowWithNoIceShowsNoSnowCaption() {
+        let classified = WinterDisplay.dayKind(counts: [.freezing: 6, .snow: 3], iceMm: nil)
+        XCTAssertEqual(classified.kind, .freezingRain)
+        let winter = WinterDayDisplay(kind: .freezingRain, iceMm: nil, wetHours: classified.wetHours,
+                                     includesSnow: classified.includesSnow, iceFromNow: false)
+        let caption = HourlyDisplay.dailyCaption(weatherCode: 66, snowfallSum: 7.62, precipitationProbability: 40,
+                                                 units: imperial, winter: winter)
+        XCTAssertEqual(caption, .mix("3 in mix"))
+        if case .snow = caption { XCTFail("snow caption") }
+    }
+
     func testShortForecastPhrasesAndOrder() {
         let phrases: [(String, PrecipKind)] = [
             ("Freezing Rain", .freezing), ("Freezing Drizzle", .freezing), ("Light Freezing Rain", .freezing),
@@ -393,7 +409,7 @@ final class WinterDisplayTests: XCTestCase {
         let noIce = WinterDisplay.assemble(daily: daily, hourly: [bare], candidates: [], nwsHourly: [],
                                            overlay: nil, timeZone: ny).daily[0]
         XCTAssertTrue(noIce.winterAnalysed == true)
-        XCTAssertNil(noIce.winter)
+        XCTAssertEqual(noIce.winter?.kind, .freezingRain)
         let empty = WinterDisplay.assemble(daily: daily, hourly: [], candidates: [], nwsHourly: [],
                                            overlay: nil, timeZone: ny).daily[0]
         XCTAssertNil(empty.winterAnalysed)
@@ -481,7 +497,8 @@ final class WinterDisplayTests: XCTestCase {
                                         iceMmByDay: ["2026-01-16": 0.1], kinds: "z", iceFromNowDay: "2026-01-16")
         let daily = WinterDisplay.assemble(daily: [day("2026-01-16", snow: 0, code: 66)], hourly: [hour],
                                            candidates: [], nwsHourly: [], overlay: overlay, timeZone: ny).daily[0]
-        XCTAssertNil(daily.winter)
+        XCTAssertNil(daily.winter?.iceMm)
+        XCTAssertEqual(daily.winter?.kind, .freezingRain)
         XCTAssertTrue(daily.winterAnalysed == true)
     }
 
