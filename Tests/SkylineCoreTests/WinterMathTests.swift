@@ -403,6 +403,28 @@ final class WinterTotalsTests: XCTestCase {
         XCTAssertTrue(report.text.contains("type nws n=1"))
     }
 
+    func testTypeHoursSkipQARows() {
+        let issued = Date(timeIntervalSince1970: 1_769_450_400)
+        let end = WinterTotals.nextHourEnding(issued)
+        let stamp = String(Int(end.timeIntervalSince1970))
+        let hour = Int(issued.timeIntervalSince1970 / 3600)
+        let qa = WinterHourlyRow(key: "qa", hour: hour, issuedAt: issued,
+                                model: "s" + String(repeating: "n", count: 47),
+                                nws: "z" + String(repeating: "n", count: 47), qa: true)
+        let live = WinterHourlyRow(key: "live", hour: hour, issuedAt: issued,
+                                  model: "r" + String(repeating: "n", count: 47),
+                                  nws: "r" + String(repeating: "n", count: 47), qa: false)
+        let obs = [
+            WinterObsHourlyRow(key: "qa", issuedAt: issued, hours: [stamp: "s"]),
+            WinterObsHourlyRow(key: "live", issuedAt: issued, hours: [stamp: "r"]),
+        ]
+        let report = WinterScorer.report(samples: [], types: WinterScorer.typeHours(forecasts: [qa, live], observations: obs))
+        XCTAssertNil(report.typeModel["0-6:ss"])
+        XCTAssertNil(report.typeNWS["0-6:zs"])
+        XCTAssertEqual(report.typeModel["0-6:rr"], 1)
+        XCTAssertEqual(report.typeNWS["0-6:rr"], 1)
+    }
+
     func testRequestCParserKeepsNBMNullProfilesOutOfTheColumn() throws {
         let withNBM = try XCTUnwrap(OpenMeteoWinter.parse(Fixture.data("winter-open-meteo-c-nbm")))
         XCTAssertTrue(withNBM.hasNBM)

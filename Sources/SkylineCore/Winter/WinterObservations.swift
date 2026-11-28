@@ -75,6 +75,14 @@ public enum WinterObservations {
         return .retry
     }
 
+    /// The fetch window closes at the start of local day D+5. Older days are not requested.
+    public static func withinObservationHorizon(day: String, timeZone: TimeZone, now: Date,
+                                               factory: WinterCalendarFactory = WinterCalendarFactory()) -> Bool {
+        guard let start = WinterDates.startOfDay(day, timeZone: timeZone, factory: factory) else { return false }
+        guard let limit = factory.locationCalendar(timeZone).date(byAdding: .day, value: 5, to: start) else { return false }
+        return now < limit
+    }
+
     /// Present weather in `rawOb`, stopping at RMK. `VC*` and `RE*` are ignored. NSW is explicit none.
     /// Nil only when the string has no observation body.
     public static func precipKind(rawOb: String) -> PrecipKind? {

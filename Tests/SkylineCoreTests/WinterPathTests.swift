@@ -516,6 +516,93 @@ final class WinterForecastPathTests: XCTestCase {
         XCTAssertEqual(client.urls.filter { $0.host == "api.weather.gov" }.count, 1)
     }
 
+    func testEmptyOrUnparseableIEMFinalizesAndStaysBounded() async throws {
+        let ny = TimeZone(identifier: "America/New_York")!
+        let clock = TestClock(WinterDates.startOfDay("2026-01-23", timeZone: ny)!.addingTimeInterval(15 * 3600))
+        let client = RecordingHTTPClient { url in
+            let s = url.absoluteString
+            if s.contains("stations") { return Data(#"{"data":[{"network":"NY_ASOS"}]}"#.utf8) }
+            if s.contains("date=2026-01-19") { return Data(#"{"data":[]}"#.utf8) }
+            if s.contains("date=2026-01-20") { return Data("not-json".utf8) }
+            return Data(#"{"data":[{"snow":1.0,"precip":0.2}]}"#.utf8)
+        }
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let collector = WinterCollector(directory: dir, client: client, now: { clock.now })
+        let key = "40.7100,-74.0100"
+        func seed(_ day: String) async {
+            let row = WinterDailyRow(key: key, day: day, lead: 0, issuedAt: clock.now, hoursElapsed: 1, qa: false,
+                                    old7: 1, nbm: nil, kuchera: nil, kucheraSfc: nil, mix: nil, shown: 1,
+                                    nws: nil, nwsQpfMm: nil, nwsIceMm: nil, validHours: 24, applied: false)
+            await collector.store.upsertDaily(row, expectedGeneration: collector.store.generation.current())
+        }
+        await seed("2026-01-01")
+        await seed("2026-01-19")
+        await seed("2026-01-20")
+        func snapshot() -> WinterSnapshot {
+            let today = WinterDates.dayString(clock.now, timeZone: ny)
+            let day = WinterDayCandidate(day: today, lead: 0, old7: nil, nbm: nil, kuchera: nil, kucheraSfc: nil,
+                                        mix: nil, shown: nil, validHours: nil, applied: false)
+            return WinterSnapshot(key: key, timeZoneIdentifier: "America/New_York", issuedAt: clock.now,
+                                 gate: false, qa: false, coordinate: Coordinate(latitude: 40.71, longitude: -74.01),
+                                 forecastGridData: nil, isUSA: true, measurementEnabled: true, days: [day],
+                                 modelKinds: String(repeating: "n", count: 48))
+        }
+        await collector.collect(snapshot()) { _ in WinterStationRef(id: "KBDR") }
+        let obs = await collector.store.obsDailyRows()
+        for day in ["2026-01-19", "2026-01-20"] {
+            let row = try XCTUnwrap(obs.first { $0.day == day })
+            XCTAssertNil(row.snowIn)
+            XCTAssertTrue(row.final)
+        }
+        XCTAssertFalse(obs.contains { $0.day == "2026-01-01" })
+        XCTAssertFalse(client.urls.contains { $0.absoluteString.contains("date=2026-01-01") })
+        let firstDaily = client.urls.filter { $0.absoluteString.contains("daily.json") }.count
+        XCTAssertEqual(firstDaily, 4)
+        for _ in 0..<48 {
+            clock.now = clock.now.addingTimeInterval(3600)
+            await collector.collect(snapshot()) { _ in WinterStationRef(id: "KBDR") }
+        }
+        let daily = client.urls.filter { $0.absoluteString.contains("daily.json") }
+        XCTAssertLessThanOrEqual(daily.count, 12)
+        let again19 = daily.filter { $0.absoluteString.contains("date=2026-01-19") }.count
+        let again20 = daily.filter { $0.absoluteString.contains("date=2026-01-20") }.count
+        XCTAssertEqual(again19, 2)
+        XCTAssertEqual(again20, 2)
+        XCTAssertFalse(daily.contains { $0.absoluteString.contains("date=2026-01-01") })
+    }
+
+    func testIceSamplesSkipQARows() async throws {
+        let ny = TimeZone(identifier: "America/New_York")!
+        let issued = WinterDates.startOfDay("2026-01-23", timeZone: ny)!
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let collector = WinterCollector(directory: dir, client: RecordingHTTPClient { _ in Data("[]".utf8) }, now: { issued })
+        let key = "40.7100,-74.0100"
+        func daily(day: String, qa: Bool) -> WinterDailyRow {
+            WinterDailyRow(key: key, day: day, lead: 0, issuedAt: issued, hoursElapsed: 1, qa: qa,
+                          old7: 1, nbm: nil, kuchera: nil, kucheraSfc: nil, mix: nil, shown: 1,
+                          nws: nil, nwsQpfMm: nil, nwsIceMm: 4, validHours: 24, applied: false)
+        }
+        await collector.store.upsertDaily(daily(day: "2026-01-20", qa: true),
+                                         expectedGeneration: collector.store.generation.current())
+        await collector.store.upsertDaily(daily(day: "2026-01-21", qa: false),
+                                         expectedGeneration: collector.store.generation.current())
+        let live = WinterDates.startOfDay("2026-01-21", timeZone: ny)!.addingTimeInterval(18 * 3600)
+        await collector.store.mergeObsHourly(key: key, issuedAt: issued,
+                                             hours: [String(Int(live.timeIntervalSince1970)): "z"],
+                                             expectedGeneration: collector.store.generation.current())
+        let day = WinterDayCandidate(day: "2026-01-23", lead: 0, old7: nil, nbm: nil, kuchera: nil, kucheraSfc: nil,
+                                    mix: nil, shown: nil, validHours: nil, applied: false)
+        let snapshot = WinterSnapshot(key: key, timeZoneIdentifier: "America/New_York", issuedAt: issued,
+                                     gate: false, qa: false, coordinate: Coordinate(latitude: 40.71, longitude: -74.01),
+                                     forecastGridData: nil, isUSA: true, measurementEnabled: true, days: [day],
+                                     modelKinds: String(repeating: "n", count: 48))
+        await collector.collect(snapshot) { _ in nil }
+        let text = try String(contentsOf: dir.appendingPathComponent(WinterFiles.scorecardText), encoding: .utf8)
+        XCTAssertTrue(text.contains("ice hit=1 miss=0 fa=0"))
+    }
+
     func testUSStationUsesNWSIdAndEmptyIEMTriesTheNextId() async throws {
         let dir = tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

@@ -188,6 +188,9 @@ public actor WinterStore {
         return days.filter { day in
             let when = WinterObservations.timing(day: day, timeZone: timeZone, now: now, factory: factory)
             if when == .tooSoon { return false }
+            if !WinterObservations.withinObservationHorizon(day: day, timeZone: timeZone, now: now, factory: factory) {
+                return false
+            }
             if let existing = obsDaily["\(key)|\(day)"], existing.final { return false }
             return true
         }.sorted()

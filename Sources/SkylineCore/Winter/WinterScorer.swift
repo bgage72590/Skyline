@@ -232,7 +232,7 @@ public enum WinterScorer {
     static func typeHours(forecasts: [WinterHourlyRow], observations: [WinterObsHourlyRow]) -> [WinterTypeHour] {
         let byKey = Dictionary(uniqueKeysWithValues: observations.map { ($0.key, $0.hours) })
         var out: [WinterTypeHour] = []
-        for row in forecasts {
+        for row in forecasts where !row.qa {
             guard let observedHours = byKey[row.key] else { continue }
             let first = WinterTotals.nextHourEnding(row.issuedAt)
             let modelChars = Array(row.model)

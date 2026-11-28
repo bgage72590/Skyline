@@ -130,11 +130,18 @@ public actor WinterCollector {
         for day in days {
             let when = WinterObservations.timing(day: day, timeZone: timeZone, now: now(), factory: settings.factory)
             if when == .tooSoon { continue }
-            guard let parsed = await dailyRow(candidates: candidates, network: network, day: day) else { continue }
-            if case .row(let snow, let precip) = parsed {
+            let parsed = await dailyRow(candidates: candidates, network: network, day: day)
+            switch parsed {
+            case .row(let snow, let precip):
                 let final = snow != nil || when == .deadline
                 let row = WinterObsDailyRow(key: snapshot.key, day: day, snowIn: snow, precipIn: precip,
                                             final: final, issuedAt: now())
+                await store.upsertObsDaily(row, expectedGeneration: generation)
+            case .empty, nil:
+                // An empty or unparseable answer at the deadline is final and unscoreable (§3.1 C).
+                guard when == .deadline else { continue }
+                let row = WinterObsDailyRow(key: snapshot.key, day: day, snowIn: nil, precipIn: nil,
+                                            final: true, issuedAt: now())
                 await store.upsertObsDaily(row, expectedGeneration: generation)
             }
         }
@@ -216,7 +223,7 @@ public actor WinterCollector {
     private func iceSamples(timeZone: TimeZone) async -> [WinterIceSample] {
         let hourly = await store.obsHourlyRows()
         let byKey = Dictionary(uniqueKeysWithValues: hourly.map { ($0.key, $0) })
-        return await store.dailyRows().map { row in
+        return await store.dailyRows().filter { !$0.qa }.map { row in
             let freezing = (byKey[row.key]?.hours ?? [:]).contains { unix, kind in
                 guard kind == "z", let t = Double(unix) else { return false }
                 let day = WinterDates.dayString(Date(timeIntervalSince1970: t), timeZone: timeZone, factory: settings.factory)
