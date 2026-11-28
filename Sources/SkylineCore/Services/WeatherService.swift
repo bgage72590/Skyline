@@ -461,6 +461,13 @@ public actor WeatherService {
 
         let tz = TimeZone(identifier: om.timezone) ?? location.timeZone
         let key = VerificationKey.key(for: location)
+        // The scorecard may use a station only when the verifier is already loaded (A4).
+        // Reading it after the weight and correction tasks start races their load(), and the
+        // collector then fetches IEM on whichever side wins. Capture the station first.
+        var winterStation: WinterStationRef?
+        if let verifier {
+            winterStation = await verifier.winterStationIfLoaded(for: key)
+        }
         let learned: BlendWeights
         if let verifier, let w = await verifier.weightsIfLoaded(key, timeZoneIdentifier: om.timezone) {
             learned = w
@@ -590,10 +597,9 @@ public actor WeatherService {
                                               measurementEnabled: true, days: winterCandidates,
                                               modelKinds: WinterTotals.modelKindString(hourly: hourly, issued: issuedNow))
                 let collector = verifier.winter
+                let station = winterStation
                 winterCollectTask = Task.detached(priority: .utility) {
-                    await collector.collect(snapshot) { locationKey in
-                        await verifier.winterStationIfLoaded(for: locationKey)
-                    }
+                    await collector.collect(snapshot) { _ in station }
                 }
             }
             Task.detached(priority: .utility) {
