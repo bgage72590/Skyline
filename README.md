@@ -16,13 +16,16 @@ swift build && swift test # dev loop
 
 Options: `--no-install`, `--no-launch`, `--no-zip`, `--native` (skip the universal arm64+x86_64 attempt).
 
-The app is signed with a self-signed certificate kept in the build Mac's login keychain ("Skyline Local
-Signing", created once by `build-app.sh`; no Developer ID). Every build has the same designated
-requirement, so Location permission survives updates.
+The app is signed with a self-signed certificate already in the build Mac's login keychain ("Skyline Local
+Signing"; no Developer ID). `build-app.sh` signs with whichever allowed leaf is present — the MacBook
+Neo (`54F905943CCCFD406F9E8CE0089B192DCA6B7F30`) or the retired M1 Max
+(`7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6`) — and exits if neither is there. Builds from the same
+certificate share a designated requirement, so Location permission survives those updates. The Neo
+certificate is a different identity from the M1, so the first Neo-signed build asks for Location again.
 
 ### Installing and updating on other Macs (the easy way)
 
-`./build-app.sh` on the build Mac (the MacBook Pro) puts `Skyline.zip`, `Install Skyline.command`,
+`./build-app.sh` on the build Mac (Brian's MacBook Neo) puts `Skyline.zip`, `Install Skyline.command`,
 `VERSION.txt` and `Skyline.version` in iCloud Drive/Skyline (`scripts/publish-icloud.sh`; a stale
 `Skyline.app` or `install.sh` there is moved to `~/Skyline-iCloud-backup/`).
 
@@ -37,25 +40,25 @@ signature check can't protect a modified installer). It's Brian's own iCloud; fo
 a local copy of `install-verified.sh` as below. Without the .command, one command, once:
 
 ```bash
-T=$(mktemp -d) && ditto -x -k ~/Library/Mobile\ Documents/com~apple~CloudDocs/Skyline/Skyline.zip "$T" && codesign --verify --strict --deep -R='identifier "com.briangage.Skyline" and certificate leaf = H"7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6"' "$T/Skyline.app" && bash "$T/Skyline.app/Contents/Resources/install-verified.sh" "$T/Skyline.app"
+T=$(mktemp -d) && ditto -x -k ~/Library/Mobile\ Documents/com~apple~CloudDocs/Skyline/Skyline.zip "$T" && (ok=0; for h in 7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6 54F905943CCCFD406F9E8CE0089B192DCA6B7F30; do codesign --verify --strict --deep -R="identifier \"com.briangage.Skyline\" and certificate leaf = H\"$h\"" "$T/Skyline.app" && ok=1 && break; done; [[ "$ok" == 1 ]]) && bash "$T/Skyline.app/Contents/Resources/install-verified.sh" "$T/Skyline.app"
 ```
 
-It unzips to a temp folder, checks the app is signed by the build Mac's certificate (the hash is pinned
-in the command, so a swapped zip is refused), then runs the verified installer that ships inside the app.
+It unzips to a temp folder, checks the app is signed by one of the two pinned build-Mac certificates (the
+hashes are in the command, so a swapped zip is refused), then runs the verified installer that ships inside the app.
 
 After that, updates are a menu item: **Skyline › Update Skyline…** (also in Settings › Sync & updates).
 It reads `Skyline.version`, and when iCloud has a newer build it asks, then runs the installer bundled
 in the installed (signed) app: signature check, refuses anything not newer, replaces
 `/Applications/Skyline.app` and relaunches. Nothing checks in the background. Location permission
-carries over because every build has the same signature identity.
+carries over between builds signed by the same certificate.
 
 ### Installing on other Macs (verified script, manual)
 
 The iCloud zip is only a transport: anyone who can edit that folder could swap it. So other Macs install
-with `scripts/install-verified.sh`, which unzips to a temp folder, checks the app is signed by the build
-Mac's certificate (`identifier "com.briangage.Skyline" and certificate leaf = H"<sha1>"`), and only then
-replaces `/Applications/Skyline.app` and clears quarantine. Anything else (ad-hoc, re-signed, modified) is
-refused and nothing is touched.
+with `scripts/install-verified.sh`, which unzips to a temp folder, checks the app is signed by an allowed
+build-Mac certificate (`identifier "com.briangage.Skyline" and certificate leaf = H"<sha1>"`, tried for
+each pinned SHA-1 until one passes), and only then replaces `/Applications/Skyline.app` and clears
+quarantine. Anything else (ad-hoc, re-signed, modified) is refused and nothing is touched.
 
 One-time setup per Mac. Copy the script there **outside iCloud** (AirDrop, USB stick or `scp`), then:
 
@@ -70,8 +73,11 @@ After each new build has synced:
 ~/bin/skyline-install --verify-only ~/Downloads/Skyline.zip   # check only
 ```
 
-The pinned certificate hash is the `CERT_SHA1` line in the script (`build-app.sh` prints the current one).
-If the certificate is ever re-created, update that line and copy the script to each Mac again.
+The pinned certificate hashes are `CERT_SHA1_M1` (`7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6`, retired M1
+Max) and `CERT_SHA1_NEO` (`54F905943CCCFD406F9E8CE0089B192DCA6B7F30`, MacBook Neo) in
+`scripts/install-verified.sh`. The same two hashes are in `build-app.sh`, which prints the one it signed
+with. A new certificate has to be added to both lists, and the script copied to each Mac again, before
+updates signed by it will install.
 `build-app.sh` no longer puts an `install.sh` into iCloud Drive; an old one left there is unverified,
 so delete it by hand and don't run it.
 

@@ -2,7 +2,7 @@
 # Build Skyline.app, sign with the local signing identity, install to /Applications, relaunch, and
 # publish to iCloud Drive/Skyline (scripts/publish-icloud.sh: Skyline.zip, Skyline.sha256,
 # Install Skyline.command, VERSION.txt, Skyline.version). Other Macs double-click Install Skyline.command (first time: right-click ›
-# Open), which refuses anything not signed by this Mac's certificate.
+# Open), which refuses anything not signed by an allowed Skyline Local Signing certificate (M1 Max or MacBook Neo).
 #
 #   ./build-app.sh              # build + install + launch + zip to iCloud
 #   ./build-app.sh --no-launch  # install but don't launch
@@ -18,6 +18,67 @@ BUILD_DIR="$ROOT/build"
 APP="$BUILD_DIR/$APP_NAME.app"
 ICLOUD_DIR="$HOME/Library/Mobile Documents/com~apple~CloudDocs/$APP_NAME"
 INSTALL_DIR="/Applications"
+
+# Leaf hashes trusted by scripts/install-verified.sh. Keep these identical to CERT_SHA1_M1 / CERT_SHA1_NEO.
+# The release Mac is the Neo; the M1 Max cert is retired but still accepted for already-signed builds.
+CERT_SHA1_M1="7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6"
+CERT_SHA1_NEO="54F905943CCCFD406F9E8CE0089B192DCA6B7F30"
+SIGN_NAME="Skyline Local Signing"
+KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
+
+sha1_lower() { printf '%s' "$1" | tr 'A-F' 'a-f'; }
+
+# Print one allowed candidate (Neo first when both are present, otherwise whichever allowed hash
+# was given), preserving that candidate's spelling. Returns 1 when none of the arguments is allowed.
+select_allowed_identity() {
+  local candidate lower neo_hit="" m1_hit=""
+  local neo_l m1_l
+  neo_l="$(sha1_lower "$CERT_SHA1_NEO")"
+  m1_l="$(sha1_lower "$CERT_SHA1_M1")"
+  for candidate in "$@"; do
+    [[ -n "$candidate" ]] || continue
+    lower="$(sha1_lower "$candidate")"
+    if [[ "$lower" == "$neo_l" ]]; then
+      neo_hit="$candidate"
+    elif [[ "$lower" == "$m1_l" ]]; then
+      m1_hit="$candidate"
+    fi
+  done
+  if [[ -n "$neo_hit" ]]; then
+    printf '%s\n' "$neo_hit"
+    return 0
+  fi
+  if [[ -n "$m1_hit" ]]; then
+    printf '%s\n' "$m1_hit"
+    return 0
+  fi
+  return 1
+}
+
+die_no_signing_identity() {
+  local found="${1:-}"
+  echo "ERROR: no allowed \"$SIGN_NAME\" certificate is available." >&2
+  echo "    Allowed leaf SHA-1:" >&2
+  echo "      $CERT_SHA1_M1  (M1 Max, retired)" >&2
+  echo "      $CERT_SHA1_NEO  (MacBook Neo)" >&2
+  if [[ -n "$found" ]]; then
+    echo "    Candidates:" >&2
+    printf '      %s\n' $found >&2
+  else
+    echo "    Candidates: none" >&2
+  fi
+  echo "    Refusing to create a certificate or sign ad-hoc; install-verified.sh would reject it." >&2
+  exit 1
+}
+
+# Test hook. Does not build. Arguments are candidate SHA-1s, as `security find-certificate -Z` prints them.
+if [[ "${1:-}" == "--print-signing-identity" ]]; then
+  shift
+  if select_allowed_identity "$@"; then
+    exit 0
+  fi
+  die_no_signing_identity "$*"
+fi
 
 INSTALL=1; LAUNCH=1; ZIP=1; UNIVERSAL=1
 for arg in "$@"; do
@@ -127,51 +188,28 @@ fi
 
 # Stable signing identity. Ad-hoc signatures (`codesign -s -`) change with every build, so macOS's
 # privacy database (TCC) treats each rebuild as a new app and asks for Location access again.
-# A self-signed certificate kept in the login keychain gives every build the same designated
-# requirement, so permissions granted once stick. Created once, idempotently, without GUI prompts.
-SIGN_NAME="Skyline Local Signing"
-KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
-
-signing_identity_hash() {
-  security find-certificate -c "$SIGN_NAME" -Z "$KEYCHAIN" 2>/dev/null | awk '/SHA-1 hash:/ {print $3; exit}'
-}
-
-ensure_signing_identity() {
-  [[ -n "$(signing_identity_hash)" ]] && return 0
-  echo "    creating self-signed code-signing certificate \"$SIGN_NAME\" in the login keychain"
-  local tmp; tmp="$(mktemp -d)"
-  cat > "$tmp/cert.cnf" <<CNF
-[ req ]
-distinguished_name = dn
-x509_extensions = ext
-prompt = no
-[ dn ]
-CN = $SIGN_NAME
-[ ext ]
-basicConstraints = critical,CA:false
-keyUsage = critical,digitalSignature
-extendedKeyUsage = critical,codeSigning
-CNF
-  local pass="skyline-$$-$RANDOM"
-  openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes -config "$tmp/cert.cnf" \
-      -keyout "$tmp/key.pem" -out "$tmp/cert.pem" >/dev/null 2>&1 &&
-  openssl pkcs12 -export -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -name "$SIGN_NAME" \
-      -out "$tmp/id.p12" -passout "pass:$pass" >/dev/null 2>&1 &&
-  security import "$tmp/id.p12" -k "$KEYCHAIN" -P "$pass" -T /usr/bin/codesign >/dev/null 2>&1
-  local rc=$?
-  rm -rf "$tmp"
-  return $rc
+# A self-signed "Skyline Local Signing" certificate already in the login keychain gives builds from
+# that Mac the same designated requirement, so Location permission survives those updates. The Neo
+# leaf is a different identity from the retired M1 Max, so the first Neo-signed build asks again.
+# Do not mint a certificate here: a new leaf would not be in install-verified.sh's allow-list.
+signing_identity_candidates() {
+  # `security` exits non-zero when the name is absent. Keep going so the caller can
+  # report that neither allowed leaf is in the keychain.
+  security find-certificate -c "$SIGN_NAME" -a -Z "$KEYCHAIN" 2>/dev/null \
+    | awk '/SHA-1 hash:/ {print $3}' || true
 }
 
 echo "==> Signing"
-SIGN_ID="-"
-if ensure_signing_identity && [[ -n "$(signing_identity_hash)" ]]; then
-  SIGN_ID="$(signing_identity_hash)"
-  echo "    identity: $SIGN_NAME ($SIGN_ID)"
-else
-  echo "    WARNING: could not create/find \"$SIGN_NAME\"; falling back to ad-hoc signing." >&2
-  echo "    macOS will re-ask for Location access after every rebuild." >&2
+candidates="$(signing_identity_candidates)"
+SIGN_ID=""
+if [[ -n "$candidates" ]]; then
+  # shellcheck disable=SC2086
+  SIGN_ID="$(select_allowed_identity $candidates)" || SIGN_ID=""
 fi
+if [[ -z "$SIGN_ID" ]]; then
+  die_no_signing_identity "$candidates"
+fi
+echo "    identity: $SIGN_NAME ($SIGN_ID)"
 # Inside-out, no --deep: the widget is signed first with its own sandbox entitlements, then the app.
 sign_all() {
   codesign --force --sign "$1" --identifier "$BUNDLE_ID.Widget" --options runtime \

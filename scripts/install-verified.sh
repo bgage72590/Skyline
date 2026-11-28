@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Install Skyline on this Mac ONLY if the app is signed by Brian's own build-Mac signing certificate
-# ("Skyline Local Signing", created by build-app.sh). Anyone who can change the iCloud Drive folder can
-# swap Skyline.zip, but they can't produce that signature: the private key never leaves the build Mac's
-# login keychain. Nothing is replaced, and quarantine is not cleared, unless the check passes.
+# Install Skyline on this Mac ONLY if the app is signed by one of Brian's "Skyline Local Signing"
+# certificates (the retired M1 Max, or the MacBook Neo). Anyone who can change the iCloud Drive folder
+# can swap Skyline.zip, but they can't produce those signatures: the private keys stay on those build
+# Macs. Nothing is replaced, and quarantine is not cleared, unless the check passes.
 #
 # One install at a time. A second run exits without touching the first run's files. Staging is a private
 # directory under /Applications (same volume, so the swap stays a rename). The exit trap removes only
@@ -26,11 +26,15 @@ set -euo pipefail
 
 APP_NAME="Skyline"
 BUNDLE_ID="com.briangage.Skyline"
-# SHA-1 of the "Skyline Local Signing" certificate on the build Mac. build-app.sh prints it on every build
-# ("identity: Skyline Local Signing (<hash>)"). If that certificate is ever re-created, update this line
-# (on the build Mac: ./build-app.sh prints the new hash) and copy the script to each Mac again.
-CERT_SHA1="7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6"
-REQUIREMENT="identifier \"$BUNDLE_ID\" and certificate leaf = H\"$CERT_SHA1\""
+# Leaf SHA-1s of "Skyline Local Signing". The M1 Max is gone; the MacBook Neo is the release Mac.
+# Both are trusted so an update signed by either still installs. Each hash is its own designated
+# requirement (identifier and that one leaf), tried until one passes. Not a single `or` expression:
+# `and` binds tighter than `or`, so an unparenthesized or would skip the identifier for the second leaf.
+# build-app.sh prints the hash it signed with ("identity: Skyline Local Signing (<hash>)"). A new
+# certificate has to be added here and in build-app.sh, and this script copied to each Mac again.
+CERT_SHA1_M1="7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6"
+CERT_SHA1_NEO="54F905943CCCFD406F9E8CE0089B192DCA6B7F30"
+ALLOWED_CERT_SHA1S="$CERT_SHA1_M1 $CERT_SHA1_NEO"
 DEST="${SKYLINE_INSTALL_DEST:-/Applications/$APP_NAME.app}"
 DEFAULT_ZIP="$HOME/Library/Mobile Documents/com~apple~CloudDocs/$APP_NAME/$APP_NAME.zip"
 
@@ -56,6 +60,7 @@ fi
 VERIFY_ONLY=0
 NEWER_THAN=""
 TMP=""
+MATCHED_REQUIREMENT=""
 STAGE_PARENT=""
 BACKUP=""
 MOVED_ASIDE=0
@@ -237,6 +242,24 @@ require_bundle_contents() {
   fi
 }
 
+# 0 when `codesign --verify --strict --deep` accepts identifier "$BUNDLE_ID" and at least one
+# allowed leaf. The passing requirement is left in MATCHED_REQUIREMENT. Failures append to
+# $TMP/verify.log (the last attempt's codesign stderr is in there too).
+verify_signed_bundle() {
+  local target="$1" hash req
+  MATCHED_REQUIREMENT=""
+  : > "$TMP/verify.log"
+  for hash in $ALLOWED_CERT_SHA1S; do
+    req="identifier \"$BUNDLE_ID\" and certificate leaf = H\"$hash\""
+    if "$CODESIGN" --verify --strict --deep -R="$req" "$target" 2>>"$TMP/verify.log"; then
+      MATCHED_REQUIREMENT="$req"
+      return 0
+    fi
+    echo "requirement failed: $req" >> "$TMP/verify.log"
+  done
+  return 1
+}
+
 quit_running_skyline() {
   "$PGREP" -x "$APP_NAME" >/dev/null 2>&1 || return 0
   local timeout="${SKYLINE_QUIT_TIMEOUT:-10}"
@@ -319,14 +342,15 @@ esac
 require_bundle_contents "$NEW"
 
 # The check: a valid, complete signature (no modified or added files) whose designated identity is
-# exactly Brian's certificate and Skyline's bundle id. Ad-hoc or anyone else's signature fails.
-if ! "$CODESIGN" --verify --strict --deep -R="$REQUIREMENT" "$NEW" 2>"$TMP/verify.log"; then
+# Skyline's bundle id and one allowed leaf. Ad-hoc or anyone else's signature fails.
+if ! verify_signed_bundle "$NEW"; then
   echo "REFUSING TO INSTALL: $APP_NAME.app is not signed by the expected certificate." >&2
+  echo "  allowed leaf SHA-1: $ALLOWED_CERT_SHA1S" >&2
   sed 's/^/  /' "$TMP/verify.log" >&2
   "$CODESIGN" -dv "$NEW" 2>&1 | grep -E "^(Authority|Signature|Identifier)=" | sed 's/^/  found: /' >&2 || true
   exit 1
 fi
-echo "Signature OK: $REQUIREMENT"
+echo "Signature OK: $MATCHED_REQUIREMENT"
 assert_lock_held
 [[ $VERIFY_ONLY -eq 1 ]] && exit 0
 if [[ -n "$NEWER_THAN" ]]; then
@@ -350,7 +374,7 @@ STAGE_PARENT="$(mktemp -d "$stage_root/.$APP_NAME.app.new.XXXXXX")" || {
 }
 STAGE="$STAGE_PARENT/$APP_NAME.app"
 "$DITTO" "$NEW" "$STAGE" || { echo "REFUSING: could not stage the new app (ditto failed); nothing changed." >&2; exit 1; }
-if ! "$CODESIGN" --verify --strict --deep -R="$REQUIREMENT" "$STAGE"; then
+if ! verify_signed_bundle "$STAGE"; then
   echo "REFUSING: staged copy failed verification; nothing changed." >&2; exit 1
 fi
 if [[ -x /usr/bin/xattr ]]; then
