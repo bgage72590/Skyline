@@ -484,8 +484,10 @@ final class AccuracyTrustTests: XCTestCase {
         let lines = serviceDiff.split(separator: "\n").map(String.init)
         let added = lines.filter { $0.hasPrefix("+") && !$0.hasPrefix("+++") }
         let removed = lines.filter { $0.hasPrefix("-") && !$0.hasPrefix("---") }
-        XCTAssertEqual(removed.count, 3, serviceDiff)
-        XCTAssertEqual(added.count, 18, serviceDiff)
+        // Winter stage 1+2 (plan A22) adds request C beside the rain-chance apply. The pin is the
+        // whole file against 5c2663e: those rain-chance lines stay, and BiasCorrection stays out.
+        XCTAssertEqual(removed.count, 7, serviceDiff)
+        XCTAssertEqual(added.count, 137, serviceDiff)
         XCTAssertTrue(added.contains { $0.contains("PopCalibration.apply") }, serviceDiff)
         XCTAssertFalse(serviceDiff.contains("BiasCorrection"), serviceDiff)
     }

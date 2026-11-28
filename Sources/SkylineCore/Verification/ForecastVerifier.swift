@@ -126,11 +126,15 @@ public actor ForecastVerifier {
     private var popPairGeneration: [String: Int] = [:]
     private var popRefreshGeneration: [String: Int] = [:]
 
+    /// Winter scorecard. Not forwarded through this actor, so a latched store cannot stall weights (A5).
+    public nonisolated let winter: WinterCollector
+
     public init(directory: URL = ForecastVerifier.defaultDirectory(), client: HTTPClient = URLSessionHTTPClient(),
                 config: AdaptiveWeighting.Config = AdaptiveWeighting.Config(),
                 now: @escaping @Sendable () -> Date = { Date() },
                 benchmarkDirectory: URL? = nil,
-                launchArguments: [String] = ProcessInfo.processInfo.arguments) {
+                launchArguments: [String] = ProcessInfo.processInfo.arguments,
+                winterSettings: WinterSettings? = nil) {
         self.directory = directory
         self.qaOverrideC = BiasCorrection.QAOverride.celsius(arguments: launchArguments)
         self.client = client
@@ -138,6 +142,8 @@ public actor ForecastVerifier {
         self.now = now
         self.benchmark = BenchmarkStore(directory: benchmarkDirectory ?? BenchmarkStore.directoryAlongside(verification: directory),
                                         client: client, now: now)
+        let settings = winterSettings ?? WinterSettings(arguments: launchArguments)
+        self.winter = WinterCollector(directory: directory, client: client, now: now, settings: settings)
         let store = self.benchmark
         Task.detached(priority: .utility) {
             await store.loadCorrectionsOnly()
@@ -257,6 +263,36 @@ public actor ForecastVerifier {
 
     public var isLoaded: Bool { loaded }
 
+    /// US keys use the NWS obs station already on this verifier. Others use the benchmark pick.
+    /// A verifier that has not loaded returns nil and does not call `load()` (A4).
+    public func winterStationIfLoaded(for key: String) async -> WinterStationRef? {
+        guard loaded else { return nil }
+        if AppliedTemperatureWeightStore.isUSALocationKey(key) {
+            guard let id = meta[key]?.stationID, !id.isEmpty else { return nil }
+            return WinterStationRef(id: id)
+        }
+        if let pick = await benchmark.station(for: key) {
+            return WinterStationRef(id: pick.stationID, distanceKm: pick.distanceKm)
+        }
+        return nil
+    }
+
+    /// Test seam. Does not fetch. US rows sit on this verifier; other rows sit on the benchmark store.
+    public func testingPrepareWinterStation(key: String, stationID: String, unitedStates: Bool,
+                                           coordinate: Coordinate = Coordinate(latitude: 41.2, longitude: -73.2)) async {
+        if unitedStates {
+            var row = meta[key] ?? Meta(firstIssued: nil, lastIssued: nil, lastObsCheck: nil,
+                                        stationID: nil, stationName: nil, stationFetched: nil)
+            row.stationID = stationID
+            meta[key] = row
+            loaded = true
+        } else {
+            let pick = MetarStationPick(stationID: stationID, coordinate: coordinate, distanceKm: 1, pickedAt: now())
+            await benchmark.seedStation(pick, key: key)
+            loaded = true
+        }
+    }
+
     /// "Reset accuracy data" in Settings (L23): forgets every saved forecast and verified pair, on disk
     /// too. Learning starts over (neutral weights until 3 days are collected again).
     /// Accuracy PR 2 (B15): also clears benchmark/, corrections, training, metar-verified, and caches.
@@ -274,6 +310,7 @@ public actor ForecastVerifier {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
         }
         await benchmark.reset()
+        await winter.reset()
         // The reset travels to the other Macs through accuracy.json as the next generation (H3).
         accuracyReset = AccuracyReset(generation: (accuracyReset?.generation ?? 0) + 1, at: now())
         resetNeedsPush = true
@@ -339,6 +376,9 @@ public actor ForecastVerifier {
             heldOutPools = [:]
             if resetWon {
                 clearPopLearning()
+                winter.store.generation.bump()
+                let files = winter.store
+                Task.detached { await files.discardFiles() }
             } else {
                 for key in Set(merged.map(\.r.loc)) { notePopPairs(key) }
             }

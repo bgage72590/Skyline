@@ -1,0 +1,215 @@
+{
+ "@context": [],
+ "id": "https://api.weather.gov/gridpoints/OKX/57,68",
+ "type": "Feature",
+ "properties": {
+  "updateTime": "2026-01-24T20:55:41+00:00",
+  "validTimes": "2026-01-24T20:00:00+00:00/P7DT4H",
+  "gridId": "OKX",
+  "gridX": 57,
+  "gridY": 68,
+  "temperature": {
+   "uom": "wmoUnit:degC",
+   "values": [
+    {
+     "validTime": "2026-01-25T00:00:00+00:00/PT1H",
+     "value": -6.1
+    }
+   ]
+  },
+  "snowfallAmount": {
+   "uom": "wmoUnit:mm",
+   "values": [
+    {
+     "validTime": "2026-01-24T12:00:00+00:00/PT6H",
+     "value": 0.0
+    },
+    {
+     "validTime": "2026-01-24T18:00:00+00:00/PT6H",
+     "value": 0.0
+    },
+    {
+     "validTime": "2026-01-25T00:00:00+00:00/PT6H",
+     "value": 50.8
+    },
+    {
+     "validTime": "2026-01-25T06:00:00+00:00/PT6H",
+     "value": 152.4
+    },
+    {
+     "validTime": "2026-01-25T12:00:00+00:00/PT1H",
+     "value": 30.0
+    },
+    {
+     "validTime": "2026-01-25T13:00:00+00:00/PT1H",
+     "value": 40.0
+    },
+    {
+     "validTime": "2026-01-25T14:00:00+00:00/PT4H",
+     "value": 31.6
+    },
+    {
+     "validTime": "2026-01-25T18:00:00+00:00/PT6H",
+     "value": 76.2
+    },
+    {
+     "validTime": "2026-01-26T00:00:00+00:00/PT6H",
+     "value": 25.4
+    },
+    {
+     "validTime": "2026-01-26T06:00:00+00:00/PT18H",
+     "value": 0.0
+    }
+   ]
+  },
+  "iceAccumulation": {
+   "uom": "wmoUnit:mm",
+   "values": [
+    {
+     "validTime": "2026-01-25T12:00:00+00:00/PT6H",
+     "value": 2.54
+    },
+    {
+     "validTime": "2026-01-25T18:00:00+00:00/PT6H",
+     "value": 0.0
+    }
+   ]
+  },
+  "quantitativePrecipitation": {
+   "uom": "wmoUnit:mm",
+   "values": [
+    {
+     "validTime": "2026-01-25T00:00:00+00:00/PT6H",
+     "value": 6.0
+    },
+    {
+     "validTime": "2026-01-25T06:00:00+00:00/PT6H",
+     "value": 16.0
+    },
+    {
+     "validTime": "2026-01-25T12:00:00+00:00/PT6H",
+     "value": 9.0
+    }
+   ]
+  },
+  "weather": {
+   "values": [
+    {
+     "validTime": "2026-01-25T00:00:00+00:00/PT6H",
+     "value": [
+      {
+       "coverage": "definite",
+       "weather": "snow",
+       "intensity": "light",
+       "visibility": {
+        "unitCode": "wmoUnit:km",
+        "value": null
+       },
+       "attributes": []
+      }
+     ]
+    },
+    {
+     "validTime": "2026-01-25T06:00:00+00:00/PT3H",
+     "value": [
+      {
+       "coverage": "definite",
+       "weather": "snow",
+       "intensity": "heavy",
+       "visibility": {
+        "unitCode": "wmoUnit:km",
+        "value": null
+       },
+       "attributes": []
+      }
+     ]
+    },
+    {
+     "validTime": "2026-01-25T09:00:00+00:00/PT3H",
+     "value": [
+      {
+       "coverage": "likely",
+       "weather": "snow",
+       "intensity": "moderate",
+       "visibility": {
+        "unitCode": "wmoUnit:km",
+        "value": null
+       },
+       "attributes": []
+      },
+      {
+       "coverage": "likely",
+       "weather": "rain",
+       "intensity": "light",
+       "visibility": {
+        "unitCode": "wmoUnit:km",
+        "value": null
+       },
+       "attributes": []
+      }
+     ]
+    },
+    {
+     "validTime": "2026-01-25T12:00:00+00:00/PT2H",
+     "value": [
+      {
+       "coverage": "definite",
+       "weather": "freezing_rain",
+       "intensity": "light",
+       "visibility": {
+        "unitCode": "wmoUnit:km",
+        "value": null
+       },
+       "attributes": []
+      }
+     ]
+    },
+    {
+     "validTime": "2026-01-25T14:00:00+00:00/PT2H",
+     "value": [
+      {
+       "coverage": "definite",
+       "weather": "sleet",
+       "intensity": "light",
+       "visibility": {
+        "unitCode": "wmoUnit:km",
+        "value": null
+       },
+       "attributes": []
+      }
+     ]
+    },
+    {
+     "validTime": "2026-01-25T16:00:00+00:00/PT2H",
+     "value": [
+      {
+       "coverage": "chance",
+       "weather": "snow_showers",
+       "intensity": "light",
+       "visibility": {
+        "unitCode": "wmoUnit:km",
+        "value": null
+       },
+       "attributes": []
+      }
+     ]
+    },
+    {
+     "validTime": "2026-01-25T18:00:00+00:00/PT6H",
+     "value": [
+      {
+       "coverage": null,
+       "weather": null,
+       "intensity": null,
+       "visibility": {
+        "unitCode": "wmoUnit:km",
+        "value": null
+       },
+       "attributes": []
+      }
+     ]
+    }
+   ]
+  }
+ }
+}

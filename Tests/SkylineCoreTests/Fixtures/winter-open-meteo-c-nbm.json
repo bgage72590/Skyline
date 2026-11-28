@@ -1,0 +1,25 @@
+{
+  "latitude": 41.2,
+  "longitude": -73.2,
+  "timezone": "America/New_York",
+  "utc_offset_seconds": -18000,
+  "hourly": {
+    "time": [1769320800, 1769324400, 1769328000],
+    "snowfall_gfs_seamless": [1.0, null, 0.4],
+    "snowfall_icon_seamless": [0.6, 0.2, null],
+    "snowfall_ecmwf_ifs025": [9.0, 9.0, 9.0],
+    "snowfall_ncep_nbm_conus": [0.4, null, 0.2],
+    "temperature_850hPa_gfs_seamless": [-8.0, -8.0, -8.0],
+    "temperature_700hPa_gfs_seamless": [-12.0, -12.0, -12.0],
+    "temperature_500hPa_gfs_seamless": [-28.0, -28.0, -28.0],
+    "temperature_850hPa_icon_seamless": [-8.0, -8.0, -8.0],
+    "temperature_700hPa_icon_seamless": [-12.0, -12.0, -12.0],
+    "temperature_500hPa_icon_seamless": [-28.0, -28.0, -28.0],
+    "temperature_850hPa_ecmwf_ifs025": [-8.0, -8.0, -8.0],
+    "temperature_700hPa_ecmwf_ifs025": [-12.0, -12.0, -12.0],
+    "temperature_500hPa_ecmwf_ifs025": [-28.0, -28.0, -28.0],
+    "temperature_850hPa_ncep_nbm_conus": [null, null, null],
+    "temperature_700hPa_ncep_nbm_conus": [null, null, null],
+    "temperature_500hPa_ncep_nbm_conus": [null, null, null]
+  }
+}

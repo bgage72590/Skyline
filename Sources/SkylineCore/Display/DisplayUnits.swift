@@ -112,7 +112,7 @@ public struct DisplayUnits: Codable, Hashable, Sendable {
         return precipitation == .inches ? String(format: "%.2f\"", v) : String(format: "%.1f mm", v)
     }
 
-    /// Snow depth from cm of snowfall: inches with the inch/imperial setting, else cm.
+    /// Snowfall total from cm: inches with the inch/imperial setting, else cm.
     /// "0.4 in" / "3 in" / "1.5 cm" / "12 cm" (whole units from 1 in or 10 cm up).
     public func snowString(_ cm: Double?) -> String {
         guard let cm else { return "--" }
