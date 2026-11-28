@@ -719,6 +719,27 @@ final class RainLearningTests: XCTestCase {
 
     // MARK: 20 — switches
 
+    /// The forecast path asks these before history is in memory. They must not call `load()`.
+    func testCalibrationLookupsStayIdleBeforeLoad() async throws {
+        let now = Date(timeIntervalSince1970: 1_780_000_000)
+        let dir = try makeDir()
+        let row = popRow(loc: nyc, valid: now.addingTimeInterval(-3600), lead: 2, pop: 40, wet: true)
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .secondsSince1970
+        var bytes = try enc.encode(row)
+        bytes.append(0x0A)
+        try bytes.write(to: dir.appendingPathComponent("verified.jsonl"))
+        let v = ForecastVerifier(directory: dir, client: MockHTTPClient(), now: { now })
+        let before = await v.isLoaded
+        XCTAssertFalse(before)
+        let needs = await v.popCalibrationNeedsRefresh(nyc)
+        let pair = await v.popCalibrationIfLoaded(nyc)
+        let after = await v.isLoaded
+        XCTAssertFalse(needs)
+        XCTAssertNil(pair)
+        XCTAssertFalse(after)
+    }
+
     func testCalibrationSwitchAndMeasurement() async throws {
         let now = localNoon(2026, 6, 2, TimeZone(identifier: tzNY)!)
         let v = ForecastVerifier(directory: try makeDir(), client: MockHTTPClient(), now: { now })

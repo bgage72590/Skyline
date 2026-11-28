@@ -985,7 +985,7 @@ public actor ForecastVerifier {
     /// arrived since the last refresh. A city that is merely off or paused, with today's stamp and
     /// no new pairs, returns false so a forecast refresh does not spawn one.
     public func popCalibrationNeedsRefresh(_ key: String) -> Bool {
-        load()
+        guard loaded else { return false }
         guard AppliedTemperatureWeightStore.isUSALocationKey(key) else { return false }
         guard RainLearning.Switch.isCalibrationEnabled() else { return false }
         guard !popCalReadOnly else { return false }
@@ -996,7 +996,7 @@ public actor ForecastVerifier {
 
     /// The applied (a, b) when the phase is on. Nil while off, paused, collecting, or switched off.
     public func popCalibrationIfLoaded(_ key: String) -> (a: Double, b: Double)? {
-        load()
+        guard loaded else { return nil }
         guard RainLearning.Switch.isCalibrationEnabled() else { return nil }
         guard AppliedTemperatureWeightStore.isUSALocationKey(key) else { return nil }
         guard let entry = popCal.entry(for: key), entry.phase == .on,
