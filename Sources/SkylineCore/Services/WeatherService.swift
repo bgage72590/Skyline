@@ -439,15 +439,19 @@ public actor WeatherService {
         let tz = TimeZone(identifier: om.timezone) ?? location.timeZone
         let key = VerificationKey.key(for: location)
         let learned: BlendWeights
-        if let verifier, let w = await verifier.weightsIfLoaded(key) {
+        if let verifier, let w = await verifier.weightsIfLoaded(key, timeZoneIdentifier: om.timezone) {
             learned = w
         } else {
             learned = .neutral
-            if let verifier { Task.detached(priority: .utility) { _ = await verifier.weights(key) } } // load for next time
+            if let verifier {
+                let tzid = om.timezone
+                Task.detached(priority: .utility) { _ = await verifier.weights(key, timeZoneIdentifier: tzid) }
+            }
         }
         let minutely = om.minutelyPrecipitation()
         var hourly = ForecastBlender.blendHourly(openMeteo: om, nwsHourly: nws?.hourly ?? [], now: current.time,
-                                                 weights: learned, minutely: minutely)
+                                                 weights: learned, minutely: minutely,
+                                                 iconMinPoP: ForecastBlender.hourlyPrecipitationIconMinPoP)
         // Daily is built from the RAW hourly (lock §2); correction applies after.
         var daily = ForecastBlender.blendDaily(openMeteo: om, nwsPeriods: nws?.periods ?? [], timeZone: tz,
                                                weights: learned, hourly: hourly)
@@ -457,6 +461,17 @@ public actor WeatherService {
         let issuedNow = now()
         var corrected = false
         if let verifier {
+            // Calibration is after reconcile (inside the blend) and after the raw series is captured,
+            // so icons and measurement stay on the weights-only blend. Daily was already built.
+            if let ab = await verifier.popCalibrationIfLoaded(key) {
+                PopCalibration.apply(hourly: &hourly, a: ab.a, b: ab.b)
+            }
+            if await verifier.popCalibrationNeedsRefresh(key) {
+                let tzid = om.timezone
+                Task.detached(priority: .utility) {
+                    await verifier.refreshPopCalibration(key, timeZoneIdentifier: tzid)
+                }
+            }
             if let offsets = await verifier.correctionIfLoaded(key),
                offsets.values.contains(where: { abs($0) > 1e-12 }) {
                 BiasCorrection.apply(hourly: &hourly, daily: &daily, current: &current,

@@ -106,7 +106,7 @@ public enum AccuracyScorer {
 
 /// Per-location multipliers on the blender's base weights, learned from verification.
 public struct BlendWeights: Codable, Hashable, Sendable {
-    public enum Kind: String, Codable, CaseIterable, Sendable { case temperature, wind, rain }
+    public enum Kind: String, Codable, CaseIterable, Sendable { case temperature, wind, rain, pop }
 
     /// kind → bucket → source → multiplier (missing = 1).
     public var multipliers: [Kind: [LeadBucket: [VerificationSource: Double]]] = [:]
@@ -130,7 +130,8 @@ public struct BlendWeights: Codable, Hashable, Sendable {
         switch variable {
         case "temperature_2m", "apparent_temperature", "dew_point_2m", "temperature_2m_max", "temperature_2m_min": .temperature
         case "wind_speed_10m", "wind_gusts_10m", "wind_speed_10m_max", "wind_gusts_10m_max": .wind
-        case "precipitation_probability", "precipitation", "precipitation_probability_max", "precipitation_sum": .rain
+        case "precipitation_probability": .pop
+        case "precipitation", "precipitation_probability_max", "precipitation_sum": .rain
         default: nil
         }
     }
@@ -138,8 +139,10 @@ public struct BlendWeights: Codable, Hashable, Sendable {
 
 /// Inverse-error weighting with shrinkage, a floor and a cap.
 ///
-/// v1 writes multipliers only for temperature. Wind and rain stay at 1, so precip / PoP stay on the
-/// blender's base weights. For each lead bucket, eligible sources get
+/// `weights(from:)` writes multipliers only for temperature. Wind and rain stay at 1. Hourly
+/// rain-chance multipliers are `BlendWeights.Kind.pop`, learned in `PopWeightLearner` from the
+/// records themselves (NWS has no amount, so `SourceScore` cannot see them). For each lead bucket,
+/// eligible temperature sources get
 /// `m = (1/err) / mean(1/err)` (the eligible sources average 1), shrunk toward 1 by
 /// `n / (n + shrink)` and clamped to [`floor`, `cap`]. Ineligible sources and buckets keep 1,
 /// which is exactly the fixed hand-tuned weighting.
@@ -231,10 +234,10 @@ public enum AdaptiveWeighting {
         return prior + (delta > 0 ? maxDailyMultiplierDelta : -maxDailyMultiplierDelta)
     }
 
-    /// Applied temperature multipliers after the same-day freeze and the per-day step.
-    /// Values that land on 1 are omitted (neutral). Wind and rain on `proposal` are ignored.
-    public static func rateLimitedTemperatureWeights(
-        proposal: BlendWeights,
+    /// Same-day freeze and per-day step over one kind's multiplier table.
+    /// Values that land on 1 are omitted. The proposal is read only for `VerificationSource.inputs`.
+    static func rateLimitedWeights(
+        proposal: [LeadBucket: [VerificationSource: Double]],
         previous: [LeadBucket: [VerificationSource: Double]]?,
         sameLocalDay: Bool
     ) -> [LeadBucket: [VerificationSource: Double]] {
@@ -243,18 +246,29 @@ public enum AdaptiveWeighting {
         }
         let prior = previous ?? [:]
         var buckets = Set(prior.keys)
-        if let proposed = proposal.multipliers[.temperature] { buckets.formUnion(proposed.keys) }
+        buckets.formUnion(proposal.keys)
         var out: [LeadBucket: [VerificationSource: Double]] = [:]
         for bucket in buckets {
             var row: [VerificationSource: Double] = [:]
             for source in VerificationSource.inputs {
-                let proposed = proposal.multipliers[.temperature]?[bucket]?[source] ?? 1
+                let proposed = proposal[bucket]?[source] ?? 1
                 let m = rateLimited(previous: prior[bucket]?[source], proposed: proposed, sameLocalDay: false)
                 if m.isFinite, abs(m - 1) > 1e-12 { row[source] = m }
             }
             if !row.isEmpty { out[bucket] = row }
         }
         return out
+    }
+
+    /// Applied temperature multipliers after the same-day freeze and the per-day step.
+    /// Values that land on 1 are omitted (neutral). Wind, rain, and PoP on `proposal` are ignored.
+    public static func rateLimitedTemperatureWeights(
+        proposal: BlendWeights,
+        previous: [LeadBucket: [VerificationSource: Double]]?,
+        sameLocalDay: Bool
+    ) -> [LeadBucket: [VerificationSource: Double]] {
+        rateLimitedWeights(proposal: proposal.multipliers[.temperature] ?? [:],
+                           previous: previous, sameLocalDay: sameLocalDay)
     }
 
     static func finiteTemperature(_ raw: [LeadBucket: [VerificationSource: Double]])
@@ -279,6 +293,7 @@ public enum AdaptiveWeighting {
         case .temperature: s.tempDays.count
         case .wind: s.windDays.count
         case .rain: s.rainDays.count
+        case .pop: 0
         }
     }
 
@@ -294,6 +309,10 @@ public enum AdaptiveWeighting {
             // Share of hours called wrong, with +1/+2 smoothing. Sources without amounts (NWS) keep 1x.
             guard s.amountRainN > 0 else { return nil }
             return (max((s.amountRainWrong + 1) / (s.amountRainN + 2), 0.02), s.amountRainN)
+        case .pop:
+            // PoP learning lives in PopWeightLearner. It scans records itself so a source with no
+            // amount (NWS) can still vote, and so the rain kind stays the amount score.
+            return nil
         }
     }
 }

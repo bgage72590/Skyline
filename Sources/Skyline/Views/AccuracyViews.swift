@@ -51,6 +51,8 @@ struct AccuracyPanel: View {
     @State private var showDetails = false
     @State private var benchmark: BenchmarkSummary?
     @State private var correctionLines: [CorrectionStatus] = []
+    @State private var rainCalibrationLine: String?
+    @State private var rainCalibrationPaused = false
 
     var body: some View {
         let r = store.accuracy[location.id]
@@ -73,6 +75,10 @@ struct AccuracyPanel: View {
                         .font(.caption)
                         .foregroundStyle(Glass.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
+                    Text(AccuracyCorrectionCopy.rainScoresCaption)
+                        .font(.caption)
+                        .foregroundStyle(Glass.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if r.status == .collecting { collecting(r) }
                 if r.verifiedPairs > 0 { scores(r) }
@@ -81,7 +87,8 @@ struct AccuracyPanel: View {
             }
             benchmarkSection()
             correctionSection
-            Text("How it works: every few hours Skyline saves what each source predicted for this place, then compares it with what the \(AccuracyStationCopy.stationPhrase(isUS: location.isLikelyInNWSCoverage)) measured. Typical error is the mean absolute difference; rain calls count hours with ≥ 50 % chance (or ≥ 0.2 mm) against hours the station reported precipitation. Once there are \(Int(r?.minDays ?? 3))+ days of pairs, the blend gives more weight to the sources that have been most accurate here, and never drops any source entirely.\(AccuracyCorrectionCopy.howItWorksSuffix)")
+            rainCalibrationSection
+            Text("How it works: every few hours Skyline saves what each source predicted for this place, then compares it with what the \(AccuracyStationCopy.stationPhrase(isUS: location.isLikelyInNWSCoverage)) measured. Typical error is the mean absolute difference; rain calls count hours with ≥ 50 % chance (or ≥ 0.2 mm) against hours the station reported precipitation. Once there are \(Int(r?.minDays ?? 3))+ days of pairs, the blend gives more weight to the sources that have been most accurate here, and never drops any source entirely.\(AccuracyCorrectionCopy.howItWorksSuffix)\(AccuracyCorrectionCopy.rainHowItWorksSuffix)")
                 .font(.caption)
                 .foregroundStyle(Glass.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
@@ -95,6 +102,8 @@ struct AccuracyPanel: View {
                 // falls back to the Mac's time zone. Statuses are built by the verifier in the city's zone.
                 let raw = await v.correctionStatuses(key)
                 let qaActive = await v.isQAOverrideActive
+                rainCalibrationLine = await v.popCalibrationStatus(key)
+                rainCalibrationPaused = await v.popCalibrationIsPaused(key)
                 correctionLines = raw.map { s in
                     var copy = s
                     // Show delta in the user's unit (×1.8 for °F, never +32) — B10.
@@ -114,6 +123,9 @@ struct AccuracyPanel: View {
                         autoOff: s.autoOff, sitingOK: s.sitingOK)
                     return copy
                 }
+            } else {
+                rainCalibrationLine = nil
+                rainCalibrationPaused = false
             }
         }
     }
@@ -139,6 +151,31 @@ struct AccuracyPanel: View {
                 if SkylineAccuracyCorrection.isEnabled(),
                    correctionLines.contains(where: { $0.autoOff && $0.sitingOK }) {
                     Text(AccuracyCorrectionCopy.autoOffFootnote)
+                        .font(.caption2)
+                        .foregroundStyle(Glass.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+    }
+
+    /// Rain-chance calibration (held-out Platt). One line, same card as bias correction.
+    /// The footnote shows only while the phase is paused.
+    @ViewBuilder
+    private var rainCalibrationSection: some View {
+        if let rainCalibrationLine {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("RAIN-CHANCE CALIBRATION")
+                    .font(.caption2.weight(.semibold)).foregroundStyle(Glass.secondaryText)
+                Text(rainCalibrationLine)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(Glass.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                if rainCalibrationPaused {
+                    Text(AccuracyCorrectionCopy.popAutoOffFootnote)
                         .font(.caption2)
                         .foregroundStyle(Glass.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)

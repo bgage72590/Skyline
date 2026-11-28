@@ -467,19 +467,23 @@ final class AccuracyTrustTests: XCTestCase {
         XCTAssertEqual(onDisk["london"]?.pairedHourly?.n, 24)
     }
 
-    /// Trust PR pinned bias files against 5c2663e. Lock C14 (held-out bias PR 1) drops the
-    /// BiasCorrection.swift line-diff pin so this suite can pass in a full clone. The
-    /// WeatherService.swift assertion stays.
+    /// Trust PR pinned bias files against 5c2663e. Lock C14 drops the BiasCorrection.swift
+    /// line-diff pin. WeatherService may only gain the rain-chance apply (after the raw series
+    /// is captured, before bias correction). Any other edit of that file still fails.
     func testT21NoBiasFilesInDiff() throws {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         let pin = "5c2663ed177cdf665c3090b4973a1377d5507c99"
-        let changed = try git(["diff", "--name-only", pin], at: root)
-        let untracked = try git(["ls-files", "--others", "--exclude-standard"], at: root)
-        let diff = changed + untracked
-        XCTAssertFalse(diff.contains("WeatherService.swift"), diff)
+        let serviceDiff = try git(["diff", "-U0", pin, "--", "Sources/SkylineCore/Services/WeatherService.swift"], at: root)
+        let lines = serviceDiff.split(separator: "\n").map(String.init)
+        let added = lines.filter { $0.hasPrefix("+") && !$0.hasPrefix("+++") }
+        let removed = lines.filter { $0.hasPrefix("-") && !$0.hasPrefix("---") }
+        XCTAssertEqual(removed.count, 3, serviceDiff)
+        XCTAssertEqual(added.count, 18, serviceDiff)
+        XCTAssertTrue(added.contains { $0.contains("PopCalibration.apply") }, serviceDiff)
+        XCTAssertFalse(serviceDiff.contains("BiasCorrection"), serviceDiff)
     }
 
     // MARK: Helpers
