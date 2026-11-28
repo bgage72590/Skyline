@@ -317,14 +317,14 @@ final class RadarImageCache {
             // CR #7.6: a frame that renders smooth never falls back to blocky tiles (no mixed loop): if
             // its raster isn't available, the tile is retried with back-off and the frame is held.
             guard let raster = await rasters.raster(base: rasterBase) else { return .transientFailure }
-            if slot == nil {
+            guard let slot else {
                 return await untypedRaster(raster: raster, tile: tile, smoothing: smoothing, maskTemplate: maskTemplate, masks: masks)
             }
             return await typedRaster(raster: raster, tile: tile, smoothing: smoothing, maskTemplate: maskTemplate,
                                      masks: masks, precip: precip, slot: slot)
         }
         let outcome = await fetchRaw(session: session, url: imageURL)
-        if slot == nil {
+        guard let slot else {
             guard let maskTemplate, let tile, case .image(let decoded, let data) = outcome else { return outcome.decodedOutcome }
             return await untypedComposite(decoded: decoded, data: data, tile: tile, maskTemplate: maskTemplate, masks: masks)
         }

@@ -8,9 +8,9 @@ import ImageIO
 /// Pixels are already premultiplied by `RadarTilePacker.render`; NEXRAD alpha is 0 or 255, so the
 /// RGB the LUT sees is the legend colour. The QC mask is applied after the recolour, the same way
 /// `RadarQC.masked` builds its image (premultiplied last, not `RadarQC.image`, which would multiply again).
-enum PrecipTypeCG {
-    static func recolorComposite(_ image: CGImage, tile: RadarQCMask.TileID, types: [UInt8],
-                                mask: [UInt8]?) -> (image: CGImage, png: Data, lutMisses: Int)? {
+public enum PrecipTypeCG {
+    public static func recolorComposite(_ image: CGImage, tile: RadarQCMask.TileID, types: [UInt8],
+                                       mask: [UInt8]?) -> (image: CGImage, png: Data, lutMisses: Int)? {
         guard types.contains(where: { $0 >= 2 }) else { return nil }
         let w = image.width, h = image.height
         guard w == RadarQC.tileSize, h == RadarQC.tileSize, types.count == w * h else { return nil }
