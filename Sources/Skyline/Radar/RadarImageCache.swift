@@ -56,6 +56,8 @@ final class RadarImageCache {
     nonisolated let maskStore: RadarQCMaskStore
     /// Item 4: one N0B scan raster per frame, shared by every local-site tile and zoom.
     nonisolated let rasterStore: RadarRasterStoreBox
+    /// MRMS PrecipFlag masks. Tiles look and move on; a miss starts a fetch that does not hold a tile slot.
+    nonisolated let precipStore: PrecipFlagStore
 
     private init() {
         let config = URLSessionConfiguration.default
@@ -77,6 +79,10 @@ final class RadarImageCache {
         let s = session
         maskStore = RadarQCMaskStore { url in await Self.fetchMaskAlpha(session: s, url: url) }
         rasterStore = RadarRasterStoreBox(RidgeRasterStore { url in await Self.fetchData(session: s, url: url) })
+        precipStore = PrecipFlagStore(fetch: { url in await Self.fetchData(session: s, url: url, maxBytes: 1 << 20) },
+                                      onResolved: { _ in
+            DispatchQueue.main.async { MainActor.assumeIsolated { RadarImageCache.shared.precipMaskArrived() } }
+        })
         // Decoded RGBA bytes; live tiles are held by the radar view anyway, so this bridges tiles pruned
         // after a pan and re-requested on pan-back without a network trip (24 MB ≈ 96 tiles; restored
         // from 8 MB in build 35, radar-pan-diagnosis fix 3). `-SkylineDecodedCacheMB N` is a measurement hook.
@@ -117,8 +123,8 @@ final class RadarImageCache {
         urlCache.memoryCapacity = 4 << 20
         pruneFailures()
         // Scan rasters (~1 MB each, up to 40) and QC masks are only needed to cut new tiles.
-        let rasters = rasterStore.store, masks = maskStore
-        Task { await rasters.purge(); await masks.purge() }
+        let rasters = rasterStore.store, masks = maskStore, precip = precipStore
+        Task { await rasters.purge(); await masks.purge(); await precip.purge() }
     }
 
     private func pruneFailures() {
@@ -134,6 +140,17 @@ final class RadarImageCache {
     var isOnline: Bool { lastPathSatisfied }
 
     /// The radar window became visible again: re-request tiles whose back-off expired while it was hidden.
+    /// A precip mask landed. Provisional tiles that have not given up are asked again, so the typed
+    /// tile replaces the normal-coloured one. A tile that already exhausted its retries stays untyped.
+    func precipMaskArrived() {
+        for key in provisional where !gaveUp.contains(key) && key.contains("pt=") {
+            transient[key] = nil
+        }
+        NotificationCenter.default.post(name: Self.retryNotification, object: nil)
+    }
+
+    func precipHeldBytes() async -> Int { await precipStore.heldBytes }
+
     func requestRetryWhenVisible() {
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: Self.retryNotification, object: nil)
@@ -175,8 +192,9 @@ final class RadarImageCache {
         images.totalCostLimit = critical ? 1 << 20 : Self.normalCacheBytes / 4
         if critical { images.removeAllObjects() }
         // CR #7.5: scan rasters (~1 MB each) shrink too; the shown loop re-fetches what it needs.
-        let rasters = rasterStore.store
-        Task { await rasters.trim(keep: critical ? 2 : 12) }
+        let rasters = rasterStore.store, precip = precipStore
+        let keep = critical ? 2 : 12
+        Task { await rasters.trim(keep: keep); await precip.trim(keep: keep) }
         urlCache.memoryCapacity = 0
         urlCache.memoryCapacity = 1 << 20
         restoreTask?.cancel()
@@ -186,6 +204,7 @@ final class RadarImageCache {
             self.images.totalCostLimit = Self.normalCacheBytes
             self.urlCache.memoryCapacity = 4 << 20
             await self.rasterStore.store.restore()
+            await self.precipStore.restore()
         }
     }
 
@@ -248,7 +267,8 @@ final class RadarImageCache {
         let key = url.absoluteString
         let session = self.session
         Task {
-            let outcome = await Self.fetchDecoded(session: session, url: url, masks: maskStore, rasters: rasterStore.store)
+            let outcome = await Self.fetchDecoded(session: session, url: url, masks: maskStore,
+                                                  rasters: rasterStore.store, precip: precipStore)
             inFlight -= 1
             defer { pump() }
             var image: RadarTile?
@@ -287,32 +307,90 @@ final class RadarImageCache {
     }
 
     nonisolated private static func fetchDecoded(session: URLSession, url: URL, masks: RadarQCMaskStore,
-                                                 rasters: RidgeRasterStore) async -> Outcome {
+                                                 rasters: RidgeRasterStore, precip: PrecipFlagStore) async -> Outcome {
         // False-green fix: a NEXRAD tile may carry an MRMS QC mask in its fragment (RadarQC).
         let (imageURL, maskTemplate, tile, rasterBase, smoothing) = RadarQC.split(url)
+        // `pt=` is absent on RainViewer, HRRR, rainfall totals, outside-CONUS sites, and when the toggle is off.
+        let slot = RadarPrecipTag.slot(in: url)
         // Item 4: local-site frames render smoothly from the scan raster; IEM's tile is the fallback.
         if let rasterBase, let tile {
             // CR #7.6: a frame that renders smooth never falls back to blocky tiles (no mixed loop): if
             // its raster isn't available, the tile is retried with back-off and the frame is held.
             guard let raster = await rasters.raster(base: rasterBase) else { return .transientFailure }
-            let mask: [UInt8]? = if let maskTemplate {
-                await masks.mask(template: maskTemplate, tile: RadarQCMask.maskTile(for: tile).tile)
-            } else { nil }
-            let wantsMask = maskTemplate != nil
-            let rendered: RadarTile? = await onDecodeQueue {
-                var px = raster.renderTile(z: tile.z, x: tile.x, y: tile.y, t: smoothing ?? 1)
-                // Straight legend RGB. Scale alpha only; RadarQC.image premultiplies once for Quartz.
-                if let mask { RadarQCMask.apply(rgba: &px, tile: tile, mask: mask, straightAlpha: true) }
-                guard px.contains(where: { $0 != 0 }) else { return nil }
-                guard let img = RadarQC.image(rgba: px), let png = RadarQC.png(img) else { return nil }
-                return pack(img, encoded: png)
+            if slot == nil {
+                return await untypedRaster(raster: raster, tile: tile, smoothing: smoothing, maskTemplate: maskTemplate, masks: masks)
             }
-            // An empty render is "nothing here", like IEM's blank tile.
-            guard let rendered else { return .missing }
-            return wantsMask && mask == nil ? .provisional(rendered) : .image(rendered)
+            return await typedRaster(raster: raster, tile: tile, smoothing: smoothing, maskTemplate: maskTemplate,
+                                     masks: masks, precip: precip, slot: slot)
         }
         let outcome = await fetchRaw(session: session, url: imageURL)
-        guard let maskTemplate, let tile, case .image(let decoded, let data) = outcome else { return outcome.decodedOutcome }
+        if slot == nil {
+            guard let maskTemplate, let tile, case .image(let decoded, let data) = outcome else { return outcome.decodedOutcome }
+            return await untypedComposite(decoded: decoded, data: data, tile: tile, maskTemplate: maskTemplate, masks: masks)
+        }
+        guard let tile, case .image(let decoded, let data) = outcome else { return outcome.decodedOutcome }
+        return await typedComposite(decoded: decoded, data: data, tile: tile, maskTemplate: maskTemplate,
+                                    masks: masks, precip: precip, slot: slot)
+    }
+
+    /// Today's raster tile, byte for byte. No precip lookup.
+    nonisolated private static func untypedRaster(raster: RidgeRaster, tile: RadarQCMask.TileID, smoothing: Double?,
+                                                  maskTemplate: String?, masks: RadarQCMaskStore) async -> Outcome {
+        let mask: [UInt8]? = if let maskTemplate {
+            await masks.mask(template: maskTemplate, tile: RadarQCMask.maskTile(for: tile).tile)
+        } else { nil }
+        let wantsMask = maskTemplate != nil
+        let rendered: RadarTile? = await onDecodeQueue {
+            var px = raster.renderTile(z: tile.z, x: tile.x, y: tile.y, t: smoothing ?? 1)
+            // Straight legend RGB. Scale alpha only; RadarQC.image premultiplies once for Quartz.
+            if let mask { RadarQCMask.apply(rgba: &px, tile: tile, mask: mask, straightAlpha: true) }
+            guard px.contains(where: { $0 != 0 }) else { return nil }
+            guard let img = RadarQC.image(rgba: px), let png = RadarQC.png(img) else { return nil }
+            return pack(img, encoded: png)
+        }
+        // An empty render is "nothing here", like IEM's blank tile.
+        guard let rendered else { return .missing }
+        return wantsMask && mask == nil ? .provisional(rendered) : .image(rendered)
+    }
+
+    nonisolated private static func typedRaster(raster: RidgeRaster, tile: RadarQCMask.TileID, smoothing: Double?,
+                                                maskTemplate: String?, masks: RadarQCMaskStore,
+                                                precip: PrecipFlagStore, slot: Date) async -> Outcome {
+        let field = await precip.fieldIfReady(slot: slot)
+        let types = field?.typeTile(z: tile.z, x: tile.x, y: tile.y) ?? []
+        let snow = types.contains { $0 >= 2 }
+        if field == nil || !snow {
+            let today = await untypedRaster(raster: raster, tile: tile, smoothing: smoothing, maskTemplate: maskTemplate, masks: masks)
+            guard field == nil else { return today } // cached mask with no snow or hail: today's bytes
+            switch today {
+            case .missing, .transientFailure:
+                return today // clear sky does not start an MRMS fetch
+            case .image(let rendered), .provisional(let rendered):
+                await precip.demand(slot: slot)
+                return .provisional(rendered)
+            }
+        }
+        let mask: [UInt8]? = if let maskTemplate {
+            await masks.mask(template: maskTemplate, tile: RadarQCMask.maskTile(for: tile).tile)
+        } else { nil }
+        let rendered: RadarTile? = await onDecodeQueue {
+            var px = raster.renderTile(z: tile.z, x: tile.x, y: tile.y, t: smoothing ?? 1)
+            _ = PrecipTypeRecolor.apply(rgba: &px, types: types, palette: .n0b)
+            if let mask { RadarQCMask.apply(rgba: &px, tile: tile, mask: mask, straightAlpha: true) }
+            guard px.contains(where: { $0 != 0 }) else { return nil }
+            guard let img = RadarQC.image(rgba: px), let png = RadarQC.png(img) else { return nil }
+            return pack(img, encoded: png)
+        }
+        if let rendered {
+            return maskTemplate != nil && mask == nil ? .provisional(rendered) : .image(rendered)
+        }
+        // Encode failed: normal colours, never a blank tile.
+        return await untypedRaster(raster: raster, tile: tile, smoothing: smoothing, maskTemplate: maskTemplate, masks: masks)
+    }
+
+    /// Today's composite tile. No precip lookup.
+    nonisolated private static func untypedComposite(decoded: CGImage, data: Data, tile: RadarQCMask.TileID,
+                                                    maskTemplate: String, masks: RadarQCMaskStore) async -> Outcome {
         let m = RadarQCMask.maskTile(for: tile)
         // CR #6.3: no mask (503 for a missing slot, offline…) → show unmasked for now, retry later.
         guard let mask = await masks.mask(template: maskTemplate, tile: m.tile) else {
@@ -324,6 +402,37 @@ final class RadarImageCache {
             guard let masked = RadarQC.masked(decoded, tile: tile, mask: mask) else { return .provisional(pack(decoded, encoded: data)) }
             return .image(pack(masked.image, encoded: masked.png))
         }
+    }
+
+    nonisolated private static func typedComposite(decoded: CGImage, data: Data, tile: RadarQCMask.TileID,
+                                                  maskTemplate: String?, masks: RadarQCMaskStore,
+                                                  precip: PrecipFlagStore, slot: Date) async -> Outcome {
+        let field = await precip.fieldIfReady(slot: slot)
+        let types = field?.typeTile(z: tile.z, x: tile.x, y: tile.y) ?? []
+        if let field, types.contains(where: { $0 >= 2 }) {
+            let mask: [UInt8]? = if let maskTemplate {
+                await masks.mask(template: maskTemplate, tile: RadarQCMask.maskTile(for: tile).tile)
+            } else { nil }
+            let painted: RadarTile? = await onDecodeQueue {
+                guard let out = PrecipTypeCG.recolorComposite(decoded, tile: tile, types: types, mask: mask) else { return nil }
+                return pack(out.image, encoded: out.png)
+            }
+            if let painted {
+                return maskTemplate != nil && mask == nil ? .provisional(painted) : .image(painted)
+            }
+        }
+        let today: Outcome
+        if let maskTemplate {
+            today = await untypedComposite(decoded: decoded, data: data, tile: tile, maskTemplate: maskTemplate, masks: masks)
+        } else {
+            today = .image(pack(decoded, encoded: data))
+        }
+        guard field == nil else { return today }
+        let echo = await onDecodeQueue { (RadarQC.alpha(of: decoded) ?? []).contains { $0 > 0 } }
+        guard echo else { return today }
+        await precip.demand(slot: slot)
+        if case .image(let tile) = today { return .provisional(tile) }
+        return today
     }
 
     nonisolated private static func onDecodeQueue<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {

@@ -1,0 +1,436 @@
+{
+ "grid": {
+  "w": 7000,
+  "h": 3500,
+  "lat0": 54.995,
+  "lon0": -129.995,
+  "d": 0.01,
+  "flagOffset": -3
+ },
+ "classes": {
+  "0": "untyped",
+  "1": "rain",
+  "2": "snow",
+  "3": "hail"
+ },
+ "pointSampling": "row=round((54.995-lat)/0.01), col=round((lon+129.995)/0.01); rows run south",
+ "snow": {
+  "file": "MRMS_PrecipFlag_00.00_20261128-184400.grib2.gz",
+  "flagCounts": {
+   "-3": 8313611,
+   "0": 15389307,
+   "1": 343354,
+   "3": 233383,
+   "6": 1,
+   "10": 220344
+  },
+  "classCounts": {
+   "0": 23702918,
+   "1": 563699,
+   "2": 233383,
+   "3": 0
+  },
+  "rleRuns": 74992,
+  "classGridSha256": "e222393692debe74e17ff20d3fba607dc7cc3772c5a8f0db31c7519896457276",
+  "samples": [
+   {
+    "name": "Bridgeport",
+    "lat": 41.1865,
+    "lon": -73.195,
+    "class": 0
+   },
+   {
+    "name": "Casper WY",
+    "lat": 42.8666,
+    "lon": -106.3131,
+    "class": 2
+   },
+   {
+    "name": "Jackson WY",
+    "lat": 43.4799,
+    "lon": -110.7624,
+    "class": 0
+   },
+   {
+    "name": "Cheyenne",
+    "lat": 41.14,
+    "lon": -104.82,
+    "class": 1
+   },
+   {
+    "name": "Buffalo",
+    "lat": 42.8864,
+    "lon": -78.8784,
+    "class": 0
+   },
+   {
+    "name": "Syracuse",
+    "lat": 43.0481,
+    "lon": -76.1474,
+    "class": 1
+   },
+   {
+    "name": "Rochester NY",
+    "lat": 43.1566,
+    "lon": -77.6088,
+    "class": 0
+   },
+   {
+    "name": "Denver",
+    "lat": 39.7392,
+    "lon": -104.9903,
+    "class": 0
+   },
+   {
+    "name": "Missoula",
+    "lat": 46.8721,
+    "lon": -113.994,
+    "class": 0
+   },
+   {
+    "name": "Billings",
+    "lat": 45.7833,
+    "lon": -108.5007,
+    "class": 0
+   },
+   {
+    "name": "Seattle",
+    "lat": 47.6062,
+    "lon": -122.3321,
+    "class": 0
+   },
+   {
+    "name": "Miami",
+    "lat": 25.7617,
+    "lon": -80.1918,
+    "class": 0
+   },
+   {
+    "name": "Offshore Atlantic",
+    "lat": 37.0,
+    "lon": -65.0,
+    "class": 0
+   },
+   {
+    "name": "Gulf",
+    "lat": 26.0,
+    "lon": -90.0,
+    "class": 0
+   },
+   {
+    "name": "Pacific NW sea",
+    "lat": 45.0,
+    "lon": -128.0,
+    "class": 0
+   },
+   {
+    "name": "Dallas",
+    "lat": 32.7767,
+    "lon": -96.797,
+    "class": 0
+   },
+   {
+    "name": "Chicago",
+    "lat": 41.8781,
+    "lon": -87.6298,
+    "class": 0
+   },
+   {
+    "name": "Minneapolis",
+    "lat": 44.9778,
+    "lon": -93.265,
+    "class": 0
+   },
+   {
+    "name": "Denver2",
+    "lat": 39.8,
+    "lon": -105.5,
+    "class": 1
+   },
+   {
+    "name": "N Rockies",
+    "lat": 44.0,
+    "lon": -108.0,
+    "class": 0
+   }
+  ]
+ },
+ "hail": {
+  "file": "MRMS_PrecipFlag_00.00_20260702-220000.grib2.gz",
+  "flagCounts": {
+   "-3": 8393551,
+   "0": 15437975,
+   "1": 613639,
+   "6": 32605,
+   "7": 14557,
+   "10": 417,
+   "91": 4622,
+   "96": 2634
+  },
+  "classCounts": {
+   "0": 23831526,
+   "1": 653917,
+   "2": 0,
+   "3": 14557
+  },
+  "rleRuns": 84723,
+  "classGridSha256": "e4abcff7a3a3f178077c2ed1287d232d42659ce565d84c0d0eb1e1f25afdcf4a",
+  "samples": [
+   {
+    "name": "Bridgeport",
+    "lat": 41.1865,
+    "lon": -73.195,
+    "class": 0
+   },
+   {
+    "name": "Casper WY",
+    "lat": 42.8666,
+    "lon": -106.3131,
+    "class": 0
+   },
+   {
+    "name": "Jackson WY",
+    "lat": 43.4799,
+    "lon": -110.7624,
+    "class": 0
+   },
+   {
+    "name": "Cheyenne",
+    "lat": 41.14,
+    "lon": -104.82,
+    "class": 0
+   },
+   {
+    "name": "Buffalo",
+    "lat": 42.8864,
+    "lon": -78.8784,
+    "class": 0
+   },
+   {
+    "name": "Syracuse",
+    "lat": 43.0481,
+    "lon": -76.1474,
+    "class": 0
+   },
+   {
+    "name": "Rochester NY",
+    "lat": 43.1566,
+    "lon": -77.6088,
+    "class": 0
+   },
+   {
+    "name": "Denver",
+    "lat": 39.7392,
+    "lon": -104.9903,
+    "class": 0
+   },
+   {
+    "name": "Missoula",
+    "lat": 46.8721,
+    "lon": -113.994,
+    "class": 0
+   },
+   {
+    "name": "Billings",
+    "lat": 45.7833,
+    "lon": -108.5007,
+    "class": 0
+   },
+   {
+    "name": "Seattle",
+    "lat": 47.6062,
+    "lon": -122.3321,
+    "class": 1
+   },
+   {
+    "name": "Miami",
+    "lat": 25.7617,
+    "lon": -80.1918,
+    "class": 0
+   },
+   {
+    "name": "Offshore Atlantic",
+    "lat": 37.0,
+    "lon": -65.0,
+    "class": 0
+   },
+   {
+    "name": "Gulf",
+    "lat": 26.0,
+    "lon": -90.0,
+    "class": 0
+   },
+   {
+    "name": "Pacific NW sea",
+    "lat": 45.0,
+    "lon": -128.0,
+    "class": 0
+   },
+   {
+    "name": "Dallas",
+    "lat": 32.7767,
+    "lon": -96.797,
+    "class": 0
+   },
+   {
+    "name": "Chicago",
+    "lat": 41.8781,
+    "lon": -87.6298,
+    "class": 0
+   },
+   {
+    "name": "Minneapolis",
+    "lat": 44.9778,
+    "lon": -93.265,
+    "class": 0
+   },
+   {
+    "name": "Denver2",
+    "lat": 39.8,
+    "lon": -105.5,
+    "class": 0
+   },
+   {
+    "name": "N Rockies",
+    "lat": 44.0,
+    "lon": -108.0,
+    "class": 0
+   }
+  ]
+ },
+ "goldenTiles": [
+  {
+   "input": "n0q_202611281845_6_12_22.png",
+   "z": 6,
+   "x": 12,
+   "y": 22,
+   "typeTileSha256": "97aaf8e5a978459ddcb0b654f8091207ee513a6fcaba0ef2afb8a7c6de3b22bd",
+   "typeCounts": {
+    "0": 63230,
+    "1": 951,
+    "2": 1355,
+    "3": 0
+   },
+   "inputRGBASha256": "8c40a9e8b304238d2ac44d89b62eb335645389b0a3d1dc3c79cfbe4c11e5a8d6",
+   "outputRGBASha256": "5ad83707bb160ba5c857489062a8cc6677a85ff00b88175d9ace06eead29bcb9",
+   "recoloredPixels": 1210,
+   "lutMisses": 0,
+   "inputUniqueColors": 105,
+   "outputUniqueColors": 115
+  },
+  {
+   "input": "n0q_202611281845_6_12_23.png",
+   "z": 6,
+   "x": 12,
+   "y": 23,
+   "typeTileSha256": "e6d9718e1fb89aaf926b3a7e5b603c973634aea77afdee7ce1ca83283ff2eef7",
+   "typeCounts": {
+    "0": 52259,
+    "1": 735,
+    "2": 12542,
+    "3": 0
+   },
+   "inputRGBASha256": "ab90d0e575ad53bbe1132b11f0c9f8992cf95881dd7bc0da4db1619ff1161651",
+   "outputRGBASha256": "e21d9cd67532cb17e74aec2b090ab4a25755370a82f8c5a18405481ce1b8521e",
+   "recoloredPixels": 11399,
+   "lutMisses": 0,
+   "inputUniqueColors": 133,
+   "outputUniqueColors": 143
+  },
+  {
+   "input": "n0q_202611281845_6_12_24.png",
+   "z": 6,
+   "x": 12,
+   "y": 24,
+   "typeTileSha256": "9f9f3d391952fa2a6ea484cd0b81ae49a962cdb2cda3e4bcde2cab3656e4b64c",
+   "typeCounts": {
+    "0": 60496,
+    "1": 2438,
+    "2": 2602,
+    "3": 0
+   },
+   "inputRGBASha256": "7dd9a3f217cad00a49cf90b65f75008d341a78540fa04924de948b801d459efc",
+   "outputRGBASha256": "1bceced44658d118f3927800b55536a793bdb19c93bd697eb9c5be69fe5147b5",
+   "recoloredPixels": 2106,
+   "lutMisses": 0,
+   "inputUniqueColors": 119,
+   "outputUniqueColors": 134
+  },
+  {
+   "input": "n0q_202611281845_6_13_22.png",
+   "z": 6,
+   "x": 13,
+   "y": 22,
+   "typeTileSha256": "9ffed536bf810a88b2700a64033aa0918461bbee5db083784474e2abbde6fd50",
+   "typeCounts": {
+    "0": 65472,
+    "1": 45,
+    "2": 19,
+    "3": 0
+   },
+   "inputRGBASha256": "a9de63f528ae6e012acde8a3578a84d4d6bc94cb45404bb7be94e8c366b4f170",
+   "outputRGBASha256": "b7c6a4cad280278c90a715b06cb13c14023f6c429e6722033698a4e7705fb610",
+   "recoloredPixels": 19,
+   "lutMisses": 0,
+   "inputUniqueColors": 97,
+   "outputUniqueColors": 101
+  },
+  {
+   "input": "n0q_202611281845_6_13_23.png",
+   "z": 6,
+   "x": 13,
+   "y": 23,
+   "typeTileSha256": "c67fd282addbcb1a4cb448ea06f381a205db1aafd3ea728afbf05fac70ff5eab",
+   "typeCounts": {
+    "0": 27873,
+    "1": 27101,
+    "2": 10562,
+    "3": 0
+   },
+   "inputRGBASha256": "5d521ad38cd6db449cfd3a219bd472e1c45cdc3bc7e181b7853cf4c9fc552c7a",
+   "outputRGBASha256": "d85e6eaf5754d4afb802b58df08b92caad6c999dfcfd89691224292c6bd3df80",
+   "recoloredPixels": 10025,
+   "lutMisses": 0,
+   "inputUniqueColors": 143,
+   "outputUniqueColors": 159
+  },
+  {
+   "input": "n0q_202611281845_6_13_24.png",
+   "z": 6,
+   "x": 13,
+   "y": 24,
+   "typeTileSha256": "e87b401913e0be38fc4b3ae5641101f9af1b3afb31dc342b746d3cc173845bf8",
+   "typeCounts": {
+    "0": 52571,
+    "1": 9599,
+    "2": 3366,
+    "3": 0
+   },
+   "inputRGBASha256": "11b18fb4dc71693458e945e1fecc51767dfeb26165b59ce1b822478343e00a7d",
+   "outputRGBASha256": "275d2c823a6ba267900d75f2e692c129478e3f806e88e3cc85d02378d4459c0c",
+   "recoloredPixels": 3049,
+   "lutMisses": 0,
+   "inputUniqueColors": 135,
+   "outputUniqueColors": 150
+  }
+ ],
+ "goldenHailTile": {
+  "input": "n0q_202607022200_6_15_23.png",
+  "z": 6,
+  "x": 15,
+  "y": 23,
+  "typeTileSha256": "ed2793d067e5761f8387bb11b11684839063a8957ba068ebaed248b29ddd9fa5",
+  "typeCounts": {
+   "0": 51547,
+   "1": 13254,
+   "2": 0,
+   "3": 735
+  },
+  "inputRGBASha256": "0af21eb6ededb42eaecba8a73dfd0f9e276f12148fefe489f48b6c6edd71a94d",
+  "outputRGBASha256": "d64a07ca6074b4cc3c97d5388c4291cc44b703f1942b5ab208a2fa7a60731542",
+  "recoloredPixels": 731,
+  "lutMisses": 0,
+  "inputUniqueColors": 153,
+  "outputUniqueColors": 160
+ }
+}

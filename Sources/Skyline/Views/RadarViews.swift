@@ -136,7 +136,8 @@ struct ExpandedRadarView: View {
                 HStack(alignment: .bottom) {
                     RadarLegend(provider: radar.provider, layer: radar.layer,
                                 showsForecastNote: radar.hasForecastFrames,
-                                showingForecastFrame: radar.currentFrame?.isForecast == true)
+                                showingForecastFrame: radar.currentFrame?.isForecast == true,
+                                showsPrecipType: radar.showsPrecipTypeToggle && radar.precipType)
                         .padding(10)
                         .glassChip(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     Spacer()
@@ -398,6 +399,16 @@ struct RadarOptions: View {
                     .toggleStyle(.checkbox)
                     .font(.caption.weight(.semibold))
                     .help("Adds the next 2 hours from the NOAA HRRR model after “Now”. It's a forecast, not radar.")
+                if radar.showsPrecipTypeToggle {
+                    // Stays in the layout on a forecast frame (greyed) so the panel doesn't change height.
+                    let forecastFrame = radar.currentFrame?.isForecast == true
+                    Toggle(RadarPrecipTag.toggleTitle, isOn: Binding(get: { radar.precipType }, set: { radar.setPrecipType($0) }))
+                        .toggleStyle(.checkbox)
+                        .font(.caption.weight(.semibold))
+                        .disabled(forecastFrame)
+                        .opacity(forecastFrame ? 0.35 : 1)
+                        .help(RadarPrecipTag.toggleHelp)
+                }
                 HStack(spacing: 6) {
                     Text("Loop").font(.caption2.weight(.semibold)).foregroundStyle(Glass.secondaryText)
                     Picker("Loop length", selection: Binding(get: { radar.range }, set: { radar.setRange($0) })) {
@@ -635,6 +646,8 @@ struct RadarLegend: View {
     var showsForecastNote = false
     /// When true, show REFP rain/snow/mix colours instead of the dBZ ramp.
     var showingForecastFrame = false
+    /// Snow and hail swatches under the dBZ bar. The HRRR forecast legend is unchanged.
+    var showsPrecipType = false
     @Environment(WeatherStore.self) private var store
 
     static let nexradStops: [(dbz: Int, color: Color)] = [
@@ -725,6 +738,7 @@ struct RadarLegend: View {
                     Text("Heavy · hail").frame(width: 70, alignment: .leading)
                 }
                 .font(.system(size: 10)).foregroundStyle(Glass.secondaryText)
+                if showsPrecipType { precipTypeRow }
             } else {
                 LinearGradient(colors: rainViewerColors, startPoint: .leading, endPoint: .trailing)
                     .frame(width: 196, height: 8)
@@ -739,6 +753,31 @@ struct RadarLegend: View {
                     .foregroundStyle(Color(red: 0.78, green: 0.62, blue: 1.0))
             }
         }
+    }
+
+    private var precipTypeRow: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                HStack(spacing: 2) {
+                    ForEach(0..<RadarPrecipTag.legendSnow.count, id: \.self) { i in
+                        swatch(RadarPrecipTag.legendSnow[i])
+                    }
+                    Text(RadarPrecipTag.snowLabel).font(.system(size: 10, weight: .medium))
+                }
+                HStack(spacing: 2) {
+                    swatch(RadarPrecipTag.legendHail)
+                    Text(RadarPrecipTag.hailLabel).font(.system(size: 10, weight: .medium))
+                }
+            }
+            Text(RadarPrecipTag.legendCaption).font(.system(size: 10)).foregroundStyle(Glass.secondaryText)
+            Text(RadarPrecipTag.caveat).font(.system(size: 10)).foregroundStyle(Glass.secondaryText)
+        }
+    }
+
+    private func swatch(_ rgb: (UInt8, UInt8, UInt8)) -> some View {
+        RoundedRectangle(cornerRadius: 2)
+            .fill(Color(red: Double(rgb.0) / 255, green: Double(rgb.1) / 255, blue: Double(rgb.2) / 255))
+            .frame(width: 12, height: 8)
     }
 
     private var rainViewerColors: [Color] {

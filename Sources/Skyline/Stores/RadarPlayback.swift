@@ -22,6 +22,10 @@ final class RadarPlayback {
     /// Future radar (T12): HRRR forecast frames after "now" (NEXRAD only). Persisted; off by default
     /// (radar-features §4) so a first launch stays on observed scans until the user opts in.
     private(set) var showsFuture: Bool = UserDefaults.standard.object(forKey: "radarFuture") as? Bool ?? false
+    /// Snow and hail recolour. On unless the user turned it off. `-SkylinePrecipType NO` forces it off
+    /// without writing the preference. Read once; never written at launch.
+    private let precipTypeForcedOff: Bool
+    private(set) var precipType: Bool
     /// Loop playback speed (½×…4×). Persisted.
     private(set) var playbackSpeed: RadarPlaybackSpeed = {
         let raw = UserDefaults.standard.double(forKey: "radarPlaybackSpeed")
@@ -106,6 +110,15 @@ final class RadarPlayback {
 
     init(service: WeatherService) {
         self.service = service
+        let forcedOff = LaunchArguments.bool(RadarPrecipTag.launchArgument) == false
+        precipTypeForcedOff = forcedOff
+        let stored = UserDefaults.standard.object(forKey: RadarPrecipTag.defaultsKey) as? Bool
+        precipType = RadarPrecipTag.isEnabled(stored: stored, forcedOff: forcedOff)
+    }
+
+    /// Shown for NEXRAD reflectivity inside the lower 48. Hidden, and never fetched, under the kill switch.
+    var showsPrecipTypeToggle: Bool {
+        provider == .nexrad && inCONUS && layer == .reflectivity && !precipTypeForcedOff
     }
 
     var currentFrame: RadarFrame? { frames.indices.contains(index) ? frames[index] : nil }
@@ -151,6 +164,14 @@ final class RadarPlayback {
         progress = 0
         progressGate.reset()
         loadedAt = nil
+    }
+
+    func setPrecipType(_ on: Bool) {
+        guard !precipTypeForcedOff, on != precipType else { return }
+        precipType = on
+        UserDefaults.standard.set(on, forKey: RadarPrecipTag.defaultsKey)
+        // In place, like smoothing: the index is not reloaded and the newest-scan check is not involved.
+        frames = RadarPrecipTag.apply(frames, on: on)
     }
 
     func setShowsFuture(_ on: Bool) {
@@ -269,7 +290,9 @@ final class RadarPlayback {
             errorMessage = new.isEmpty ? "No radar frames available." : nil
             // Retag / RainViewer option before the upgrade check and the id compare (A4a). A same-level
             // refresh is not a new set. The masked blocky→smooth case still resets, matching today.
-            switch RadarSmoothing.indexUpdate(current: frames, fetched: new, q: smoothing, index: index, isPlaying: isPlaying) {
+            // Strip `pt=` before the prefix check, then put it back on an upgrade or a reset.
+            switch RadarPrecipTag.framesAfterIndexUpdate(current: frames, fetched: new, on: precipType,
+                                                         q: smoothing, index: index, isPlaying: isPlaying) {
             case .unchanged:
                 break
             case .upgrade(let next):
