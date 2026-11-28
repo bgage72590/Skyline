@@ -1,0 +1,274 @@
+import Foundation
+
+/// Hidden kill switches for rain learning. Both default on, and both stay off while
+/// `AccuracyMeasurement` is off. No Settings row; launch arguments use the string `"NO"`.
+public enum RainLearning {
+    public enum Switch {
+        public static let weightsDefaultsKey = "SkylineRainLearning"
+        public static let calibrationDefaultsKey = "SkylineRainCalibration"
+
+        public static func isWeightsEnabled(defaults: UserDefaults = .standard) -> Bool {
+            AccuracyMeasurement.isEnabled(defaults: defaults)
+                && DefaultsFlag.value(defaults, weightsDefaultsKey, default: true)
+        }
+
+        public static func isCalibrationEnabled(defaults: UserDefaults = .standard) -> Bool {
+            AccuracyMeasurement.isEnabled(defaults: defaults)
+                && DefaultsFlag.value(defaults, calibrationDefaultsKey, default: true)
+        }
+    }
+}
+
+/// Gates and the inverse-Brier formula for learned hourly PoP multipliers.
+enum PopWeightConfig {
+    static let halfLifeDays = 14.0
+    static let exponent = 2.0
+    static let shrink = 40.0
+    static let floor = 0.35
+    static let cap = 3.0
+    static let brierFloor = 0.01
+    static let shortSamples = 20.0
+    static let shortDays = 3
+    static let longSamples = 40.0
+    static let longDays = 7
+    static let minWetHours = 12
+    static let minWetDays = 4
+    /// best_match is its own voter only when its PoP differs from gfs_seamless on more than this
+    /// share of hours where both are finite. HRRR is never a voter.
+    static let independentBestMatchShare = 0.03
+}
+
+/// Learned per-city hourly rain-chance multipliers. Scans verified records itself so NWS, which has
+/// no precipitation amount, can still vote. `SourceScore.rainDays` is not used.
+enum PopWeightLearner {
+    static func ageWeight(valid: Date, asOf: Date) -> Double {
+        let ageDays = max(0, asOf.timeIntervalSince(valid) / 86400)
+        return pow(0.5, ageDays / PopWeightConfig.halfLifeDays)
+    }
+
+    /// True when best_match PoP is not just a copy of GFS. Compared after clipping to [0, 100].
+    static func bestMatchIsIndependentVoter(_ records: [VerifiedRecord]) -> Bool {
+        var both = 0
+        var differ = 0
+        for rec in records {
+            guard let bm = rec.r.values(.bestMatch)?.pop, bm.isFinite,
+                  let gfs = rec.r.values(.gfs)?.pop, gfs.isFinite else { continue }
+            both += 1
+            if clipPop(bm) != clipPop(gfs) { differ += 1 }
+        }
+        guard both > 0 else { return false }
+        return Double(differ) / Double(both) > PopWeightConfig.independentBestMatchShare
+    }
+
+    /// Eligible voters only. Fewer than two eligible sources omits the bucket (neutral multipliers).
+    static func proposal(records: [VerifiedRecord], now: Date) -> [LeadBucket: [VerificationSource: Double]] {
+        let independent = bestMatchIsIndependentVoter(records)
+        var out: [LeadBucket: [VerificationSource: Double]] = [:]
+        for bucket in LeadBucket.allCases {
+            let rows = records.filter { $0.r.bucket == bucket }
+            let needSamples = bucket == .h0to6 ? PopWeightConfig.shortSamples : PopWeightConfig.longSamples
+            let needDays = bucket == .h0to6 ? PopWeightConfig.shortDays : PopWeightConfig.longDays
+            var voters: [VerificationSource] = [.nws, .ecmwf, .icon, .gfs]
+            if independent { voters.append(.bestMatch) }
+            var errs: [VerificationSource: (brier: Double, n: Double)] = [:]
+            for source in voters {
+                var sumW = 0.0
+                var sumE = 0.0
+                var days = Set<Int>()
+                var wetHours = Set<Int>()
+                var wetDays = Set<Int>()
+                for rec in rows {
+                    guard let raw = pop(for: source, record: rec, bestMatchIndependent: independent),
+                          raw.isFinite, let wet = rec.o.wet else { continue }
+                    let w = ageWeight(valid: rec.r.valid, asOf: now)
+                    guard w.isFinite, w > 0 else { continue }
+                    let y = wet ? 1.0 : 0.0
+                    sumE += w * pow(clipPop(raw) / 100 - y, 2)
+                    sumW += w
+                    let day = Int(rec.r.valid.timeIntervalSince1970 / 86400)
+                    days.insert(day)
+                    if wet {
+                        wetHours.insert(Int(rec.r.valid.timeIntervalSince1970 / 3600))
+                        wetDays.insert(day)
+                    }
+                }
+                guard sumW >= needSamples, days.count >= needDays,
+                      wetHours.count >= PopWeightConfig.minWetHours,
+                      wetDays.count >= PopWeightConfig.minWetDays else { continue }
+                errs[source] = (max(sumE / sumW, PopWeightConfig.brierFloor), sumW)
+            }
+            guard errs.count >= 2 else { continue }
+            if let row = multipliers(errs: errs) { out[bucket] = row }
+        }
+        return out
+    }
+
+    /// Inverse-Brier^exponent, divided by the mean, shrunk by `n/(n+shrink)`, clamped to [0.35, 3].
+    /// Keys are `VerificationSource` raw values so the golden fixture can call this directly.
+    static func multipliers(errs: [VerificationSource: (brier: Double, n: Double)],
+                            exponent: Double = PopWeightConfig.exponent,
+                            shrink: Double = PopWeightConfig.shrink) -> [VerificationSource: Double]? {
+        guard errs.count >= 2 else { return nil }
+        let inv = errs.mapValues { pow(1 / max($0.brier, PopWeightConfig.brierFloor), exponent) }
+        let mean = inv.values.reduce(0, +) / Double(inv.count)
+        guard mean.isFinite, mean > 0 else { return nil }
+        var out: [VerificationSource: Double] = [:]
+        for (source, v) in inv {
+            let n = errs[source]?.n ?? 0
+            let shrunk = 1 + (v / mean - 1) * n / (n + shrink)
+            let clamped = min(max(shrunk, PopWeightConfig.floor), PopWeightConfig.cap)
+            if clamped.isFinite { out[source] = clamped }
+        }
+        return out.isEmpty ? nil : out
+    }
+
+    /// Golden-fixture form of `multipliers` (source name → Brier, n).
+    static func multipliers(named errs: [String: (brier: Double, n: Double)],
+                            exponent: Double = PopWeightConfig.exponent,
+                            shrink: Double = PopWeightConfig.shrink) -> [String: Double] {
+        let inv = errs.mapValues { pow(1 / max($0.brier, PopWeightConfig.brierFloor), exponent) }
+        let mean = inv.values.reduce(0, +) / Double(max(inv.count, 1))
+        var out: [String: Double] = [:]
+        for (name, v) in inv {
+            let n = errs[name]?.n ?? 0
+            let shrunk = 1 + (v / mean - 1) * n / (n + shrink)
+            out[name] = min(max(shrunk, PopWeightConfig.floor), PopWeightConfig.cap)
+        }
+        return out
+    }
+
+    private static func clipPop(_ pop: Double) -> Double { min(100, max(0, pop)) }
+
+    /// GFS with no finite gfs_seamless PoP uses best_match when best_match is not its own voter.
+    private static func pop(for source: VerificationSource, record: VerifiedRecord,
+                            bestMatchIndependent: Bool) -> Double? {
+        if source == .gfs, record.r.values(.gfs)?.pop == nil, !bestMatchIndependent {
+            return record.r.values(.bestMatch)?.pop
+        }
+        return record.r.values(source)?.pop
+    }
+}
+
+/// `applied-pop-weights.json`, version 1, beside `verified.jsonl`. Not synced.
+struct AppliedPopWeightStore: Codable, Equatable, Sendable {
+    static let fileName = "applied-pop-weights.json"
+    static let formatVersion = 1
+
+    struct Entry: Codable, Equatable, Sendable {
+        var localDay: String
+        var timeZoneIdentifier: String?
+        var multipliers: [LeadBucket: [VerificationSource: Double]]
+
+        init(localDay: String, timeZoneIdentifier: String? = nil,
+             multipliers: [LeadBucket: [VerificationSource: Double]] = [:]) {
+            self.localDay = localDay
+            self.timeZoneIdentifier = timeZoneIdentifier
+            self.multipliers = multipliers
+        }
+
+        // String keys, so the file is a JSON object and `.sortedKeys` orders `0-6h` before `6-24h`.
+        // A dictionary of enums encodes as an alternating array, which does not sort.
+        private enum CodingKeys: String, CodingKey {
+            case localDay, timeZoneIdentifier, multipliers
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(localDay, forKey: .localDay)
+            try container.encodeIfPresent(timeZoneIdentifier, forKey: .timeZoneIdentifier)
+            var flat: [String: [String: Double]] = [:]
+            for (bucket, row) in multipliers {
+                var inner: [String: Double] = [:]
+                for (source, value) in row { inner[source.rawValue] = value }
+                flat[bucket.rawValue] = inner
+            }
+            try container.encode(flat, forKey: .multipliers)
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            localDay = try container.decode(String.self, forKey: .localDay)
+            timeZoneIdentifier = try container.decodeIfPresent(String.self, forKey: .timeZoneIdentifier)
+            let flat = try container.decodeIfPresent([String: [String: Double]].self, forKey: .multipliers) ?? [:]
+            var decoded: [LeadBucket: [VerificationSource: Double]] = [:]
+            for (bucketName, row) in flat {
+                guard let bucket = LeadBucket(rawValue: bucketName) else { continue }
+                var inner: [VerificationSource: Double] = [:]
+                for (sourceName, value) in row {
+                    guard let source = VerificationSource(rawValue: sourceName) else { continue }
+                    inner[source] = value
+                }
+                if !inner.isEmpty { decoded[bucket] = inner }
+            }
+            multipliers = decoded
+        }
+    }
+
+    var version: Int = formatVersion
+    var locations: [String: Entry] = [:]
+
+    init(locations: [String: Entry] = [:]) { self.locations = locations }
+
+    struct LoadResult: Sendable {
+        var store: AppliedPopWeightStore
+        var readOnly: Bool
+    }
+
+    /// Unknown, missing, or higher `version` → empty and read-only (the file is left untouched).
+    /// Undecodable JSON, or version 1 with a body that does not decode → empty and writable.
+    static func load(from directory: URL) -> LoadResult {
+        let url = directory.appendingPathComponent(fileName)
+        guard let data = try? Data(contentsOf: url) else {
+            return LoadResult(store: AppliedPopWeightStore(), readOnly: false)
+        }
+        return load(data: data)
+    }
+
+    static func load(data: Data) -> LoadResult {
+        struct Probe: Decodable { var version: Int? }
+        guard let probe = try? JSONDecoder().decode(Probe.self, from: data) else {
+            return LoadResult(store: AppliedPopWeightStore(), readOnly: false)
+        }
+        guard probe.version == formatVersion else {
+            return LoadResult(store: AppliedPopWeightStore(), readOnly: true)
+        }
+        guard var decoded = try? JSONDecoder().decode(AppliedPopWeightStore.self, from: data) else {
+            return LoadResult(store: AppliedPopWeightStore(), readOnly: false)
+        }
+        decoded.sanitize()
+        return LoadResult(store: decoded, readOnly: false)
+    }
+
+    /// Drops non-finite, exactly-neutral, and out-of-range multipliers.
+    mutating func sanitize() {
+        for key in Array(locations.keys) {
+            var entry = locations[key]!
+            var kept: [LeadBucket: [VerificationSource: Double]] = [:]
+            for (bucket, row) in entry.multipliers {
+                var next: [VerificationSource: Double] = [:]
+                for (source, m) in row where m.isFinite && abs(m - 1) > 1e-12
+                    && m >= PopWeightConfig.floor && m <= PopWeightConfig.cap {
+                    next[source] = m
+                }
+                if !next.isEmpty { kept[bucket] = next }
+            }
+            entry.multipliers = kept
+            locations[key] = entry
+        }
+    }
+
+    func encoded() -> Data? {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        return try? enc.encode(self)
+    }
+
+    /// No-op when `readOnly` or when the bytes already on disk match.
+    func save(to directory: URL, readOnly: Bool) {
+        guard !readOnly, let data = encoded() else { return }
+        let url = directory.appendingPathComponent(Self.fileName)
+        if let existing = try? Data(contentsOf: url), existing == data { return }
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
+    }
+}

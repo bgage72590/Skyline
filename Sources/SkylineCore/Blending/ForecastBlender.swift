@@ -130,7 +130,8 @@ public enum ForecastBlender {
     ///   - minutely: the 15-minute nowcast; blended into precipitation for the next ~3 h.
     public static func blendHourly(openMeteo om: OpenMeteoResponse, nwsHourly: [NWSPeriod],
                                    now: Date, weights learned: BlendWeights = .neutral,
-                                   minutely: [MinutelyPrecipitation] = []) -> [HourlyForecast] {
+                                   minutely: [MinutelyPrecipitation] = [],
+                                   iconMinPoP: Double = hourlyPrecipitationIconMinPoP) -> [HourlyForecast] {
         let times = om.hourlyTimes
         guard !times.isEmpty else { return [] }
         let coordinate = Coordinate(latitude: om.latitude, longitude: om.longitude)
@@ -210,7 +211,7 @@ public enum ForecastBlender {
             let isDay = (models.lazy.compactMap { at(columns[$0]?["is_day"] ?? [], i) }.first ?? 1) >= 1
             let snow = weightedMean(samples("snowfall"))
             let code = precipitationType(reconcile(code: rawCode, precipitationProbability: pop, precipitation: precip,
-                                                   temperature: temp, leadHours: lead),
+                                                   temperature: temp, leadHours: lead, iconMinPoP: iconMinPoP),
                                          snowfall: snow, precipitation: precip, temperature: temp)
 
             result.append(HourlyForecast(
@@ -243,7 +244,8 @@ public enum ForecastBlender {
     public static func reconcile(code: Int, precipitationProbability pop: Double?, precipitation: Double?,
                                  temperature: Double,
                                  leadHours: Double? = nil,
-                                 radarEchoNearPin: Bool? = nil) -> Int {
+                                 radarEchoNearPin: Bool? = nil,
+                                 iconMinPoP: Double = hourlyPrecipitationIconMinPoP) -> Int {
         let condition = WeatherCondition(wmoCode: code)
         let p = pop ?? 0, amount = precipitation ?? 0
         // Dropdown review: a precipitation icon needs a chance the row prints (`HourlyDisplay.popCutoff`),
@@ -253,7 +255,7 @@ public enum ForecastBlender {
         // NT1+NT2: lead ≤ 3 h does not promote on PoP alone. Nil lead and lead > 3 h stay PoP-only (PR #33).
         let nearTerm = leadHours.map { $0 <= nearTermPrecipIconMaxLeadHours } ?? false
         let nearTermAffirmed = radarEchoNearPin == true || amount >= nearTermPrecipIconMinAmount
-        if !condition.isPrecipitation, condition.category != .fog, p >= hourlyPrecipitationIconMinPoP,
+        if !condition.isPrecipitation, condition.category != .fog, p >= iconMinPoP,
            !nearTerm || nearTermAffirmed {
             if temperature <= 0 { return amount >= 1 ? 73 : 71 }
             return amount >= 4 ? 65 : (amount >= 1 ? 63 : 61)
@@ -264,6 +266,7 @@ public enum ForecastBlender {
     /// Above this (°C, ~37 °F) snow is shown as rain: it can't plausibly be snowing at the surface.
     public static let snowToRainAbove = 2.8
     /// At or above this blended hourly rain chance (%), a dry non-fog code may promote to a precipitation icon.
+    /// Item 3 replaces this with a per-city learned cutoff trained on the stored raw blend PoP (the same series reconcile sees).
     public static let hourlyPrecipitationIconMinPoP = 35.0
     /// Lead (hours) at or below which dry→precip promote needs radar echo OR short-range amount.
     public static let nearTermPrecipIconMaxLeadHours = 3.0

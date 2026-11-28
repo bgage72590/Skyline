@@ -11,4 +11,12 @@ public enum AccuracyCorrectionCopy {
         let c = String(format: "%.2f", BiasCorrection.heldOutOnGainC)
         return "Needs at least \(BiasCorrection.heldOutMinDays) held-out days and a ≥\(f) °F (\(c) °C) cut to turn on. It stays on while it still helps, and pauses when it stops helping."
     }
+
+    public static let rainScoresCaption = "Rain scores grade Skyline’s forecast before rain-chance calibration."
+    public static let rainHowItWorksSuffix = " Rain-chance calibration, when it is on, adjusts the hourly rain chance after the icon is chosen. Scores on this page still grade the blend before that adjustment."
+    /// ≥7 held-out days and a ≥0.001 Brier cut to turn on; stays on while it helps; pauses when it stops.
+    public static var popAutoOffFootnote: String {
+        let gain = String(format: "%.3f", PopCalibration.heldOutOnGain)
+        return "Needs at least \(PopCalibration.heldOutMinDays) held-out days and a ≥\(gain) Brier cut to turn on. It stays on while it still helps, and pauses when it stops helping."
+    }
 }

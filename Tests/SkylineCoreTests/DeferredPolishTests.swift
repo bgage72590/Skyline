@@ -5,7 +5,9 @@ import Testing
 /// Deferred polish after PRs #5–#7.
 struct DeferredPolishTests {
     let tz = TimeZone(secondsFromGMT: 0)!
-    let t = Date(timeIntervalSince1970: 1_800_000_000 - 8 * 3600 + 15 * 3600 + 5 * 60) // 15:05:00 UTC
+    // A single Double literal expression here exceeds the type checker's time budget.
+    static let polishEpoch = 1_800_000_000 - 8 * 3600 + 15 * 3600 + 5 * 60 // 15:05:00 UTC
+    let t = Date(timeIntervalSince1970: TimeInterval(polishEpoch))
 
     @Test func clockFollowsLocaleTwelveOrTwentyFourHour() {
         let us = UserFacingError.clockTime(t, timeZone: tz, locale: Locale(identifier: "en_US"))

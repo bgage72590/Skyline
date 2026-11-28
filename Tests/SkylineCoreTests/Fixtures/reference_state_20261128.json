@@ -1,0 +1,361 @@
+{
+ "25.7743,-80.1937": {
+  "asof_local_midnight_epoch": 1795842000.0,
+  "bestMatchIndependent": false,
+  "train_pairs": 7121,
+  "train_distinct_wet_hours": 183,
+  "weight_proposals": {
+   "0": {
+    "nws": 1.0803,
+    "ecmwf": 0.6091,
+    "icon": 1.0719,
+    "gfs": 1.2387
+   },
+   "1": {
+    "nws": 1.0798,
+    "ecmwf": 0.6809,
+    "icon": 1.066,
+    "gfs": 1.1733
+   },
+   "2": {
+    "nws": 1.0578,
+    "ecmwf": 0.6635,
+    "icon": 1.0941,
+    "gfs": 1.1846
+   },
+   "3": {
+    "nws": 0.9814,
+    "ecmwf": 0.8273,
+    "icon": 1.0934,
+    "gfs": 1.0977
+   }
+  },
+  "platt_a": -0.1941,
+  "platt_b": 0.9573,
+  "heldout_days": 14,
+  "heldout_raw_brier": 0.11034,
+  "heldout_cal_brier": 0.11656,
+  "heldout_gain": -0.00622,
+  "on_from_off": false
+ },
+ "26.7153,-80.0534": {
+  "asof_local_midnight_epoch": 1795842000.0,
+  "bestMatchIndependent": false,
+  "train_pairs": 6623,
+  "train_distinct_wet_hours": 177,
+  "weight_proposals": {
+   "0": {
+    "nws": 1.2654,
+    "ecmwf": 0.5269,
+    "icon": 0.9679,
+    "gfs": 1.2398
+   },
+   "1": {
+    "nws": 1.1439,
+    "ecmwf": 0.6026,
+    "icon": 1.249,
+    "gfs": 1.0043
+   },
+   "2": {
+    "nws": 0.9811,
+    "ecmwf": 0.6696,
+    "icon": 1.1982,
+    "gfs": 1.1508
+   },
+   "3": {
+    "nws": 0.8925,
+    "ecmwf": 0.7366,
+    "icon": 1.2276,
+    "gfs": 1.143
+   }
+  },
+  "platt_a": -0.2993,
+  "platt_b": 1.1534,
+  "heldout_days": 14,
+  "heldout_raw_brier": 0.09872,
+  "heldout_cal_brier": 0.10039,
+  "heldout_gain": -0.00167,
+  "on_from_off": false
+ },
+ "27.9475,-82.4584": {
+  "asof_local_midnight_epoch": 1795842000.0,
+  "bestMatchIndependent": false,
+  "train_pairs": 5840,
+  "train_distinct_wet_hours": 66,
+  "weight_proposals": {
+   "0": {
+    "nws": 1.1655,
+    "ecmwf": 0.6421,
+    "icon": 0.9066,
+    "gfs": 1.2859
+   },
+   "1": {
+    "nws": 1.329,
+    "ecmwf": 0.641,
+    "icon": 0.9773,
+    "gfs": 1.0527
+   },
+   "2": {
+    "nws": 1.0226,
+    "ecmwf": 0.6411,
+    "icon": 1.1256,
+    "gfs": 1.2106
+   },
+   "3": {
+    "nws": 1.0056,
+    "ecmwf": 0.9095,
+    "icon": 1.0876,
+    "gfs": 0.9973
+   }
+  },
+  "platt_a": -0.0641,
+  "platt_b": 1.1484,
+  "heldout_days": 10,
+  "heldout_raw_brier": 0.09704,
+  "heldout_cal_brier": 0.09735,
+  "heldout_gain": -0.00031,
+  "on_from_off": false
+ },
+ "34.0522,-118.2437": {
+  "asof_local_midnight_epoch": 1795852800.0,
+  "bestMatchIndependent": false,
+  "train_pairs": 7405,
+  "train_distinct_wet_hours": 53,
+  "weight_proposals": {
+   "0": {
+    "nws": 0.6319,
+    "ecmwf": 0.7398,
+    "icon": 1.4455,
+    "gfs": 1.1825
+   },
+   "1": {
+    "nws": 0.9101,
+    "ecmwf": 0.9268,
+    "icon": 1.1194,
+    "gfs": 1.0437
+   },
+   "2": {
+    "nws": 0.756,
+    "ecmwf": 1.1877,
+    "icon": 0.9568,
+    "gfs": 1.0995
+   },
+   "3": {
+    "nws": 0.829,
+    "ecmwf": 1.1965,
+    "icon": 1.0282,
+    "gfs": 0.9463
+   }
+  },
+  "platt_a": -0.2905,
+  "platt_b": 1.2569,
+  "heldout_days": 14,
+  "heldout_raw_brier": 0.02526,
+  "heldout_cal_brier": 0.02203,
+  "heldout_gain": 0.00323,
+  "on_from_off": true
+ },
+ "37.7749,-122.4194": {
+  "asof_local_midnight_epoch": 1795852800.0,
+  "bestMatchIndependent": false,
+  "train_pairs": 6846,
+  "train_distinct_wet_hours": 98,
+  "weight_proposals": {
+   "0": {
+    "nws": 1.1454,
+    "ecmwf": 1.1717,
+    "icon": 0.8007,
+    "gfs": 0.8822
+   },
+   "1": {
+    "nws": 1.1835,
+    "ecmwf": 1.0661,
+    "icon": 0.7162,
+    "gfs": 1.0342
+   },
+   "2": {
+    "nws": 0.9492,
+    "ecmwf": 1.244,
+    "icon": 0.8413,
+    "gfs": 0.9655
+   },
+   "3": {
+    "nws": 0.7763,
+    "ecmwf": 1.2513,
+    "icon": 1.0816,
+    "gfs": 0.8908
+   }
+  },
+  "platt_a": -0.0795,
+  "platt_b": 1.0158,
+  "heldout_days": 14,
+  "heldout_raw_brier": 0.09089,
+  "heldout_cal_brier": 0.0925,
+  "heldout_gain": -0.00161,
+  "on_from_off": false
+ },
+ "40.7128,-74.0060": {
+  "asof_local_midnight_epoch": 1795842000.0,
+  "bestMatchIndependent": false,
+  "train_pairs": 7552,
+  "train_distinct_wet_hours": 84,
+  "weight_proposals": {
+   "0": {
+    "nws": 1.0911,
+    "ecmwf": 1.1497,
+    "icon": 0.7409,
+    "gfs": 1.0183
+   },
+   "1": {
+    "nws": 1.0321,
+    "ecmwf": 1.011,
+    "icon": 0.8,
+    "gfs": 1.1571
+   },
+   "2": {
+    "nws": 0.9293,
+    "ecmwf": 1.2381,
+    "icon": 0.7552,
+    "gfs": 1.0776
+   },
+   "3": {
+    "nws": 1.0406,
+    "ecmwf": 1.174,
+    "icon": 0.6749,
+    "gfs": 1.1108
+   }
+  },
+  "platt_a": -0.1902,
+  "platt_b": 1.1092,
+  "heldout_days": 14,
+  "heldout_raw_brier": 0.02882,
+  "heldout_cal_brier": 0.02914,
+  "heldout_gain": -0.00033,
+  "on_from_off": false
+ },
+ "61.2181,-149.9003": {
+  "asof_local_midnight_epoch": 1795856400.0,
+  "bestMatchIndependent": true,
+  "train_pairs": 6308,
+  "train_distinct_wet_hours": 146,
+  "weight_proposals": {
+   "0": {
+    "nws": 1.1054,
+    "ecmwf": 0.6844,
+    "icon": 1.991,
+    "gfs": 0.5338,
+    "bm": 0.6844
+   },
+   "1": {
+    "nws": 1.4654,
+    "ecmwf": 0.6383,
+    "icon": 1.756,
+    "gfs": 0.5014,
+    "bm": 0.6383
+   },
+   "2": {
+    "nws": 1.2424,
+    "ecmwf": 0.6918,
+    "icon": 1.6812,
+    "gfs": 0.6918,
+    "bm": 0.6918
+   },
+   "3": {
+    "nws": 1.1838,
+    "ecmwf": 0.767,
+    "icon": 1.2968,
+    "gfs": 0.985,
+    "bm": 0.767
+   }
+  },
+  "platt_a": -0.6648,
+  "platt_b": 1.0311,
+  "heldout_days": 14,
+  "heldout_raw_brier": 0.08313,
+  "heldout_cal_brier": 0.07186,
+  "heldout_gain": 0.01127,
+  "on_from_off": true
+ },
+ "64.8378,-147.7164": {
+  "asof_local_midnight_epoch": 1795856400.0,
+  "bestMatchIndependent": true,
+  "train_pairs": 5831,
+  "train_distinct_wet_hours": 147,
+  "weight_proposals": {
+   "0": {
+    "nws": 1.15,
+    "ecmwf": 0.8772,
+    "icon": 1.0743,
+    "gfs": 1.0212,
+    "bm": 0.8772
+   },
+   "1": {
+    "nws": 1.2096,
+    "ecmwf": 0.9174,
+    "icon": 1.0571,
+    "gfs": 0.8985,
+    "bm": 0.9174
+   },
+   "2": {
+    "nws": 1.1161,
+    "ecmwf": 0.9624,
+    "icon": 1.0395,
+    "gfs": 0.9194,
+    "bm": 0.9624
+   },
+   "3": {
+    "nws": 0.9686,
+    "ecmwf": 0.9807,
+    "icon": 1.1127,
+    "gfs": 0.9573,
+    "bm": 0.9807
+   }
+  },
+  "platt_a": 0.1702,
+  "platt_b": 0.6007,
+  "heldout_days": 14,
+  "heldout_raw_brier": 0.12891,
+  "heldout_cal_brier": 0.12058,
+  "heldout_gain": 0.00833,
+  "on_from_off": true
+ },
+ "here@41.2,-73.2": {
+  "asof_local_midnight_epoch": 1795842000.0,
+  "bestMatchIndependent": false,
+  "train_pairs": 25157,
+  "train_distinct_wet_hours": 101,
+  "weight_proposals": {
+   "0": {
+    "nws": 1.1418,
+    "ecmwf": 1.1467,
+    "icon": 0.7355,
+    "gfs": 0.976
+   },
+   "1": {
+    "nws": 1.267,
+    "ecmwf": 1.0093,
+    "icon": 0.6825,
+    "gfs": 1.0413
+   },
+   "2": {
+    "nws": 1.0718,
+    "ecmwf": 1.1558,
+    "icon": 0.6962,
+    "gfs": 1.0764
+   },
+   "3": {
+    "nws": 1.0189,
+    "ecmwf": 1.0927,
+    "icon": 0.7944,
+    "gfs": 1.0941
+   }
+  },
+  "platt_a": -0.0139,
+  "platt_b": 1.1554,
+  "heldout_days": 14,
+  "heldout_raw_brier": 0.0276,
+  "heldout_cal_brier": 0.02771,
+  "heldout_gain": -0.00011,
+  "on_from_off": false
+ }
+}

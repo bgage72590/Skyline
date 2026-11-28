@@ -111,6 +111,20 @@ public actor ForecastVerifier {
     /// Per-key verified pool for held-out learning (C3). Compact rows + last 15 local days of errors.
     private var heldOutPools: [String: HeldOutPoolCache] = [:]
     private var heldOutPoolBuilds = 0
+    /// Last applied PoP multipliers (`applied-pop-weights.json`). Not temperature weights, not synced.
+    private var appliedPop = AppliedPopWeightStore()
+    private var popWeightsReadOnly = false
+    private var cachedPopWeights: [String: [LeadBucket: [VerificationSource: Double]]] = [:]
+    private var cachedPopApplied: [String: String] = [:]
+    /// Held-out Platt state (`pop-calibration.json`). Not synced.
+    private var popCal = PopCalibrationFile()
+    private var popCalReadOnly = false
+    private var cachedPopStatuses: [String: String] = [:]
+    private var cachedPopPaused: [String: Bool] = [:]
+    /// City-local day of the last calibration refresh, and the pair generation it consumed.
+    private var cachedPopCalDay: [String: String] = [:]
+    private var popPairGeneration: [String: Int] = [:]
+    private var popRefreshGeneration: [String: Int] = [:]
 
     public init(directory: URL = ForecastVerifier.defaultDirectory(), client: HTTPClient = URLSessionHTTPClient(),
                 config: AdaptiveWeighting.Config = AdaptiveWeighting.Config(),
@@ -220,14 +234,25 @@ public actor ForecastVerifier {
             cachedScores[key] = nil
             cachedWeights[key] = nil
             heldOutPools[key] = nil
+            notePopPairs(key)
         }
     }
 
     /// The learned weights only if the history is already in memory; never reads the files. The first
     /// forecast after launch doesn't wait for up to 90 days of history to load (L9): it uses neutral
     /// weights and the history loads in the background for the next refresh.
-    public func weightsIfLoaded(_ key: String) -> BlendWeights? {
-        loaded ? weights(key) : nil
+    ///
+    /// `timeZoneIdentifier`, when passed, is the city's IANA zone for the PoP rate-limit day.
+    /// `.pop` is merged only for a US key while `SkylineRainLearning` and measurement are on.
+    public func weightsIfLoaded(_ key: String, timeZoneIdentifier: String? = nil) -> BlendWeights? {
+        guard loaded else { return nil }
+        if let timeZoneIdentifier { statusTimeZoneIdentifier[key] = timeZoneIdentifier }
+        var merged = weights(key, timeZoneIdentifier: timeZoneIdentifier)
+        if RainLearning.Switch.isWeightsEnabled(), AppliedTemperatureWeightStore.isUSALocationKey(key) {
+            let pop = popWeights(key)
+            if !pop.isEmpty { merged.multipliers[.pop] = pop }
+        }
+        return merged
     }
 
     public var isLoaded: Bool { loaded }
@@ -243,6 +268,7 @@ public actor ForecastVerifier {
         metarWeightInputs = [:]; metarWeightEligible = []
         heldOutPools = [:]
         lastNWSObs = [:]
+        clearPopLearning()
         loaded = true
         for name in ["pending.jsonl", "verified.jsonl", "meta.json", AppliedTemperatureWeightStore.fileName] {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
@@ -291,6 +317,7 @@ public actor ForecastVerifier {
     public func absorb(_ file: AccuracyFile) -> Bool {
         load()
         var changed = false
+        var resetWon = false
         let t = now()
         if let incoming = file.reset?.clamped(now: t), AccuracyReset.winner(accuracyReset, incoming) != accuracyReset {
             accuracyReset = incoming
@@ -301,6 +328,7 @@ public actor ForecastVerifier {
                 if let f = meta[key]?.firstIssued, f < incoming.at { meta[key]?.firstIssued = nil }
             }
             changed = true
+            resetWon = true
         }
         let cutoff = t.addingTimeInterval(-Self.retentionDays * 86400)
         let merged = AccuracySync.merge(verified, file.pairs.filter { $0.r.valid >= cutoff }, resetAt: accuracyReset?.at)
@@ -309,6 +337,11 @@ public actor ForecastVerifier {
             writeAll(verified, to: "verified.jsonl")
             cachedScores = [:]; cachedWeights = [:]
             heldOutPools = [:]
+            if resetWon {
+                clearPopLearning()
+            } else {
+                for key in Set(merged.map(\.r.loc)) { notePopPairs(key) }
+            }
             changed = true
         }
         // "Days collected" counts from the earliest pair any Mac has for the location.
@@ -371,6 +404,7 @@ public actor ForecastVerifier {
     private func timeZone(forWeightKey key: String) -> TimeZone {
         if let id = statusTimeZoneIdentifier[key], let tz = TimeZone(identifier: id) { return tz }
         if let id = appliedTemperature.locations[key]?.timeZoneIdentifier, let tz = TimeZone(identifier: id) { return tz }
+        if let id = appliedPop.locations[key]?.timeZoneIdentifier, let tz = TimeZone(identifier: id) { return tz }
         if let c = AppliedTemperatureWeightStore.coordinate(fromLocationKey: key) {
             return AppliedTemperatureWeightStore.inferredTimeZone(for: c)
         }
@@ -594,15 +628,25 @@ public actor ForecastVerifier {
                 metarWeightEligible.insert(key)
                 metarWeightInputs[key] = await benchmark.metarVerifiedRecords(for: key)
                 cachedWeights[key] = nil
+                invalidatePopCaches(key)
             } else {
-                if metarWeightEligible.remove(key) != nil { cachedWeights[key] = nil }
+                if metarWeightEligible.remove(key) != nil {
+                    cachedWeights[key] = nil
+                    invalidatePopCaches(key)
+                }
                 metarWeightInputs[key] = nil
             }
         } else {
-            if metarWeightEligible.remove(key) != nil { cachedWeights[key] = nil }
+            if metarWeightEligible.remove(key) != nil {
+                cachedWeights[key] = nil
+                invalidatePopCaches(key)
+            }
             metarWeightInputs[key] = nil
         }
         _ = await corrections(key, timeZoneIdentifier: timeZoneIdentifier, cityElevationM: elev)
+        if popCalibrationNeedsRefresh(key) {
+            refreshPopCalibration(key, timeZoneIdentifier: timeZoneIdentifier)
+        }
     }
 
     /// Test seam (B17/H2): METAR→weights inputs as `runMeasurement` would set them for an eligible city.
@@ -610,6 +654,7 @@ public actor ForecastVerifier {
         metarWeightEligible.insert(key)
         metarWeightInputs[key] = records
         cachedWeights[key] = nil
+        invalidatePopCaches(key)
     }
 
     /// Whether a QA override was passed at launch (Accuracy line "(QA override)").
@@ -675,7 +720,10 @@ public actor ForecastVerifier {
     func testingSeedVerified(_ records: [VerifiedRecord]) {
         load()
         verified.append(contentsOf: records)
-        for rec in records { heldOutPools[rec.r.loc] = nil }
+        for rec in records {
+            heldOutPools[rec.r.loc] = nil
+            notePopPairs(rec.r.loc)
+        }
     }
 
     // MARK: Internals
@@ -931,6 +979,202 @@ public actor ForecastVerifier {
         return u?.url
     }
 
+    // MARK: Rain learning (PoP weights + held-out calibration)
+
+    /// True when a calibration refresh would do new work: not yet refreshed today, or new pairs
+    /// arrived since the last refresh. A city that is merely off or paused, with today's stamp and
+    /// no new pairs, returns false so a forecast refresh does not spawn one.
+    public func popCalibrationNeedsRefresh(_ key: String) -> Bool {
+        guard loaded else { return false }
+        guard AppliedTemperatureWeightStore.isUSALocationKey(key) else { return false }
+        guard RainLearning.Switch.isCalibrationEnabled() else { return false }
+        guard !popCalReadOnly else { return false }
+        let day = appliedLocalDay(for: key)
+        if cachedPopCalDay[key] != day { return true }
+        return popRefreshGeneration[key] != (popPairGeneration[key] ?? 0)
+    }
+
+    /// The applied (a, b) when the phase is on. Nil while off, paused, collecting, or switched off.
+    public func popCalibrationIfLoaded(_ key: String) -> (a: Double, b: Double)? {
+        guard loaded else { return nil }
+        guard RainLearning.Switch.isCalibrationEnabled() else { return nil }
+        guard AppliedTemperatureWeightStore.isUSALocationKey(key) else { return nil }
+        guard let entry = popCal.entry(for: key), entry.phase == .on,
+              entry.a.isFinite, entry.b.isFinite else { return nil }
+        return (entry.a, entry.b)
+    }
+
+    /// Read-only status line. Does not ramp and does not write the file.
+    public func popCalibrationStatus(_ key: String) -> String? {
+        load()
+        guard AppliedTemperatureWeightStore.isUSALocationKey(key) else { return nil }
+        if let line = cachedPopStatuses[key] { return line }
+        return statusLine(for: key)
+    }
+
+    /// True only while the paused footnote should show.
+    public func popCalibrationIsPaused(_ key: String) -> Bool {
+        load()
+        if let paused = cachedPopPaused[key] { return paused }
+        guard let entry = popCal.entry(for: key) else { return false }
+        return entry.phase == .paused && entry.trainWetHours >= PopCalibration.minWetHours
+            && entry.trainPairs >= PopCalibration.minPairs
+            && RainLearning.Switch.isCalibrationEnabled()
+    }
+
+    /// Fit, ramp at most once today, and update the held-out phase. Synchronous on the actor, so
+    /// two overlapping calls take one ramp step (the actor does not interleave a non-suspending call).
+    public func refreshPopCalibration(_ key: String, timeZoneIdentifier: String? = nil) {
+        load()
+        if let timeZoneIdentifier { statusTimeZoneIdentifier[key] = timeZoneIdentifier }
+        guard AppliedTemperatureWeightStore.isUSALocationKey(key) else { return }
+        guard RainLearning.Switch.isCalibrationEnabled() else { return }
+        let day = appliedLocalDay(for: key)
+        if popCalReadOnly {
+            cachedPopCalDay[key] = day
+            popRefreshGeneration[key] = popPairGeneration[key] ?? 0
+            return
+        }
+        let records = AccuracySync.collapsedForScoring(verified.filter { $0.r.loc == key })
+        let tz = timeZone(forWeightKey: key)
+        let assessed = PopCalibration.assess(records: records, timeZone: tz, now: now())
+        let previous = popCal.entry(for: key)
+        let wasOn = previous?.phase == .on
+        let wasPaused = previous?.phase == .paused
+        let phase = PopCalibration.nextPhase(wasOn: wasOn, wasPaused: wasPaused,
+                                              days: assessed.gradedDays, gain: assessed.gain)
+        var a = previous?.a ?? 0
+        var b = previous?.b ?? 1
+        if previous?.appliedOn != day, assessed.fitOK {
+            (a, b) = PopCalibration.step(from: a, b, toward: assessed.fitA, assessed.fitB)
+        }
+        var entry = PopCalibration.Entry(
+            loc: key, a: a, b: b, appliedOn: day, phase: phase,
+            heldOutDays: assessed.gradedDays,
+            heldOutRawBrier: assessed.windowPairs > 0 ? assessed.meanRaw : nil,
+            heldOutCalBrier: assessed.windowPairs > 0 ? assessed.meanCal : nil,
+            trainWetHours: assessed.trainWetHours, trainPairs: assessed.trainPairs)
+        if phase == .paused {
+            entry.autoOffReason = "worse on recent days"
+            entry.autoOffAt = previous?.phase == .paused ? (previous?.autoOffAt ?? day) : day
+        }
+        if previous?.phase != phase {
+            let state: String
+            let reason: String
+            switch phase {
+            case .on:
+                state = "on"
+                reason = "held-out gain"
+            case .paused:
+                state = "off"
+                reason = "worse on recent days"
+            case .collecting:
+                state = "collecting"
+                reason = "held-out days < 7"
+            }
+            popCal.log.append(PopCalibration.LogLine(
+                loc: key, state: state, reason: reason, date: day, n: assessed.gradedDays,
+                rawBrier: assessed.windowPairs > 0 ? assessed.meanRaw : nil,
+                calBrier: assessed.windowPairs > 0 ? assessed.meanCal : nil))
+        }
+        popCal.upsert(entry)
+        popCal.save(to: directory, readOnly: popCalReadOnly)
+        cachedPopCalDay[key] = day
+        popRefreshGeneration[key] = popPairGeneration[key] ?? 0
+        cachedPopStatuses[key] = PopCalibration.statusLine(
+            switchOn: true, trainingReady: assessed.trainingReady, phase: phase,
+            days: assessed.gradedDays, rawBrier: assessed.meanRaw, calBrier: assessed.meanCal)
+        cachedPopPaused[key] = phase == .paused && assessed.trainingReady
+    }
+
+    /// Install a pair without fitting, for tests. Stamps today so a second refresh does not step.
+    func testingInstallPopCalibration(key: String, a: Double, b: Double, phase: PopCalibration.Phase,
+                                      appliedOn: String? = nil) {
+        load()
+        let day = appliedOn ?? appliedLocalDay(for: key)
+        let entry = PopCalibration.Entry(loc: key, a: a, b: b, appliedOn: day, phase: phase,
+                                         heldOutDays: phase == .on ? PopCalibration.heldOutMinDays : 0,
+                                         trainWetHours: PopCalibration.minWetHours,
+                                         trainPairs: PopCalibration.minPairs)
+        popCal.upsert(entry)
+        popCal.save(to: directory, readOnly: false)
+        cachedPopCalDay[key] = appliedLocalDay(for: key)
+        popRefreshGeneration[key] = popPairGeneration[key] ?? 0
+        cachedPopStatuses[key] = nil
+        cachedPopPaused[key] = nil
+    }
+
+    func testingPendingRecords() -> [ForecastRecord] {
+        load()
+        return pending
+    }
+
+    private func popWeights(_ key: String) -> [LeadBucket: [VerificationSource: Double]] {
+        guard AppliedTemperatureWeightStore.isUSALocationKey(key) else { return [:] }
+        guard !popWeightsReadOnly else { return [:] }
+        let day = appliedLocalDay(for: key)
+        if cachedPopApplied[key] == day, let cached = cachedPopWeights[key] { return cached }
+        let records = AccuracySync.collapsedForScoring(verified.filter { $0.r.loc == key })
+        let proposal = PopWeightLearner.proposal(records: records, now: now())
+        let previous = appliedPop.locations[key]
+        let limited = AdaptiveWeighting.rateLimitedWeights(
+            proposal: proposal, previous: previous?.multipliers, sameLocalDay: previous?.localDay == day)
+        let tz = statusTimeZoneIdentifier[key] ?? appliedPop.locations[key]?.timeZoneIdentifier
+            ?? AppliedTemperatureWeightStore.coordinate(fromLocationKey: key).map {
+                AppliedTemperatureWeightStore.inferredTimeZone(for: $0).identifier
+            }
+        let entry = AppliedPopWeightStore.Entry(localDay: day, timeZoneIdentifier: tz, multipliers: limited)
+        if appliedPop.locations[key] != entry {
+            appliedPop.locations[key] = entry
+            appliedPop.save(to: directory, readOnly: popWeightsReadOnly)
+        }
+        cachedPopWeights[key] = limited
+        cachedPopApplied[key] = day
+        return limited
+    }
+
+    private func statusLine(for key: String) -> String {
+        let entry = popCal.entry(for: key)
+        let ready = (entry?.trainWetHours ?? 0) >= PopCalibration.minWetHours
+            && (entry?.trainPairs ?? 0) >= PopCalibration.minPairs
+        return PopCalibration.statusLine(
+            switchOn: RainLearning.Switch.isCalibrationEnabled(), trainingReady: ready,
+            phase: entry?.phase ?? .collecting, days: entry?.heldOutDays ?? 0,
+            rawBrier: entry?.heldOutRawBrier ?? 0, calBrier: entry?.heldOutCalBrier ?? 0)
+    }
+
+    private func notePopPairs(_ key: String) {
+        popPairGeneration[key, default: 0] += 1
+        invalidatePopCaches(key)
+    }
+
+    private func invalidatePopCaches(_ key: String) {
+        cachedPopWeights[key] = nil
+        cachedPopApplied[key] = nil
+        cachedPopStatuses[key] = nil
+        cachedPopPaused[key] = nil
+        cachedPopCalDay[key] = nil
+        popRefreshGeneration[key] = nil
+    }
+
+    /// Deletes both rain-learning files and zeroes their caches. `reset()` and a winning sync reset.
+    private func clearPopLearning() {
+        appliedPop = AppliedPopWeightStore()
+        popWeightsReadOnly = false
+        popCal = PopCalibrationFile()
+        popCalReadOnly = false
+        cachedPopWeights = [:]
+        cachedPopApplied = [:]
+        cachedPopStatuses = [:]
+        cachedPopPaused = [:]
+        cachedPopCalDay = [:]
+        popPairGeneration = [:]
+        popRefreshGeneration = [:]
+        for name in [AppliedPopWeightStore.fileName, PopCalibrationFile.fileName] {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+        }
+    }
+
     // MARK: Files
 
     private func load() {
@@ -943,6 +1187,12 @@ public actor ForecastVerifier {
         verified = all.filter { $0.r.valid >= cutoff }
         if verified.count != all.count { writeAll(verified, to: "verified.jsonl") } // prune
         appliedTemperature = AppliedTemperatureWeightStore.load(from: directory)
+        let popWeights = AppliedPopWeightStore.load(from: directory)
+        appliedPop = popWeights.store
+        popWeightsReadOnly = popWeights.readOnly
+        let popFile = PopCalibrationFile.load(from: directory)
+        popCal = popFile.file
+        popCalReadOnly = popFile.readOnly
         if let data = try? Data(contentsOf: directory.appendingPathComponent("meta.json")),
            let m = try? Self.decoder.decode([String: Meta].self, from: data) { meta = m }
         if let data = try? Data(contentsOf: directory.appendingPathComponent("sync-reset.json")) {
