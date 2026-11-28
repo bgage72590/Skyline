@@ -43,6 +43,8 @@ public enum WinterConstants {
     public static let requestCTimeout: TimeInterval = 8
     /// NWS grid is asked at most this often per location key.
     public static let gridInterval: TimeInterval = 3600
+    /// IEM and AWC are asked at most this often per location key, and only while a past day still lacks a final observation.
+    public static let observationInterval: TimeInterval = 3600
     /// A failed grid lookup (404 / outside coverage) is not retried for a day.
     public static let gridNegativeTTL: TimeInterval = 86400
     /// Last good grid kept this long after an error.

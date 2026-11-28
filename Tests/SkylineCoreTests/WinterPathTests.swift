@@ -184,6 +184,76 @@ final class WinterStoreTests: XCTestCase {
         XCTAssertTrue(days.contains("2026-12-01"))
     }
 
+    func testStaleGenerationDoesNotResurrectAResetRow() async throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let g0 = store.generation.current()
+        _ = await store.prepare(expectedGeneration: g0)
+        await store.reset()
+        let g1 = store.generation.current()
+        var stale = row(issued: Date(timeIntervalSince1970: 10), old: 9)
+        stale.day = "2026-01-01"
+        var fresh = row(issued: Date(timeIntervalSince1970: 20), old: 2)
+        fresh.day = "2026-01-02"
+        fresh.lead = 1
+        await store.upsertDaily(stale, expectedGeneration: g0)
+        await store.writeScorecard(json: Data("{}".utf8), text: "stale", at: Date(timeIntervalSince1970: 10),
+                                   expectedGeneration: g0)
+        await store.upsertDaily(fresh, expectedGeneration: g1)
+        let days = await store.dailyRows().map(\.day)
+        XCTAssertEqual(days, ["2026-01-02"])
+        let text = try String(contentsOf: dir.appendingPathComponent(WinterFiles.daily), encoding: .utf8)
+        XCTAssertFalse(text.contains("2026-01-01"))
+        XCTAssertTrue(text.contains("2026-01-02"))
+        let age = await store.scorecardAge(now: Date())
+        XCTAssertNil(age)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent(WinterFiles.scorecardJSON).path))
+    }
+
+    func testRenameReplacesTheFileAndDropsLeftoverTemps() async throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let stale = dir.appendingPathComponent("winter-daily.jsonl.tmp-stale")
+        try Data("orphan".utf8).write(to: stale)
+        await store.upsertDaily(row(issued: Date(timeIntervalSince1970: 5), old: 1),
+                                expectedGeneration: store.generation.current())
+        var replacement = row(issued: Date(timeIntervalSince1970: 6), old: 3)
+        replacement.lead = 1
+        replacement.day = "2026-01-21"
+        await store.upsertDaily(replacement, expectedGeneration: store.generation.current())
+        let names = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        XCTAssertFalse(names.contains { $0.contains(".tmp-") })
+        let text = try String(contentsOf: dir.appendingPathComponent(WinterFiles.daily), encoding: .utf8)
+        XCTAssertTrue(text.contains("2026-01-20"))
+        XCTAssertTrue(text.contains("2026-01-21"))
+        XCTAssertFalse(text.contains("orphan"))
+    }
+
+    func testCollectWritesEachChangedFileOnceAndSkipsAnIdleGrid() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("winter-once-\(UUID().uuidString)")
+        let client = RecordingHTTPClient { _ in Data("[]".utf8) }
+        let issued = Date(timeIntervalSince1970: 1_769_450_400)
+        let collector = WinterCollector(directory: dir, client: client, now: { issued })
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let days = (0..<5).map { lead in
+            WinterDayCandidate(day: String(format: "2026-01-%02d", 26 + lead), lead: lead, old7: nil, nbm: nil,
+                              kuchera: nil, kucheraSfc: nil, mix: nil, shown: nil, validHours: nil, applied: false)
+        }
+        let snapshot = WinterSnapshot(key: "40.7100,-74.0100", timeZoneIdentifier: "America/New_York",
+                                     issuedAt: issued, gate: false, qa: false,
+                                     coordinate: Coordinate(latitude: 40.71, longitude: -74.01),
+                                     forecastGridData: URL(string: "https://api.weather.gov/gridpoints/OKX/1,1"),
+                                     isUSA: true, measurementEnabled: true, days: days,
+                                     modelKinds: String(repeating: "n", count: 48))
+        await collector.collect(snapshot) { _ in WinterStationRef(id: "KBDR") }
+        let writes = await collector.store.testingWriteCount()
+        XCTAssertEqual(writes, 3)
+        XCTAssertFalse(client.urls.contains { $0.host == "api.weather.gov" })
+        XCTAssertFalse(client.urls.contains { $0.host == "mesonet.agron.iastate.edu" })
+        XCTAssertFalse(client.urls.contains { $0.host == "aviationweather.gov" })
+    }
+
     func testSentinelDefaultsSurviveReset() async throws {
         let name = "skyline-winter-\(UUID().uuidString)"
         let suite = UserDefaults(suiteName: name)!
@@ -291,8 +361,9 @@ final class WinterForecastPathTests: XCTestCase {
         let legacy = try await off.report(for: nyc)
         let svc = WeatherService(client: hang, cache: ResponseCache(directory: nil, now: { clock.now }),
                                  now: { clock.now }, winterSettings: settings)
+        let city = nyc
         let report = try await withThrowingTaskGroup(of: WeatherReport.self) { group in
-            group.addTask { try await svc.report(for: self.nyc) }
+            group.addTask { try await svc.report(for: city) }
             group.addTask {
                 try await Task.sleep(nanoseconds: 5_000_000_000)
                 throw URLError(.timedOut)
@@ -356,6 +427,93 @@ final class WinterForecastPathTests: XCTestCase {
         XCTAssertFalse(client.urls.contains { $0.absoluteString.contains("/points") })
         XCTAssertFalse(client.urls.contains { $0.host == "mesonet.agron.iastate.edu" })
         XCTAssertFalse(client.urls.contains { $0.host == "aviationweather.gov" })
+    }
+
+    func testProductionDaysObserveYesterdayAndThenWaitAnHour() async throws {
+        let clock = TestClock(Date(timeIntervalSince1970: 1_769_450_400))
+        let root = try JSONSerialization.jsonObject(with: Fixture.data("winter-iem-daily-samples")) as! [String: Any]
+        let pending = try JSONSerialization.data(withJSONObject: root["bdr_not_yet_20261128"]!)
+        let snow = try JSONSerialization.data(withJSONObject: root["bdr_20260125"]!)
+        let dailyBody = DailyBody(pending)
+        let client = RecordingHTTPClient { url in
+            let s = url.absoluteString
+            if s.contains("stations") { return Data(#"{"data":[{"network":"NY_ASOS"}]}"#.utf8) }
+            if s.contains("/daily") { return dailyBody.data }
+            return Data("[]".utf8)
+        }
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let collector = WinterCollector(directory: dir, client: client, now: { clock.now })
+        func snapshot(day: Int) -> WinterSnapshot {
+            let days = (0..<5).map { lead in
+                WinterDayCandidate(day: String(format: "2026-01-%02d", day + lead), lead: lead, old7: 1, nbm: nil,
+                                  kuchera: nil, kucheraSfc: nil, mix: nil, shown: 1, validHours: 24, applied: false)
+            }
+            return WinterSnapshot(key: "40.7100,-74.0100", timeZoneIdentifier: "America/New_York",
+                                 issuedAt: clock.now, gate: false, qa: false,
+                                 coordinate: Coordinate(latitude: 40.71, longitude: -74.01),
+                                 forecastGridData: nil, isUSA: true, measurementEnabled: true, days: days,
+                                 modelKinds: String(repeating: "n", count: 48))
+        }
+        await collector.collect(snapshot(day: 26)) { _ in WinterStationRef(id: "KBDR") }
+        XCTAssertFalse(client.urls.contains { $0.host == "mesonet.agron.iastate.edu" })
+        XCTAssertFalse(client.urls.contains { $0.host == "aviationweather.gov" })
+        clock.now = Date(timeIntervalSince1970: 1_769_536_800)
+        await collector.collect(snapshot(day: 27)) { _ in WinterStationRef(id: "KBDR") }
+        let waiting = await collector.store.obsDailyRows()
+        XCTAssertEqual(waiting.map(\.day), ["2026-01-26"])
+        XCTAssertNil(waiting.first?.snowIn)
+        XCTAssertEqual(waiting.first?.final, false)
+        XCTAssertTrue(client.urls.contains { $0.host == "mesonet.agron.iastate.edu" })
+        XCTAssertTrue(client.urls.contains { $0.host == "aviationweather.gov" })
+        let after = client.urls.count
+        clock.now = Date(timeIntervalSince1970: 1_769_536_800 + 600)
+        await collector.collect(snapshot(day: 27)) { _ in WinterStationRef(id: "KBDR") }
+        let extra = client.urls.dropFirst(after)
+        XCTAssertFalse(extra.contains { $0.host == "mesonet.agron.iastate.edu" || $0.host == "aviationweather.gov" })
+        dailyBody.data = snow
+        clock.now = Date(timeIntervalSince1970: 1_769_536_800 + 3600)
+        await collector.collect(snapshot(day: 27)) { _ in WinterStationRef(id: "KBDR") }
+        let settled = await collector.store.obsDailyRows()
+        XCTAssertEqual(settled.first?.snowIn, 15.1)
+        XCTAssertEqual(settled.first?.final, true)
+    }
+
+    private final class DailyBody: @unchecked Sendable {
+        var data: Data
+        init(_ data: Data) { self.data = data }
+    }
+
+    func testGridTypesOnlyTheCurrentIssuanceHour() async throws {
+        let issued = Date(timeIntervalSince1970: 1_769_450_400)
+        let grid = Data(#"{"properties":{"snowfallAmount":{"uom":"wmoUnit:mm","values":[]},"iceAccumulation":{"uom":"wmoUnit:mm","values":[]},"quantitativePrecipitation":{"uom":"wmoUnit:mm","values":[]},"weather":{"values":[{"validTime":"2026-01-26T18:00:00+00:00/PT48H","value":[{"weather":"snow"}]}]}}}"#.utf8)
+        let client = RecordingHTTPClient { url in
+            url.host == "api.weather.gov" ? grid : Data("[]".utf8)
+        }
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let collector = WinterCollector(directory: dir, client: client, now: { issued })
+        let current = Int(issued.timeIntervalSince1970 / 3600)
+        let older = WinterHourlyRow(key: "40.7100,-74.0100", hour: current - 48,
+                                   issuedAt: issued.addingTimeInterval(-48 * 3600),
+                                   model: "r" + String(repeating: "n", count: 47),
+                                   nws: String(repeating: "n", count: 48), qa: false)
+        await collector.store.upsertHourly(older, expectedGeneration: collector.store.generation.current())
+        let day = WinterDayCandidate(day: "2026-01-26", lead: 0, old7: 1, nbm: nil, kuchera: nil, kucheraSfc: nil,
+                                    mix: nil, shown: 1, validHours: 24, applied: false)
+        let snapshot = WinterSnapshot(key: "40.7100,-74.0100", timeZoneIdentifier: "America/New_York",
+                                     issuedAt: issued, gate: true, qa: false,
+                                     coordinate: Coordinate(latitude: 40.71, longitude: -74.01),
+                                     forecastGridData: URL(string: "https://api.weather.gov/gridpoints/OKX/1,1"),
+                                     isUSA: true, measurementEnabled: true, days: [day],
+                                     modelKinds: "s" + String(repeating: "n", count: 47))
+        await collector.collect(snapshot) { _ in nil }
+        let rows = await collector.store.hourlyRows()
+        let old = try XCTUnwrap(rows.first { $0.hour == current - 48 })
+        let now = try XCTUnwrap(rows.first { $0.hour == current })
+        XCTAssertTrue(old.nws.allSatisfy { $0 == "n" })
+        XCTAssertEqual(now.nws.first, "s")
+        XCTAssertEqual(client.urls.filter { $0.host == "api.weather.gov" }.count, 1)
     }
 
     func testUSStationUsesNWSIdAndEmptyIEMTriesTheNextId() async throws {

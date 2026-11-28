@@ -364,6 +364,45 @@ final class WinterTotalsTests: XCTestCase {
         XCTAssertEqual(WinterTotals.modelKind(precipMM: 1, snowCm: 0.7, tempC: 4), .rain)
     }
 
+    func testRealBridgeportRequestCParses() throws {
+        let parsed = try XCTUnwrap(OpenMeteoWinter.parse(Fixture.data("winter-real-request-c-bridgeport-20261128")))
+        XCTAssertEqual(parsed.timezone, "America/New_York")
+        XCTAssertEqual(parsed.times.count, 120)
+        XCTAssertTrue(parsed.hasNBM)
+        XCTAssertEqual(parsed.t850["ncep_nbm_conus"]?.count, 120)
+        XCTAssertEqual(parsed.t850["ncep_nbm_conus"]?.allSatisfy { $0 == nil }, true)
+        XCTAssertEqual(parsed.t700["ncep_nbm_conus"]?.allSatisfy { $0 == nil }, true)
+        XCTAssertEqual(parsed.t500["ncep_nbm_conus"]?.allSatisfy { $0 == nil }, true)
+        let hours = WinterTotals.hours(from: parsed, blendHourly: [], inCONUS: true)
+        let days = WinterTotals.daily(hours: hours, timeZone: TimeZone(identifier: "America/New_York")!)
+        var ready: [Int] = []
+        var short: [Int] = []
+        for outcome in days.values {
+            switch outcome {
+            case .ready(let total): ready.append(total.validHours)
+            case .insufficient(let n): short.append(n)
+            }
+        }
+        // The first local day has 23 valid hours and still counts as ready (the floor is 20). The last hour lands on a following day.
+        XCTAssertEqual(ready.sorted(), [23, 24, 24, 24, 24])
+        XCTAssertEqual(short, [1])
+    }
+
+    func testTypeHoursJoinTheIssuanceToTheObservedHour() {
+        let issued = Date(timeIntervalSince1970: 1_769_450_400)
+        let end = WinterTotals.nextHourEnding(issued)
+        let stamp = String(Int(end.timeIntervalSince1970))
+        let forecast = WinterHourlyRow(key: "k", hour: Int(issued.timeIntervalSince1970 / 3600), issuedAt: issued,
+                                      model: "s" + String(repeating: "n", count: 47),
+                                      nws: "z" + String(repeating: "n", count: 47), qa: false)
+        let obs = WinterObsHourlyRow(key: "k", issuedAt: issued, hours: [stamp: "s"])
+        let report = WinterScorer.report(samples: [], types: WinterScorer.typeHours(forecasts: [forecast], observations: [obs]))
+        XCTAssertEqual(report.typeModel["0-6:ss"], 1)
+        XCTAssertEqual(report.typeNWS["0-6:zs"], 1)
+        XCTAssertTrue(report.text.contains("type model n=1"))
+        XCTAssertTrue(report.text.contains("type nws n=1"))
+    }
+
     func testRequestCParserKeepsNBMNullProfilesOutOfTheColumn() throws {
         let withNBM = try XCTUnwrap(OpenMeteoWinter.parse(Fixture.data("winter-open-meteo-c-nbm")))
         XCTAssertTrue(withNBM.hasNBM)

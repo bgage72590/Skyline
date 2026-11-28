@@ -227,6 +227,31 @@ public enum WinterScorer {
         return (hit, miss, fa)
     }
 
+    /// One scored hour per forecast character that has a wet observation at that hour-ending.
+    /// Lead is the hour-ending minus the issuance. Dry hours and hours with no METAR stay out.
+    static func typeHours(forecasts: [WinterHourlyRow], observations: [WinterObsHourlyRow]) -> [WinterTypeHour] {
+        let byKey = Dictionary(uniqueKeysWithValues: observations.map { ($0.key, $0.hours) })
+        var out: [WinterTypeHour] = []
+        for row in forecasts {
+            guard let observedHours = byKey[row.key] else { continue }
+            let first = WinterTotals.nextHourEnding(row.issuedAt)
+            let modelChars = Array(row.model)
+            let nwsChars = Array(row.nws)
+            for i in 0..<48 {
+                let end = first.addingTimeInterval(Double(i) * 3600)
+                let lead = end.timeIntervalSince(row.issuedAt) / 3600
+                guard lead <= 48 else { continue }
+                let stamp = String(Int(end.timeIntervalSince1970))
+                guard let raw = observedHours[stamp], let observed = PrecipKind.parse(Character(raw)),
+                      observed != .none else { continue }
+                let model = i < modelChars.count ? PrecipKind.parse(modelChars[i]) : nil
+                let nws = i < nwsChars.count ? PrecipKind.parse(nwsChars[i]) : nil
+                out.append(WinterTypeHour(leadHours: lead, model: model, nws: nws, observed: observed))
+            }
+        }
+        return out
+    }
+
     static func confusion(_ hours: [WinterTypeHour], source: KeyPath<WinterTypeHour, PrecipKind?>) -> [String: Int] {
         var counts: [String: Int] = [:]
         let labels = ["0-6", "6-24", "24-48"]

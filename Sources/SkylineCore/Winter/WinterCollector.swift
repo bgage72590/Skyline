@@ -12,6 +12,7 @@ public actor WinterCollector {
     private var gridNegativeUntil: [String: Date] = [:]
     private var gridGood: [String: (at: Date, parsed: NWSGridParsed)] = [:]
     private var networks: [String: String] = [:]
+    private var obsAt: [String: Date] = [:]
 
     public init(directory: URL, client: HTTPClient, now: @escaping @Sendable () -> Date = { Date() },
                 settings: WinterSettings = WinterSettings(), caps: WinterCaps = .production,
@@ -24,7 +25,7 @@ public actor WinterCollector {
     }
 
     public func reset() async {
-        gridAt = [:]; gridNegativeUntil = [:]; gridGood = [:]; networks = [:]
+        gridAt = [:]; gridNegativeUntil = [:]; gridGood = [:]; networks = [:]; obsAt = [:]
         await store.reset()
     }
 
@@ -34,8 +35,7 @@ public actor WinterCollector {
         guard await store.prepare(expectedGeneration: gen) else { return }
         guard store.generation.current() == gen else { return }
         let tz = TimeZone(identifier: snapshot.timeZoneIdentifier) ?? TimeZone(secondsFromGMT: 0)!
-        let today = WinterDates.dayString(snapshot.issuedAt, timeZone: tz, factory: settings.factory)
-        let hadRow = await store.hasDaily(key: snapshot.key, day: today)
+        await store.beginBatch()
         for day in snapshot.days {
             let elapsed = WinterDates.hoursElapsed(issued: snapshot.issuedAt, day: day.day, timeZone: tz, factory: settings.factory)
             let row = WinterDailyRow(key: snapshot.key, day: day.day, lead: day.lead, issuedAt: snapshot.issuedAt,
@@ -51,14 +51,28 @@ public actor WinterCollector {
                                       qa: snapshot.qa)
             await store.upsertHourly(row, expectedGeneration: gen)
         }
-        if snapshot.gate || hadRow {
+        let nonZero = await store.hasNonZeroDaily(key: snapshot.key)
+        if snapshot.gate || nonZero {
             await fillGrid(snapshot, timeZone: tz, generation: gen)
         }
-        if let ref = await station(snapshot.key), let candidates = WinterObservations.stationIDCandidates(ref.id) {
-            await fillObservations(snapshot, icao: ref.id, candidates: candidates, timeZone: tz, generation: gen)
+        let today = WinterDates.dayString(now(), timeZone: tz, factory: settings.factory)
+        let pending = await store.pendingObservationDays(key: snapshot.key, today: today, timeZone: tz,
+                                                        now: now(), factory: settings.factory)
+        if !pending.isEmpty, observationsDue(snapshot.key),
+           let ref = await station(snapshot.key),
+           let candidates = WinterObservations.stationIDCandidates(ref.id) {
+            obsAt[snapshot.key] = now()
+            await fillObservations(snapshot, days: pending, icao: ref.id, candidates: candidates,
+                                   timeZone: tz, generation: gen)
         }
+        await store.endBatch(expectedGeneration: gen)
         guard store.generation.current() == gen else { return }
         await rewriteScorecardIfDue(timeZone: tz, generation: gen)
+    }
+
+    private func observationsDue(_ key: String) -> Bool {
+        guard let at = obsAt[key] else { return true }
+        return now().timeIntervalSince(at) >= WinterConstants.observationInterval
     }
 
     private func fillGrid(_ snapshot: WinterSnapshot, timeZone: TimeZone, generation: Int) async {
@@ -73,23 +87,23 @@ public actor WinterCollector {
         case .success(let data):
             guard let parsed = NWSGrid.parse(data, timeZone: timeZone, factory: settings.factory) else { return }
             gridGood[key] = (t, parsed)
-            await applyGrid(parsed, key: key, generation: generation)
+            await applyGrid(parsed, snapshot: snapshot, generation: generation)
         case .failure(let error):
             if case HTTPError.status(404, _) = error {
                 gridNegativeUntil[key] = t.addingTimeInterval(WinterConstants.gridNegativeTTL)
                 return
             }
             if let good = gridGood[key], t.timeIntervalSince(good.at) <= WinterConstants.gridStaleMax {
-                await applyGrid(good.parsed, key: key, generation: generation)
+                await applyGrid(good.parsed, snapshot: snapshot, generation: generation)
             }
         }
     }
 
-    private func applyGrid(_ grid: NWSGridParsed, key: String, generation: Int) async {
+    private func applyGrid(_ grid: NWSGridParsed, snapshot: WinterSnapshot, generation: Int) async {
         let snow = grid.snow.qualified()
         let ice = grid.ice.qualified()
         let qpf = grid.qpf.qualified()
-        let rows = await store.dailyRows().filter { $0.key == key }
+        let rows = await store.dailyRows().filter { $0.key == snapshot.key }
         for row in rows {
             var copy = row
             copy.nws = snow[row.day]
@@ -98,10 +112,10 @@ public actor WinterCollector {
             if copy.nws == nil && copy.nwsIceMm == nil && copy.nwsQpfMm == nil { continue }
             await store.upsertDaily(copy, expectedGeneration: generation)
         }
-        let nwsKind = nwsKindString(grid, issued: now())
-        for existing in await store.hourlyRows() where existing.key == key {
-            await store.fillHourlyNWS(key: key, hour: existing.hour, nws: nwsKind, expectedGeneration: generation)
-        }
+        // Only this issuance hour. Older rows keep the NWS string they were given, including all `n`.
+        let hour = Int(snapshot.issuedAt.timeIntervalSince1970 / 3600)
+        let nwsKind = nwsKindString(grid, issued: snapshot.issuedAt)
+        await store.fillHourlyNWS(key: snapshot.key, hour: hour, nws: nwsKind, expectedGeneration: generation)
     }
 
     private func nwsKindString(_ grid: NWSGridParsed, issued: Date) -> String {
@@ -111,15 +125,15 @@ public actor WinterCollector {
         })
     }
 
-    private func fillObservations(_ snapshot: WinterSnapshot, icao: String, candidates: [String], timeZone: TimeZone, generation: Int) async {
+    private func fillObservations(_ snapshot: WinterSnapshot, days: [String], icao: String, candidates: [String], timeZone: TimeZone, generation: Int) async {
         guard let network = await asosNetwork(candidates) else { return }
-        for day in snapshot.days {
-            let when = WinterObservations.timing(day: day.day, timeZone: timeZone, now: now(), factory: settings.factory)
+        for day in days {
+            let when = WinterObservations.timing(day: day, timeZone: timeZone, now: now(), factory: settings.factory)
             if when == .tooSoon { continue }
-            guard let parsed = await dailyRow(candidates: candidates, network: network, day: day.day) else { continue }
+            guard let parsed = await dailyRow(candidates: candidates, network: network, day: day) else { continue }
             if case .row(let snow, let precip) = parsed {
                 let final = snow != nil || when == .deadline
-                let row = WinterObsDailyRow(key: snapshot.key, day: day.day, snowIn: snow, precipIn: precip,
+                let row = WinterObsDailyRow(key: snapshot.key, day: day, snowIn: snow, precipIn: precip,
                                             final: final, issuedAt: now())
                 await store.upsertObsDaily(row, expectedGeneration: generation)
             }
@@ -164,7 +178,8 @@ public actor WinterCollector {
         if let age = await store.scorecardAge(now: t), age < scorecardInterval { return }
         let samples = await samples()
         let ice = await iceSamples(timeZone: timeZone)
-        let report = WinterScorer.report(samples: samples, ice: ice)
+        let types = WinterScorer.typeHours(forecasts: await store.hourlyRows(), observations: await store.obsHourlyRows())
+        let report = WinterScorer.report(samples: samples, ice: ice, types: types)
         let lineCount = report.text.split(whereSeparator: \.isNewline).count
         guard lineCount <= 80 else { return }
         let file = WinterScorecardFile(v: 1, at: t.timeIntervalSince1970, nQA: report.nQA,

@@ -1,4 +1,11 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 
 public struct WinterCaps: Sendable, Equatable {
     public var daily: Int
@@ -89,6 +96,9 @@ public actor WinterStore {
     private var latchWaiter: CheckedContinuation<Void, Never>?
     private var enteredWaiter: CheckedContinuation<Void, Never>?
     private var scorecardAt: Date?
+    private var batching = false
+    private var dirty: Set<String> = []
+    private var writeCount = 0
 
     public init(directory: URL, now: @escaping @Sendable () -> Date = { Date() }, caps: WinterCaps = .production) {
         self.directory = directory
@@ -120,6 +130,7 @@ public actor WinterStore {
 
     public func testingDailyCount() -> Int { daily.count }
     public func testingHourlyCount() -> Int { hourly.count }
+    public func testingWriteCount() -> Int { writeCount }
 
     /// Reads the files once. A latched collector stops here, before the read, so the forecast path can
     /// be shown to have returned without waiting (A5).
@@ -138,6 +149,8 @@ public actor WinterStore {
         generation.bump()
         daily = [:]; hourly = [:]; obsDaily = [:]; obsHourly = [:]
         frozen = []; loaded = true; disabled = false; scorecardAt = nil
+        batching = false
+        dirty = []
         for name in WinterFiles.all {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
         }
@@ -148,6 +161,8 @@ public actor WinterStore {
         daily = [:]; hourly = [:]; obsDaily = [:]; obsHourly = [:]
         loaded = true
         scorecardAt = nil
+        batching = false
+        dirty = []
         for name in WinterFiles.all {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
         }
@@ -155,6 +170,40 @@ public actor WinterStore {
 
     public func hasDaily(key: String, day: String) -> Bool {
         daily.values.contains { $0.key == key && $0.day == day }
+    }
+
+    /// A compact zero row does not count. The grid stays quiet until the gate is on or some total is above zero.
+    func hasNonZeroDaily(key: String) -> Bool {
+        daily.values.contains { row in
+            guard row.key == key else { return false }
+            let values = [row.old7, row.nbm, row.kuchera, row.kucheraSfc, row.mix, row.shown, row.nws]
+            return values.contains { ($0 ?? 0) > 0 }
+        }
+    }
+
+    /// Past issuance days that are inside the observation window and still lack a final obs row.
+    func pendingObservationDays(key: String, today: String, timeZone: TimeZone, now: Date,
+                                factory: WinterCalendarFactory) -> [String] {
+        let days = Set(daily.values.filter { $0.key == key && $0.day < today }.map(\.day))
+        return days.filter { day in
+            let when = WinterObservations.timing(day: day, timeZone: timeZone, now: now, factory: factory)
+            if when == .tooSoon { return false }
+            if let existing = obsDaily["\(key)|\(day)"], existing.final { return false }
+            return true
+        }.sorted()
+    }
+
+    /// Collect calls this so each changed file is written once, at `endBatch`.
+    func beginBatch() {
+        batching = true
+    }
+
+    func endBatch(expectedGeneration: Int) {
+        let names = dirty
+        batching = false
+        dirty = []
+        guard generation.current() == expectedGeneration else { return }
+        persist(names, expectedGeneration: expectedGeneration)
     }
 
     public func scorecardAge(now: Date) -> TimeInterval? {
@@ -174,60 +223,73 @@ public actor WinterStore {
     }
 
     func upsertDaily(_ row: WinterDailyRow, expectedGeneration: Int) {
+        guard generation.current() == expectedGeneration else { return }
         ensureLoaded()
         guard !frozen.contains(WinterFiles.daily), !disabled else { return }
         if let existing = daily[row.id] {
             var kept = existing
-            if kept.nws == nil { kept.nws = row.nws }
-            if kept.nwsQpfMm == nil { kept.nwsQpfMm = row.nwsQpfMm }
-            if kept.nwsIceMm == nil { kept.nwsIceMm = row.nwsIceMm }
+            var changed = false
+            if kept.nws == nil, row.nws != nil { kept.nws = row.nws; changed = true }
+            if kept.nwsQpfMm == nil, row.nwsQpfMm != nil { kept.nwsQpfMm = row.nwsQpfMm; changed = true }
+            if kept.nwsIceMm == nil, row.nwsIceMm != nil { kept.nwsIceMm = row.nwsIceMm; changed = true }
+            guard changed else { return }
             daily[row.id] = kept
         } else {
             daily[row.id] = row
         }
         trimDaily()
-        writeDaily(expectedGeneration)
+        mark(WinterFiles.daily, expectedGeneration: expectedGeneration)
     }
 
     func upsertHourly(_ row: WinterHourlyRow, expectedGeneration: Int) {
+        guard generation.current() == expectedGeneration else { return }
         ensureLoaded()
         guard !frozen.contains(WinterFiles.hourly), !disabled else { return }
         if row.allNone || hourly[row.id] != nil { return }
         hourly[row.id] = row
         trimHourly()
-        writeHourly(expectedGeneration)
+        mark(WinterFiles.hourly, expectedGeneration: expectedGeneration)
     }
 
-    /// First issuance keeps the model string. A later grid may fill an all-`n` NWS string (A6's sibling for hours).
+    /// Fills the NWS string of one issuance hour. An all-`n` string is a real forecast and is left alone.
     public func fillHourlyNWS(key: String, hour: Int, nws: String, expectedGeneration: Int) {
+        guard generation.current() == expectedGeneration else { return }
         guard !frozen.contains(WinterFiles.hourly), !disabled else { return }
         guard var row = hourly["\(key)|\(hour)"], row.nws.allSatisfy({ $0 == "n" }), !nws.allSatisfy({ $0 == "n" }) else { return }
         row.nws = nws
         hourly[row.id] = row
-        writeHourly(expectedGeneration)
+        mark(WinterFiles.hourly, expectedGeneration: expectedGeneration)
     }
 
     func upsertObsDaily(_ row: WinterObsDailyRow, expectedGeneration: Int) {
+        guard generation.current() == expectedGeneration else { return }
         ensureLoaded()
         guard !frozen.contains(WinterFiles.obsDaily), !disabled else { return }
         if let existing = obsDaily[row.id], existing.final { return }
         obsDaily[row.id] = row
         trimObs()
-        writeObs(expectedGeneration)
+        mark(WinterFiles.obsDaily, expectedGeneration: expectedGeneration)
     }
 
     public func mergeObsHourly(key: String, issuedAt: Date, hours: [String: String], expectedGeneration: Int) {
+        guard generation.current() == expectedGeneration else { return }
         ensureLoaded()
         guard !frozen.contains(WinterFiles.obsHourly), !disabled else { return }
         var row = obsHourly[key] ?? WinterObsHourlyRow(key: key, issuedAt: issuedAt, hours: [:])
-        for (hour, kind) in hours { row.hours[hour] = kind }
+        var changed = obsHourly[key] == nil
+        for (hour, kind) in hours where row.hours[hour] != kind {
+            row.hours[hour] = kind
+            changed = true
+        }
+        guard changed else { return }
         row.issuedAt = issuedAt
         obsHourly[key] = row
         trimObs()
-        writeObs(expectedGeneration)
+        mark(WinterFiles.obsHourly, expectedGeneration: expectedGeneration)
     }
 
     public func writeScorecard(json: Data, text: String, at: Date, expectedGeneration: Int) {
+        guard generation.current() == expectedGeneration else { return }
         guard !disabled else { return }
         scorecardAt = at
         write(json, name: WinterFiles.scorecardJSON, expectedGeneration: expectedGeneration)
@@ -253,6 +315,7 @@ public actor WinterStore {
     }
 
     private func loadFromDisk() {
+        sweepTempFiles()
         load(WinterFiles.daily) { obj in
             guard let row = Self.dailyRow(obj) else { return }
             daily[row.id] = row
@@ -345,6 +408,26 @@ public actor WinterStore {
         }
     }
 
+    private func mark(_ name: String, expectedGeneration: Int) {
+        dirty.insert(name)
+        guard !batching else { return }
+        persist([name], expectedGeneration: expectedGeneration)
+        dirty.remove(name)
+    }
+
+    private func persist(_ names: Set<String>, expectedGeneration: Int) {
+        if names.contains(WinterFiles.daily) { writeDaily(expectedGeneration) }
+        if names.contains(WinterFiles.hourly) { writeHourly(expectedGeneration) }
+        if names.contains(WinterFiles.obsDaily) {
+            write(encoded(obsDaily.values.sorted { $0.issuedAt < $1.issuedAt }.map(Self.obsDailyJSON)),
+                  name: WinterFiles.obsDaily, expectedGeneration: expectedGeneration)
+        }
+        if names.contains(WinterFiles.obsHourly) {
+            write(encoded(obsHourly.values.sorted { $0.issuedAt < $1.issuedAt }.map(Self.obsHourlyJSON)),
+                  name: WinterFiles.obsHourly, expectedGeneration: expectedGeneration)
+        }
+    }
+
     private func writeDaily(_ expected: Int) {
         write(encoded(daily.values.sorted { $0.issuedAt < $1.issuedAt }.map(Self.dailyJSON)),
               name: WinterFiles.daily, expectedGeneration: expected)
@@ -353,13 +436,6 @@ public actor WinterStore {
     private func writeHourly(_ expected: Int) {
         write(encoded(hourly.values.sorted { $0.issuedAt < $1.issuedAt }.map(Self.hourlyJSON)),
               name: WinterFiles.hourly, expectedGeneration: expected)
-    }
-
-    private func writeObs(_ expected: Int) {
-        write(encoded(obsDaily.values.sorted { $0.issuedAt < $1.issuedAt }.map(Self.obsDailyJSON)),
-              name: WinterFiles.obsDaily, expectedGeneration: expected)
-        write(encoded(obsHourly.values.sorted { $0.issuedAt < $1.issuedAt }.map(Self.obsHourlyJSON)),
-              name: WinterFiles.obsHourly, expectedGeneration: expected)
     }
 
     private func encoded(_ objects: [[String: Any]]) -> Data {
@@ -373,23 +449,40 @@ public actor WinterStore {
         return Data(lines.joined(separator: "\n").utf8)
     }
 
+    /// Temp file in the same directory, then POSIX `rename`, which replaces the destination on APFS and ext4.
     private func write(_ data: Data, name: String, expectedGeneration: Int) {
+        guard generation.current() == expectedGeneration else { return }
         guard !frozen.contains(name) else { return }
+        let tmp = directory.appendingPathComponent("\(name).tmp-\(UUID().uuidString)")
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let url = directory.appendingPathComponent(name)
-            let tmp = url.appendingPathExtension("tmp-\(UUID().uuidString)")
             try data.write(to: tmp)
             guard generation.current() == expectedGeneration else {
                 try? FileManager.default.removeItem(at: tmp)
                 return
             }
-            if FileManager.default.fileExists(atPath: url.path) {
-                try FileManager.default.removeItem(at: url)
+            let url = directory.appendingPathComponent(name)
+            let replaced = tmp.path.withCString { src in
+                url.path.withCString { dst in
+                    rename(src, dst) == 0
+                }
             }
-            try FileManager.default.moveItem(at: tmp, to: url)
+            if !replaced {
+                try? FileManager.default.removeItem(at: tmp)
+                disabled = true
+                return
+            }
+            writeCount += 1
         } catch {
+            try? FileManager.default.removeItem(at: tmp)
             disabled = true
+        }
+    }
+
+    private func sweepTempFiles() {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
+        for name in names where name.hasPrefix("winter-") && name.contains(".tmp-") {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
         }
     }
 
