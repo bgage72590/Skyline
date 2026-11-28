@@ -90,12 +90,62 @@ EOF
 
 cat > "$FAKE/codesign" <<'EOF'
 #!/bin/bash
+# Stand-in for codesign. A --verify invocation must be --strict --deep and the requirement must be
+# exactly: identifier "com.briangage.Skyline" and certificate leaf = H"<40 hex>".
+# It passes only when that leaf matches SKYLINE_TEST_SIGNING_SHA1 (any hex case).
+# Unset SKYLINE_TEST_SIGNING_SHA1 means the bundle was signed by the retired M1 leaf, so existing
+# cases keep passing only if the installer still offers that hash.
+# SKYLINE_TEST_CODESIGN_REJECT_STAGE=1 rejects a staged copy (.app.new.) after the requirement is logged.
+verify=0
+strict=0
+deep=0
+req=""
+prev=""
+for arg in "$@"; do
+  case "$arg" in
+    --verify) verify=1 ;;
+    --strict) strict=1 ;;
+    --deep) deep=1 ;;
+    -R=*) req="${arg#-R=}" ;;
+  esac
+  if [[ "$prev" == "-R" ]]; then
+    req="$arg"
+  fi
+  prev="$arg"
+done
+
+if [[ "$verify" != 1 ]]; then
+  exit 0
+fi
+
+if [[ -n "${SKYLINE_TEST_CODESIGN_LOG:-}" ]]; then
+  printf 'verify strict=%s deep=%s req=%s\n' "$strict" "$deep" "$req" >> "$SKYLINE_TEST_CODESIGN_LOG"
+fi
+
 if [[ "${SKYLINE_TEST_CODESIGN_REJECT_STAGE:-}" == 1 ]]; then
   for arg in "$@"; do
     case "$arg" in
       *".app.new."*) echo "code object is not signed at all" >&2; exit 1 ;;
     esac
   done
+fi
+
+if [[ "$strict" != 1 || "$deep" != 1 ]]; then
+  echo "fake codesign: verification is not strict and deep" >&2
+  exit 1
+fi
+if ! printf '%s\n' "$req" | grep -Eq '^identifier "com\.briangage\.Skyline" and certificate leaf = H"[0-9A-Fa-f]{40}"$'; then
+  echo "fake codesign: requirement is not the strict single-leaf form: $req" >&2
+  exit 1
+fi
+
+leaf="$(printf '%s\n' "$req" | sed -n 's/.*certificate leaf = H"\([0-9A-Fa-f]\{40\}\)".*/\1/p')"
+want="${SKYLINE_TEST_SIGNING_SHA1:-7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6}"
+leaf_l="$(printf '%s' "$leaf" | tr 'A-F' 'a-f')"
+want_l="$(printf '%s' "$want" | tr 'A-F' 'a-f')"
+if [[ "$leaf_l" != "$want_l" ]]; then
+  echo "code does not satisfy specified requirement" >&2
+  exit 1
 fi
 exit 0
 EOF
@@ -201,7 +251,7 @@ reset_hooks() {
   unset SKYLINE_TEST_STAGE_GATE SKYLINE_TEST_DITTO_FAIL_STAGE SKYLINE_TEST_DITTO_FAIL_EXTRACT
   unset SKYLINE_TEST_CODESIGN_REJECT_STAGE SKYLINE_TEST_DOWNLOAD_DELAY SKYLINE_TEST_BRCTL_NOOP
   unset SKYLINE_TEST_APP_RUNNING SKYLINE_TEST_MV_PAUSE SKYLINE_TEST_MV_READY SKYLINE_TEST_MV_PAUSE_SECS
-  unset SKYLINE_TEST_MV_FAIL_SWAP
+  unset SKYLINE_TEST_MV_FAIL_SWAP SKYLINE_TEST_SIGNING_SHA1
   export SKYLINE_DOWNLOAD_TIMEOUT=5
   export SKYLINE_POLL_INTERVAL=0.1
   export SKYLINE_QUIT_TIMEOUT=2
@@ -226,7 +276,9 @@ new_case() {
   export SKYLINE_TEST_OPEN_LOG="$CASE/open.log"
   export SKYLINE_TEST_PKILL_LOG="$CASE/pkill.log"
   export SKYLINE_TEST_APP_DEAD="$CASE/app.dead"
+  export SKYLINE_TEST_CODESIGN_LOG="$CASE/codesign.log"
   : > "$CASE/open.log"
+  : > "$CASE/codesign.log"
   printf 'cities-canary\n' > "$HOME/Library/Preferences/com.briangage.Skyline.plist"
   printf 'support-canary\n' > "$HOME/Library/Application Support/com.briangage.Skyline/sync-state.json"
   printf 'sync-canary\n' > "$HOME/Library/Mobile Documents/com~apple~CloudDocs/Skyline/sync.json"
@@ -709,5 +761,107 @@ grep -q "previous version restored" "$CASE/out.txt" || fail "failed swap message
 assert_no_leftovers
 assert_user_data "failed swap"
 pass "failed swap restores the old app"
+
+# --- the two pinned leaves are the same in the installer, the build script, and the README ---
+for h in 7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6 54F905943CCCFD406F9E8CE0089B192DCA6B7F30; do
+  grep -q "$h" "$INSTALLER" || fail "install-verified.sh missing $h"
+  grep -q "$h" "$ROOT/build-app.sh" || fail "build-app.sh missing $h"
+  grep -q "$h" "$ROOT/README.md" || fail "README.md missing $h"
+  # publish-icloud.sh splices the installer in with `sed 1d`, so the pins must survive that.
+  sed '1d' "$INSTALLER" | grep -q "$h" || fail "Install Skyline.command would drop $h"
+done
+grep -q 'CERT_SHA1_M1=' "$INSTALLER" || fail "missing CERT_SHA1_M1"
+grep -q 'CERT_SHA1_NEO=' "$INSTALLER" || fail "missing CERT_SHA1_NEO"
+if grep -q '^CERT_SHA1=' "$INSTALLER"; then
+  fail "single CERT_SHA1 pin is still assigned"
+fi
+grep -F 'identifier \"$BUNDLE_ID\" and certificate leaf = H\"$hash\"' "$INSTALLER" >/dev/null \
+  || fail "installer no longer builds a per-leaf requirement"
+pass "signing pins match in the installer, build-app.sh, README, and the iCloud command"
+
+# --- build-app.sh selects whichever allowed leaf is present ---
+print_id() {
+  /bin/bash "$ROOT/build-app.sh" --print-signing-identity "$@"
+}
+lower() { printf '%s' "$1" | tr 'A-F' 'a-f'; }
+got="$(print_id "7E4D9F1DC62E5FC81F7D9C2B3F882A9EB15A28D6")"
+[[ "$(lower "$got")" == "7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6" ]] || fail "M1-only identity: $got"
+got="$(print_id "54f905943cccfd406f9e8ce0089b192dca6b7f30")"
+[[ "$(lower "$got")" == "54f905943cccfd406f9e8ce0089b192dca6b7f30" ]] || fail "Neo-only identity: $got"
+got="$(print_id "7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6" "54F905943CCCFD406F9E8CE0089B192DCA6B7F30")"
+[[ "$(lower "$got")" == "54f905943cccfd406f9e8ce0089b192dca6b7f30" ]] || fail "both identities should prefer Neo: $got"
+got="$(print_id "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "54F905943CCCFD406F9E8CE0089B192DCA6B7F30" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")"
+[[ "$(lower "$got")" == "54f905943cccfd406f9e8ce0089b192dca6b7f30" ]] || fail "Neo among other hashes: $got"
+set +e
+print_id "0123456789abcdef0123456789abcdef01234567" >"$BASE/id-none.txt" 2>&1
+id_rc=$?
+set -e
+[[ "$id_rc" != 0 ]] || fail "foreign identity was accepted"
+grep -q "54F905943CCCFD406F9E8CE0089B192DCA6B7F30" "$BASE/id-none.txt" || fail "refusal omitted the Neo hash"
+grep -q "7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6" "$BASE/id-none.txt" || fail "refusal omitted the M1 hash"
+grep -qi "refusing" "$BASE/id-none.txt" || fail "refusal was not explicit"
+set +e
+print_id >"$BASE/id-empty.txt" 2>&1
+id_rc=$?
+set -e
+[[ "$id_rc" != 0 ]] || fail "missing identity was accepted"
+grep -qi "refusing" "$BASE/id-empty.txt" || fail "empty identity refusal was not explicit"
+pass "build-app.sh selects whichever allowed signing hash is present"
+
+# --- a bundle signed by the retired M1 leaf is accepted ---
+new_case oldcert
+prepare_zip 1
+write_good_sha
+export SKYLINE_TEST_SIGNING_SHA1="7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6"
+seed_old
+run_sync "$CASE/out.txt" "$ZIPDIR/Skyline.zip"
+[[ "$RC" == 0 ]] || { cat "$CASE/out.txt" >&2; fail "old cert rc=$RC"; }
+grep -q 'Signature OK:' "$CASE/out.txt" || fail "old cert missing Signature OK"
+grep -q '7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6' "$CASE/out.txt" || fail "old cert Signature OK omitted the M1 hash"
+grep -q 'identifier "com.briangage.Skyline"' "$CASE/out.txt" || fail "old cert Signature OK omitted the bundle id"
+grep -q 'strict=1 deep=1' "$CASE/codesign.log" || fail "old cert verify was not strict and deep"
+grep -q '7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6' "$CASE/codesign.log" || fail "old cert was not offered to codesign"
+assert_installed "$CASE/out.txt"
+pass "old M1 signing certificate is accepted"
+
+# --- a bundle signed by the Neo leaf is accepted ---
+new_case neocert
+prepare_zip 1
+write_good_sha
+export SKYLINE_TEST_SIGNING_SHA1="54f905943cccfd406f9e8ce0089b192dca6b7f30"
+seed_old
+run_sync "$CASE/out.txt" "$ZIPDIR/Skyline.zip"
+[[ "$RC" == 0 ]] || { cat "$CASE/out.txt"; echo "---- codesign ----"; cat "$CASE/codesign.log"; } >&2
+[[ "$RC" == 0 ]] || fail "neo cert rc=$RC"
+grep -qi '54F905943CCCFD406F9E8CE0089B192DCA6B7F30' "$CASE/out.txt" || fail "neo cert Signature OK omitted the Neo hash"
+grep -q 'identifier "com.briangage.Skyline"' "$CASE/out.txt" || fail "neo cert Signature OK omitted the bundle id"
+grep -q 'strict=1 deep=1' "$CASE/codesign.log" || fail "neo cert verify was not strict and deep"
+grep -qi '54F905943CCCFD406F9E8CE0089B192DCA6B7F30' "$CASE/codesign.log" || fail "neo cert was not offered to codesign"
+assert_installed "$CASE/out.txt"
+pass "new Neo signing certificate is accepted"
+
+# --- any other leaf is refused, and both allowed leaves were actually checked ---
+new_case othercert
+prepare_zip 1
+write_good_sha
+export SKYLINE_TEST_SIGNING_SHA1="0123456789abcdef0123456789abcdef01234567"
+seed_old
+run_sync "$CASE/out.txt" "$ZIPDIR/Skyline.zip"
+[[ "$RC" == 1 ]] || { cat "$CASE/out.txt" >&2; fail "other cert rc=$RC"; }
+grep -q "REFUSING TO INSTALL" "$CASE/out.txt" || fail "other cert missing refusal"
+grep -q "not signed by the expected certificate" "$CASE/out.txt" || fail "other cert message changed"
+grep -q "allowed leaf SHA-1" "$CASE/out.txt" || fail "other cert did not name the allow-list"
+grep -q '7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6' "$CASE/codesign.log" || fail "other cert did not try the M1 leaf"
+grep -qi '54F905943CCCFD406F9E8CE0089B192DCA6B7F30' "$CASE/codesign.log" || fail "other cert did not try the Neo leaf"
+if grep -qi '0123456789abcdef0123456789abcdef01234567' "$CASE/codesign.log"; then
+  fail "other cert was treated as allowed"
+fi
+grep -q 'identifier "com.briangage.Skyline"' "$CASE/codesign.log" || fail "other cert requirements dropped the bundle id"
+grep -q 'strict=1 deep=1' "$CASE/codesign.log" || fail "other cert verify was not strict and deep"
+[[ -f "$DEST/OLD-MARKER" ]] || fail "other cert replaced the old app"
+[[ ! -s "$CASE/open.log" ]] || fail "other cert opened the app"
+assert_no_leftovers
+assert_user_data "other cert"
+pass "other signing certificate is refused"
 
 echo "ALL PASS"
