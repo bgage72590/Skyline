@@ -476,6 +476,10 @@ final class AccuracyTrustTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         let pin = "5c2663ed177cdf665c3090b4973a1377d5507c99"
+        // actions/checkout is shallow, so the pin is absent until this fetch.
+        if (try? git(["cat-file", "-e", pin], at: root)) == nil {
+            try git(["fetch", "--quiet", "--depth", "1", "origin", pin], at: root)
+        }
         let serviceDiff = try git(["diff", "-U0", pin, "--", "Sources/SkylineCore/Services/WeatherService.swift"], at: root)
         let lines = serviceDiff.split(separator: "\n").map(String.init)
         let added = lines.filter { $0.hasPrefix("+") && !$0.hasPrefix("+++") }
@@ -564,8 +568,16 @@ final class AccuracyTrustTests: XCTestCase {
         proc.standardError = FileHandle.nullDevice
         try proc.run()
         proc.waitUntilExit()
-        return String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let text = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        guard proc.terminationStatus == 0 else {
+            throw GitError(description: "git \(args.joined(separator: " ")) exited \(proc.terminationStatus)")
+        }
+        return text
     }
+}
+
+private struct GitError: Error, CustomStringConvertible {
+    var description: String
 }
 
 private final class Clock: @unchecked Sendable {
