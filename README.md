@@ -240,7 +240,8 @@ file in iCloud Drive is the transport (the app isn't sandboxed, so it can read a
 ## Privacy, security and hardening (batch 7)
 
 - **Known hosts only.** Every request (forecast, alerts, radar tiles, SPC) goes through one allowlist of
-  HTTPS hosts (`KnownHosts`): Open-Meteo, api.weather.gov, Iowa Mesonet, SPC and RainViewer. A redirect
+  HTTPS hosts (`KnownHosts`): Open-Meteo, api.weather.gov, Iowa Mesonet, SPC, RainViewer and NOAA MRMS
+  precipitation type (AWS Open Data / NCEP). MRMS is a NOAA product; use of it is not an endorsement by NOAA. A redirect
   or a tampered NWS link to anywhere else fails with `disallowedHost` before anything is sent. Cookies are off.
 - **Hardened runtime.** The app is signed with `--options runtime` and `Resources/Skyline.entitlements`
   (location only). The widget keeps its own sandbox entitlements.
@@ -286,6 +287,7 @@ directly); none is settable from the UI.
 | `-SkylineDemoRain YES` / `-SkylineDemoAlert YES` / `-SkylineDemoAccuracy YES` | Synthetic rain, alert or accuracy data for screenshots |
 | `-SkylineLogLayout YES` | Log detail-area width and layout switches |
 | `-SkylineTileBudget <n>` / `-SkylineDecodedCacheMB <n>` | Radar memory experiments (tile budget per map, decoded-tile cache) |
+| `-SkylinePrecipType NO` | Turn precipitation-type colours off and hide the toggle. Does not write the user's setting |
 
 
 ## Modules

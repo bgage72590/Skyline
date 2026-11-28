@@ -111,6 +111,8 @@ public enum KnownHosts {
         "api.open-meteo.com", "air-quality-api.open-meteo.com", "geocoding-api.open-meteo.com",
         "api.weather.gov", "mesonet.agron.iastate.edu", "www.spc.noaa.gov",
         "api.rainviewer.com", "tilecache.rainviewer.com",
+        // MRMS PrecipFlag (precipitation type). HTTPS only; look-alike hosts are rejected by exact match.
+        "noaa-mrms-pds.s3.amazonaws.com", "mrms.ncep.noaa.gov",
         // Accuracy PR 1: measurement-only hosts (METAR verification + MET Norway forecast benchmark).
         "aviationweather.gov", "api.met.no",
     ]

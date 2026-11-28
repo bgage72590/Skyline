@@ -49,7 +49,8 @@ enum MemoryTest {
                 let m = mb()
                 samples.append(m)
                 let z = radar.debugRadarZoom?() ?? -1
-                log("t=\(Int(Date().timeIntervalSince(t0)))s mem=\(m) z=\(z) frames=\(radar.frames.count) progress=\(String(format: "%.2f", radar.progress)) playing=\(radar.isRunning) held=\(radar.debugRadarStats?().held ?? -1)")
+                let ptypeBytes = await RadarImageCache.shared.precipHeldBytes()
+                log("t=\(Int(Date().timeIntervalSince(t0)))s mem=\(m) z=\(z) frames=\(radar.frames.count) progress=\(String(format: "%.2f", radar.progress)) playing=\(radar.isRunning) held=\(radar.debugRadarStats?().held ?? -1) ptypeBytes=\(ptypeBytes)")
             }
             let steady = samples.suffix(max(1, samples.count * 2 / 3))
             log("RESULT radar steady min=\(steady.min()!) max=\(steady.max()!) avg=\(steady.reduce(0, +) / steady.count) peak=\(samples.max()!) z=\(radar.debugRadarZoom?() ?? -1)")
