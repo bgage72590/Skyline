@@ -174,8 +174,13 @@ public actor WinterStore {
 
     /// A compact zero row does not count. The grid stays quiet until the gate is on or some total is above zero.
     func hasNonZeroDaily(key: String) -> Bool {
+        hasNonZeroDaily(key: key, sinceDay: "0000-01-01")
+    }
+
+    /// Non-zero snowfall on or after `sinceDay` (`YYYY-MM-DD`). No upper bound: a future row still counts (A17).
+    func hasNonZeroDaily(key: String, sinceDay: String) -> Bool {
         daily.values.contains { row in
-            guard row.key == key else { return false }
+            guard row.key == key, row.day >= sinceDay else { return false }
             let values = [row.old7, row.nbm, row.kuchera, row.kucheraSfc, row.mix, row.shown, row.nws]
             return values.contains { ($0 ?? 0) > 0 }
         }

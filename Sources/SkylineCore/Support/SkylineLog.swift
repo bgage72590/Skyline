@@ -11,6 +11,7 @@ public enum SkylineLog {
     #if canImport(os)
     public static let refresh = Logger(subsystem: subsystem, category: "refresh")
     public static let quota = Logger(subsystem: subsystem, category: "quota")
+    public static let wintergrid = Logger(subsystem: subsystem, category: "wintergrid")
     #endif
 
     public static func refreshSummary(dueFresh: Int, dueBackground: Int, windowVisible: Bool) {
@@ -56,6 +57,25 @@ public enum SkylineLog {
         #if canImport(os)
         let u = until.map { String(Int($0.timeIntervalSince1970)) } ?? "nil"
         quota.info("dailyLimit host=\(host, privacy: .public) until=\(u, privacy: .public)")
+        #endif
+    }
+
+    /// One line per grid fetch, negative-cache hit, or overlay publish. Key hash only: no coordinates or URLs.
+    public static func winterGridFetch(keyHash: String) {
+        #if canImport(os)
+        wintergrid.info("fetch key=\(keyHash, privacy: .public)")
+        #endif
+    }
+
+    public static func winterGridNegative(keyHash: String) {
+        #if canImport(os)
+        wintergrid.info("negative key=\(keyHash, privacy: .public)")
+        #endif
+    }
+
+    public static func winterGridPublish(keyHash: String) {
+        #if canImport(os)
+        wintergrid.info("overlay key=\(keyHash, privacy: .public)")
         #endif
     }
 

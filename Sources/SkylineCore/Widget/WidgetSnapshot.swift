@@ -23,6 +23,18 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         public var low: Double
         public var precipitationProbability: Double?
         public var snowfallSum: Double?
+        public var winterKind: String? = nil
+        public var iceMm: Double? = nil
+        public var includesSnow: Bool? = nil
+        public var iceFromNow: Bool? = nil
+        /// Set when hours were classified and the kind is nil, so a code 66 day can say "Rain".
+        public var winterAnalysed: Bool? = nil
+
+        public var winterDisplay: WinterDayDisplay? {
+            guard let winterKind, let kind = WinterDayKind(rawValue: winterKind) else { return nil }
+            return WinterDayDisplay(kind: kind, iceMm: iceMm, wetHours: 0,
+                                   includesSnow: includesSnow == true, iceFromNow: iceFromNow == true)
+        }
     }
 
     public var version = WidgetSnapshot.version
@@ -41,6 +53,7 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
     public var minutely: [MinutelyPrecipitation]
     /// "Tornado Warning" etc., most severe active alert (Moderate and up).
     public var alert: String?
+    public var storm: WinterStormTotal? = nil
     public var units: DisplayUnits
 
     public var timeZone: TimeZone { TimeZone(identifier: timeZoneIdentifier) ?? .current }
@@ -67,12 +80,17 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         }
         days = report.daily.prefix(5).map {
             Day(date: $0.date, weatherCode: $0.weatherCode, high: $0.high, low: $0.low,
-                precipitationProbability: $0.precipitationProbability, snowfallSum: $0.snowfallSum)
+                precipitationProbability: $0.precipitationProbability, snowfallSum: $0.snowfallSum,
+                winterKind: $0.winter?.kind.rawValue, iceMm: $0.winter?.iceMm,
+                includesSnow: $0.winter?.includesSnow == true ? true : nil,
+                iceFromNow: $0.winter?.iceFromNow == true ? true : nil,
+                winterAnalysed: $0.winterAnalysed)
         }
         let horizon = now.addingTimeInterval(2.5 * 3600)
         minutely = report.minutely.filter { $0.time > now.addingTimeInterval(-900) && $0.time <= horizon }
         alert = report.activeAlerts(at: now).filter { $0.severity >= .moderate && !$0.isCancellation }
             .max(by: { $0.severity < $1.severity })?.event
+        storm = report.winterStorm
         self.units = units
     }
 

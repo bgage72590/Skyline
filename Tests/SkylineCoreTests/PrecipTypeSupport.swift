@@ -202,7 +202,9 @@ enum PrecipSynthetic {
         s7.append(7)
         s7.append(contentsOf: png)
 
-        let body = s1 + s3 + s4 + s5 + s6 + s7 + [0x37, 0x37, 0x37, 0x37]
+        let sections = [s1, s3, s4, s5, s6, s7]
+        var body = sections.flatMap { $0 }
+        body.append(contentsOf: [0x37, 0x37, 0x37, 0x37])
         var out = Array("GRIB".utf8)
         out.append(contentsOf: [0, 0, 209, 2])
         let total = UInt64(16 + body.count)

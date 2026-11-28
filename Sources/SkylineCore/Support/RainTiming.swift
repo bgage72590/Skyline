@@ -131,8 +131,22 @@ public enum HourlyDisplay {
     /// Caption under a daily icon. Snowfall total only for a snow icon with at least 0.5 cm; every other
     /// icon uses `popText` (a missing probability stays blank, including when models still have snow).
     public static func dailyCaption(weatherCode: Int, snowfallSum: Double?, precipitationProbability: Double?,
-                                     units: DisplayUnits) -> DailyPrecipCaption? {
+                                     units: DisplayUnits, winter: WinterDayDisplay? = nil) -> DailyPrecipCaption? {
         let condition = WeatherCondition(wmoCode: weatherCode)
+        if let winter {
+            if let ice = winter.iceMm, ice >= WinterConstants.iceMinMm,
+               winter.kind == .freezingRain || winter.kind == .sleet {
+                return .ice(WinterDisplay.iceCaption(millimetres: ice, units: units))
+            }
+            if (winter.kind == .rainSnow || winter.kind == .sleet || winter.kind == .freezingRain),
+               (snowfallSum ?? 0) >= WinterConstants.stormDayMinCm {
+                return .mix(units.snowString(snowfallSum) + " mix")
+            }
+            if winter.kind == .snow, (snowfallSum ?? 0) >= WinterConstants.stormDayMinCm,
+               condition.category != .snow {
+                return .snow(units.snowString(snowfallSum) + " snow")
+            }
+        }
         if condition.category == .snow, (snowfallSum ?? 0) >= 0.5 {
             return .snow(units.snowString(snowfallSum) + " snow")
         }
@@ -142,12 +156,13 @@ public enum HourlyDisplay {
 
     public static func dailyCaption(_ day: DailyForecast, units: DisplayUnits) -> DailyPrecipCaption? {
         dailyCaption(weatherCode: day.weatherCode, snowfallSum: day.snowfallSum,
-                     precipitationProbability: day.precipitationProbability, units: units)
+                     precipitationProbability: day.precipitationProbability, units: units, winter: day.winter)
     }
 
     public static func dailyCaption(_ day: WidgetSnapshot.Day, units: DisplayUnits) -> DailyPrecipCaption? {
         dailyCaption(weatherCode: day.weatherCode, snowfallSum: day.snowfallSum,
-                     precipitationProbability: day.precipitationProbability, units: units)
+                     precipitationProbability: day.precipitationProbability, units: units,
+                     winter: day.winterDisplay)
     }
 }
 
@@ -155,21 +170,32 @@ public enum HourlyDisplay {
 public enum DailyPrecipCaption: Equatable, Sendable {
     case chance(String)
     case snow(String)
+    case mix(String)
+    case ice(String)
 
     public var text: String {
         switch self {
-        case .chance(let text), .snow(let text): return text
+        case .chance(let text), .snow(let text), .mix(let text), .ice(let text): return text
         }
     }
 
     /// VoiceOver. A snow amount is `Snow, 0.6 in` — the unit string once, not the visible word again.
-    public var accessibilityLabel: String {
+    public var accessibilityLabel: String { spoken(iceFromNow: false) }
+
+    /// `iceFromNow` adds "from now" for today's partial ice. The visible caption stays inside 12 characters.
+    public func spoken(iceFromNow: Bool) -> String {
         switch self {
         case .chance(let text):
             return text
         case .snow(let text):
             let amount = text.hasSuffix(" snow") ? String(text.dropLast(" snow".count)) : text
             return "Snow, \(amount)"
+        case .mix(let text):
+            let amount = text.hasSuffix(" mix") ? String(text.dropLast(" mix".count)) : text
+            return "Rain and snow mix, \(amount) of snow"
+        case .ice(let text):
+            let amount = text.hasSuffix(" ice") ? String(text.dropLast(" ice".count)) : text
+            return iceFromNow ? "Ice from now, \(amount)" : "Ice, \(amount)"
         }
     }
 }

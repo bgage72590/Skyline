@@ -140,6 +140,10 @@ public struct DailyForecast: Codable, Hashable, Identifiable, Sendable {
     /// The legacy 7:1 total that `snowfallSum` replaced. Omitted from JSON when nil, so a totals-off
     /// report encodes the same daily bytes as before (A17).
     public var legacySnowfallSum: Double? = nil
+    /// Mixed-day kind and ice. Nil, and omitted, when display is off or the day is plain rain.
+    public var winter: WinterDayDisplay? = nil
+    /// Hours were classified. Omitted when nil so a display-off report stays byte-identical.
+    public var winterAnalysed: Bool? = nil
 
     public var id: Date { date }
     /// Worth showing a snow total (≥ 0.5 cm, about 0.2 in).
@@ -161,7 +165,7 @@ public struct DailyForecast: Codable, Hashable, Identifiable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case date, weatherCode, high, low, precipitationProbability, precipitationSum
         case sunrise, sunset, uvIndexMax, windSpeedMax, windGustMax, windDirectionDominant
-        case summary, highSpread, sources, snowfallSum, legacySnowfallSum
+        case summary, highSpread, sources, snowfallSum, legacySnowfallSum, winter, winterAnalysed
     }
 
     public init(from decoder: Decoder) throws {
@@ -183,6 +187,8 @@ public struct DailyForecast: Codable, Hashable, Identifiable, Sendable {
         sources = try c.decodeIfPresent([SourceReading].self, forKey: .sources) ?? []
         snowfallSum = try c.decodeIfPresent(Double.self, forKey: .snowfallSum)
         legacySnowfallSum = try c.decodeIfPresent(Double.self, forKey: .legacySnowfallSum)
+        winter = try c.decodeIfPresent(WinterDayDisplay.self, forKey: .winter)
+        winterAnalysed = try c.decodeIfPresent(Bool.self, forKey: .winterAnalysed)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -204,6 +210,8 @@ public struct DailyForecast: Codable, Hashable, Identifiable, Sendable {
         try c.encode(sources, forKey: .sources)
         try c.encodeIfPresent(snowfallSum, forKey: .snowfallSum)
         try c.encodeIfPresent(legacySnowfallSum, forKey: .legacySnowfallSum)
+        try c.encodeIfPresent(winter, forKey: .winter)
+        try c.encodeIfPresent(winterAnalysed, forKey: .winterAnalysed)
     }
 
     /// Hours of `hourly` that fall on this day in `timeZone`.
@@ -379,6 +387,8 @@ public struct WeatherReport: Codable, Hashable, Sendable {
     public var modelSeries: [ModelSeries] = []
     /// How the forecast was assembled. Nil in build-124 snapshots (optional/defaulted).
     public var forecastMode: ForecastMode? = nil
+    /// Storm chip or stand-alone ice line. Nil, and omitted, when display is off or nothing qualifies.
+    public var winterStorm: WinterStormTotal? = nil
 
     public init(location: WeatherLocation, fetchedAt: Date, timeZoneIdentifier: String,
                 current: CurrentConditions, hourly: [HourlyForecast], daily: [DailyForecast],

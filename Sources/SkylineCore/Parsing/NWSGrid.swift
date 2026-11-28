@@ -37,10 +37,28 @@ public struct NWSGridParsed: Sendable, Equatable {
     public var weather: [NWSGridWeatherInterval]
 
     /// Point-in-time kind. Half-open [start, end). An interval that starts on the query wins a tie.
+    /// An uncovered time is `.none`, which is not the same as "the grid did not speak".
     public func kind(at time: Date) -> PrecipKind {
+        kindIfCovered(at: time) ?? .none
+    }
+
+    /// Nil when no weather interval covers `time`. A covered null interval is `.none`, a real "no precip".
+    public func kindIfCovered(at time: Date) -> PrecipKind? {
         let hits = weather.filter { $0.start <= time && time < $0.end }
         if let exact = hits.first(where: { abs($0.start.timeIntervalSince(time)) < 0.5 }) { return exact.kind }
-        return hits.first?.kind ?? .none
+        return hits.first?.kind
+    }
+
+    /// Ice the chip and captions may show. Non-today days stay on the ≥20 h rule.
+    /// Today uses the allocated sum when the grid covers any of the local day, even under 20 h (D2).
+    /// `qualified()` is unchanged so the scorecard still drops a late-morning grid.
+    public func displayIce(today: String) -> (millimetres: [String: Double], fromNowDay: String?) {
+        var values = ice.qualified()
+        guard values[today] == nil, ice.acceptedUnit, (ice.coveredHours[today] ?? 0) > 0 else {
+            return (values, nil)
+        }
+        values[today] = ice.rawByDay[today] ?? 0
+        return (values, today)
     }
 }
 

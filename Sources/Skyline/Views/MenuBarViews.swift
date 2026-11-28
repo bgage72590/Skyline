@@ -120,6 +120,21 @@ struct MenuBarContentView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .help("Storm Prediction Center outlook for this place")
                 }
+                if let storm = report.winterStorm {
+                    let spoken = WinterDisplay.stormLine(storm, units: store.units, now: Date(),
+                                                         timeZone: report.timeZone, weekday: Fmt.weekday,
+                                                         spokenWeekday: Self.stormWeekday)
+                    Label {
+                        Text(WinterDisplay.displayText(spoken.text))
+                    } icon: {
+                        Image(systemName: "snowflake").accessibilityHidden(true)
+                    }
+                    .font(.callout.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(2)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(spoken.accessibility)
+                }
                 // The rain sentence lives in the rain card (one shared RainTiming line), so the headline
                 // keeps only the rest ("Tomorrow is 13° cooler.").
                 let headline = Briefing.headline(report, now: Date(),
@@ -233,6 +248,14 @@ struct MenuBarContentView: View {
     }
 
     static let amber = Color(red: 1.0, green: 0.76, blue: 0.24)
+
+    private static func stormWeekday(_ date: Date, _ timeZone: TimeZone) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = timeZone
+        f.dateFormat = "EEEE"
+        return f.string(from: date)
+    }
 
     /// Tallest the scrolling middle section may get: the screen's usable height minus the header,
     /// alert, briefing and footer.

@@ -457,7 +457,9 @@ struct ModuleDetailView: View {
     private func summary(_ d: DailyForecast) -> String {
         switch module {
         case .conditions:
-            return d.summary ?? "\(d.condition.description). High \(units.temperatureString(d.high, withUnit: true)), low \(units.temperatureString(d.low, withUnit: true))."
+            let spoken = WinterDisplay.conditionLabel(weatherCode: d.weatherCode, winter: d.winter,
+                                                      analysed: d.winterAnalysed == true) ?? d.condition.description
+            return d.summary ?? "\(spoken). High \(units.temperatureString(d.high, withUnit: true)), low \(units.temperatureString(d.low, withUnit: true))."
         case .uv:
             return "UV index peaks at \(Int((d.uvIndexMax ?? 0).rounded())) (\(UVScale.category(d.uvIndexMax))). Use sun protection when it is 3 or higher."
         case .wind:

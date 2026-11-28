@@ -18,6 +18,8 @@ final class WidgetPublisher {
 
     func publish(_ report: WeatherReport, name: String, units: DisplayUnits, now: Date = Date()) {
         guard !UserDefaults.standard.bool(forKey: "SkylineSimulateOffline") else { return }
+        // The layout QA storm must not land in widget-snapshot.json.
+        guard !WinterConstants.displayQA() else { return }
         var snap = WidgetSnapshot(report: report, locationName: name, units: units, now: now)
         // Compare without the write time, so an identical forecast doesn't spend a reload.
         var probe = snap; probe.writtenAt = .distantPast
