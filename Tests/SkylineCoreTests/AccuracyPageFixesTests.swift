@@ -519,14 +519,28 @@ final class AccuracyPageFixesTests: XCTestCase {
         }
         files.sort { $0.path < $1.path }
         if files.isEmpty { return "empty" }
+        let paths = files.map(\.path)
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/sha256sum")
-        proc.arguments = files.map(\.path)
+        // sha256sum is Linux. macOS CI has shasum. The digest is compared within one run.
+        if FileManager.default.isExecutableFile(atPath: "/usr/bin/sha256sum") {
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/sha256sum")
+            proc.arguments = paths
+        } else {
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/shasum")
+            proc.arguments = ["-a", "256"] + paths
+        }
         let pipe = Pipe()
         proc.standardOutput = pipe
+        let err = Pipe()
+        proc.standardError = err
         try proc.run()
         proc.waitUntilExit()
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        guard proc.terminationStatus == 0 else {
+            let message = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            throw NSError(domain: "AccuracyPageFixesTests", code: Int(proc.terminationStatus),
+                          userInfo: [NSLocalizedDescriptionKey: message])
+        }
         return String(data: data, encoding: .utf8) ?? ""
     }
 
