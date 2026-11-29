@@ -53,6 +53,15 @@ public enum WinterDates {
         return cal.date(from: dc)
     }
 
+    /// `YYYY-MM-DD` shifted by whole local days. Nil when `ymd` is not a civil day.
+    public static func dayByAdding(_ days: Int, to ymd: String, timeZone: TimeZone,
+                                  factory: WinterCalendarFactory = WinterCalendarFactory()) -> String? {
+        guard let start = startOfDay(ymd, timeZone: timeZone, factory: factory) else { return nil }
+        let cal = calendar(timeZone, factory: factory)
+        guard let next = cal.date(byAdding: .day, value: days, to: start) else { return nil }
+        return dayString(next, timeZone: timeZone, factory: factory)
+    }
+
     /// Local calendar days from `issued` to `day` (the day's start). Negative when the day is in the past.
     public static func lead(from issued: Date, toDayStart day: Date, timeZone: TimeZone,
                             factory: WinterCalendarFactory = WinterCalendarFactory()) -> Int {

@@ -166,12 +166,14 @@ struct WeatherSymbol: View {
     let condition: WeatherCondition
     let isDay: Bool
     var size: CGFloat = 22
+    /// Accessibility only. Nil keeps the condition's own description.
+    var spokenLabel: String? = nil
 
     var body: some View {
         Image(systemName: condition.symbolName(isDay: isDay))
             .symbolRenderingMode(.multicolor)
             .font(.system(size: size))
             .frame(height: size * 1.25)
-            .accessibilityLabel(condition.description)
+            .accessibilityLabel(spokenLabel ?? condition.description)
     }
 }

@@ -71,6 +71,38 @@ public enum WinterConstants {
     /// Launch argument only. Never written to defaults. Present and YES forces the gate open for QA (A7).
     public static let gateOverrideArgument = "-SkylineWinterGateOverride"
 
+    // MARK: Display tuning (not backtest evidence)
+
+    /// `UserDefaults` bool, default on. Also readable as `-SkylineWinterDisplay NO`.
+    public static let displayKey = "SkylineWinterDisplay"
+    public static let displayArgument = "-SkylineWinterDisplay"
+    /// Argument-only layout overlay. Never written to preferences.
+    public static let displayQAArgument = "-SkylineWinterDisplayQA"
+
+    /// A storm is at least this many local days with shown snow.
+    public static let stormMinDays = 2
+    /// Smallest shown storm, centimetres. 5 cm is about 2 in; the comparison stays in centimetres.
+    public static let stormMinTotalCm = 5.0
+    /// A day counts toward the run at or above this shown snowfall.
+    public static let stormDayMinCm = 0.5
+    /// Spread below the larger of 1 in and this share of the point prints "about".
+    public static let rangeMinSpreadIn = 1.0
+    public static let rangeMinSpreadShare = 0.25
+    /// Ice is shown from this amount. Below it is treated as unknown, not zero.
+    public static let iceMinMm = 0.25
+    /// A stand-alone ice line starts here when there is no snow storm.
+    public static let iceStormMinMm = 2.5
+    /// A day kind counts when the winning type has this many wet hours, or the share below.
+    public static let typeMinWetHours = 2
+    public static let typeMinWetShare = 0.20
+    /// Display overlay is fresh at or under this age. The scorecard may still reuse a grid for 6 h.
+    public static let overlayMaxAge: TimeInterval = 10800
+    /// Hour-ending kinds kept on the overlay, from the first hour after the fetch.
+    public static let overlayKindHours = 144
+    public static let maxCaptionChars = 12
+    public static let maxStormLineChars = 44
+    public static let maxWidgetStormChars = 30
+
     public static func totalsEnabled(defaults: UserDefaults = .standard) -> Bool {
         DefaultsFlag.value(defaults, totalsKey, default: true)
     }
@@ -86,10 +118,30 @@ public enum WinterConstants {
     }
 
     public static func gateOverride(arguments: [String] = ProcessInfo.processInfo.arguments) -> Bool {
-        guard let i = arguments.lastIndex(of: gateOverrideArgument), arguments.indices.contains(i + 1) else { return false }
+        argumentIsYes(gateOverrideArgument, arguments: arguments)
+    }
+
+    /// Default on. A launch argument wins over the defaults value so a one-shot `NO` does not persist.
+    public static func displayEnabled(defaults: UserDefaults = .standard,
+                                      arguments: [String] = ProcessInfo.processInfo.arguments) -> Bool {
+        if let flag = argumentFlag(displayArgument, arguments: arguments) { return flag }
+        return DefaultsFlag.value(defaults, displayKey, default: true)
+    }
+
+    public static func displayQA(arguments: [String] = ProcessInfo.processInfo.arguments) -> Bool {
+        argumentIsYes(displayQAArgument, arguments: arguments)
+    }
+
+    private static func argumentIsYes(_ name: String, arguments: [String]) -> Bool {
+        argumentFlag(name, arguments: arguments) == true
+    }
+
+    private static func argumentFlag(_ name: String, arguments: [String]) -> Bool? {
+        guard let i = arguments.lastIndex(of: name), arguments.indices.contains(i + 1) else { return nil }
         switch arguments[i + 1].trimmingCharacters(in: .whitespaces).lowercased() {
         case "yes", "true", "1", "on": return true
-        default: return false
+        case "no", "false", "0", "off": return false
+        default: return nil
         }
     }
 }
@@ -112,4 +164,12 @@ public final class WinterSettings: @unchecked Sendable {
     public var totalsEnabled: Bool { WinterConstants.totalsEnabled(defaults: defaults) }
     public var scorecardEnabled: Bool { WinterConstants.scorecardEnabled(defaults: defaults) }
     public var gateOverride: Bool { WinterConstants.gateOverride(arguments: arguments) }
+
+    /// Storm chip, mixed-day captions, and ice. Default on. Off means exactly the pre-display report.
+    public var displayEnabled: Bool {
+        WinterConstants.displayEnabled(defaults: defaults, arguments: arguments)
+    }
+
+    /// Argument-only synthetic storm for layout. Never stored.
+    public var displayQA: Bool { WinterConstants.displayQA(arguments: arguments) }
 }

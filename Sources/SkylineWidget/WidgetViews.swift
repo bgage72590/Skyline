@@ -54,13 +54,23 @@ struct SkylineWidgetView: View {
         }
     }
 
-    /// Rain line, an alert, or how old the data is (in that order of importance).
-    @ViewBuilder private func footer(_ s: WidgetSnapshot) -> some View {
+    /// Alert, then the rain line, then the storm, then how old the data is. A stale snapshot replaces the storm.
+    @ViewBuilder private func footer(_ s: WidgetSnapshot, showsStorm: Bool) -> some View {
         if let alert = s.alert {
             Label(alert, systemImage: "exclamationmark.triangle.fill").font(.caption2.weight(.bold)).foregroundStyle(.yellow).lineLimit(1)
         }
         let rain = s.rainLine(at: entry.date)
         if !rain.isEmpty { Text(rain).font(.caption2.weight(.semibold)).lineLimit(2) }
+        if showsStorm, let storm = s.storm,
+           let spoken = WinterDisplay.widgetLine(storm, units: s.units, now: entry.date, timeZone: s.timeZone,
+                                                 weekday: Self.weekday, spokenWeekday: Self.weekdayLong,
+                                                 stale: s.isStale(at: entry.date)) {
+            Text(WinterDisplay.displayText(spoken.text))
+                .font(.caption2.weight(.semibold))
+                .lineLimit(2)
+                .minimumScaleFactor(0.8)
+                .accessibilityLabel(spoken.accessibility)
+        }
         if s.isStale(at: entry.date) {
             Text("Updated \(Self.age(s.dataTime, now: entry.date))").font(.caption2).opacity(0.75)
         }
@@ -75,7 +85,7 @@ struct SkylineWidgetView: View {
         VStack(alignment: .leading, spacing: 4) {
             header(s, big: 38)
             Spacer(minLength: 0)
-            footer(s)
+            footer(s, showsStorm: false)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
@@ -107,7 +117,7 @@ struct SkylineWidgetView: View {
             HStack(alignment: .top) {
                 header(s, big: 34)
                 Spacer()
-                VStack(alignment: .trailing, spacing: 3) { footer(s) }.multilineTextAlignment(.trailing).frame(maxWidth: 150)
+                VStack(alignment: .trailing, spacing: 3) { footer(s, showsStorm: true) }.multilineTextAlignment(.trailing).frame(maxWidth: 150)
             }
             Spacer(minLength: 0)
             hourStrip(s, count: 6)
@@ -119,7 +129,7 @@ struct SkylineWidgetView: View {
             HStack(alignment: .top) {
                 header(s, big: 40)
                 Spacer()
-                VStack(alignment: .trailing, spacing: 3) { footer(s) }.multilineTextAlignment(.trailing).frame(maxWidth: 170)
+                VStack(alignment: .trailing, spacing: 3) { footer(s, showsStorm: true) }.multilineTextAlignment(.trailing).frame(maxWidth: 170)
             }
             hourStrip(s, count: 6)
             Divider().overlay(.white.opacity(0.3))
@@ -129,18 +139,31 @@ struct SkylineWidgetView: View {
                         .frame(width: 48, alignment: .leading)
                     Image(systemName: WeatherCondition(wmoCode: d.weatherCode).symbolName(isDay: true))
                         .symbolRenderingMode(.multicolor).frame(width: 24)
+                        .accessibilityLabel(WinterDisplay.conditionLabel(weatherCode: d.weatherCode,
+                                                                        winter: d.winterDisplay,
+                                                                        analysed: d.winterAnalysed == true)
+                            ?? WeatherCondition(wmoCode: d.weatherCode).description)
                     let caption: DailyPrecipCaption? = HourlyDisplay.dailyCaption(d, units: s.units)
                     if let caption {
                         switch caption {
-                        case .snow(let text):
+                        case .snow(let text), .mix(let text):
                             Text(text).font(.caption2.weight(.bold)).foregroundStyle(.white)
-                                .frame(width: 46, alignment: .leading)
-                                .accessibilityLabel(caption.accessibilityLabel)
+                                .lineLimit(1).minimumScaleFactor(0.7)
+                                .frame(width: 64, alignment: .leading)
+                                .accessibilityLabel(caption.spoken(iceFromNow: false))
+                        case .ice(let text):
+                            Text(text).font(.caption2.weight(.bold))
+                                .foregroundStyle(Color(red: 0.7, green: 0.88, blue: 1))
+                                .lineLimit(1).minimumScaleFactor(0.7)
+                                .frame(width: 64, alignment: .leading)
+                                .accessibilityLabel(caption.spoken(iceFromNow: d.iceFromNow == true))
                         case .chance(let text):
                             Text(text).font(.caption2.weight(.bold))
-                                .foregroundStyle(Color(red: 0.7, green: 0.88, blue: 1)).frame(width: 46, alignment: .leading)
+                                .foregroundStyle(Color(red: 0.7, green: 0.88, blue: 1))
+                                .lineLimit(1).minimumScaleFactor(0.7)
+                                .frame(width: 64, alignment: .leading)
                         }
-                    } else { Spacer().frame(width: 46) }
+                    } else { Spacer().frame(width: 64) }
                     Spacer()
                     Text(s.units.temperatureString(d.low)).opacity(0.75)
                     Text(s.units.temperatureString(d.high)).frame(width: 40, alignment: .trailing)
@@ -156,5 +179,12 @@ struct SkylineWidgetView: View {
     }
     static func weekday(_ d: Date, _ tz: TimeZone) -> String {
         let f = DateFormatter(); f.timeZone = tz; f.setLocalizedDateFormatFromTemplate("EEE"); return f.string(from: d)
+    }
+    static func weekdayLong(_ d: Date, _ tz: TimeZone) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = tz
+        f.dateFormat = "EEEE"
+        return f.string(from: d)
     }
 }

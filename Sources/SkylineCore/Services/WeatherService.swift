@@ -138,6 +138,8 @@ public actor WeatherService {
     private var winterCTasks: [String: Task<Void, Never>] = [:]
     private var winterCReady: [String: Fetched] = [:]
     private var winterCollectTask: Task<Void, Never>?
+    private var winterDisplayTask: Task<Void, Never>?
+    private let ownedGridProvider: WinterGridProvider
     /// Test seam. Forces the shown total to stay on the legacy blend even when request C is ready.
     var testForceWinterGateClosed = false
     /// Test seam. Lets a suite pretend the previous refresh already opened the gate, so C starts up front.
@@ -156,7 +158,13 @@ public actor WeatherService {
         self.history = history
         self.persistQuotaMarker = persistQuotaMarker
         self.now = now
-        self.winterSettings = winterSettings ?? WinterSettings()
+        let settings = winterSettings ?? WinterSettings()
+        self.winterSettings = settings
+        self.ownedGridProvider = WinterGridProvider(client: client, now: now, settings: settings)
+    }
+
+    private var gridProvider: WinterGridProvider {
+        verifier?.winter.gridProvider ?? ownedGridProvider
     }
 
     // MARK: Public API
@@ -616,6 +624,25 @@ public actor WeatherService {
             }
         }
 
+        let displayOn = totalsOn && winterSettings.displayEnabled
+        var winterStormForReport: WinterStormTotal?
+        if displayOn && winterGate {
+            let assembled = WinterDisplay.assemble(daily: daily, hourly: hourly, candidates: winterCandidates,
+                                                   nwsHourly: nws?.hourly ?? [],
+                                                   overlay: gridProvider.overlayIfFresh(key: key, now: issuedNow),
+                                                   timeZone: tz, factory: winterSettings.factory)
+            daily = assembled.daily
+            winterStormForReport = assembled.storm
+            if let gridURL = nws?.point.forecastGridData, gridURL.host == "api.weather.gov" {
+                let provider = gridProvider
+                let zone = tz
+                let cityKey = key
+                winterDisplayTask = Task.detached(priority: .utility) {
+                    _ = await provider.ensure(url: gridURL, key: cityKey, timeZone: zone)
+                }
+            }
+        }
+
         var sources = om.modelsWithData.map(\.displayName)
         if let nws, !(nws.periods.isEmpty && nws.hourly.isEmpty) { sources.append("NWS \(nws.point.gridID)") }
         if air != nil { sources.append("Open-Meteo Air Quality (CAMS)") }
@@ -639,6 +666,10 @@ public actor WeatherService {
         report.modelSeries = ForecastBlender.modelSeries(openMeteo: om, nwsHourly: nws?.hourly ?? [], blended: hourly,
                                                          now: current.time)
         report.forecastMode = .blend
+        report.winterStorm = winterStormForReport
+        if displayOn && winterSettings.displayQA {
+            report = WinterDisplay.applyQA(report, now: issuedNow, factory: winterSettings.factory)
+        }
         return report
     }
 
@@ -1357,6 +1388,7 @@ public actor WeatherService {
     func waitForWinterBackgroundForTesting() async {
         for task in winterCTasks.values { await task.value }
         await winterCollectTask?.value
+        await winterDisplayTask?.value
     }
 
     /// Test seam: how many GETs are queued for the Open-Meteo lock (ordering tests wait on this, not sleeps).

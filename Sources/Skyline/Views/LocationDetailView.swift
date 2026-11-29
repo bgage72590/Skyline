@@ -356,10 +356,28 @@ struct HeroView: View {
                 SevereOutlookChip(outlook: outlook, timeZone: report.timeZone)
                     .padding(.top, 10)
             }
+            if let storm = report.winterStorm {
+                let spoken = WinterDisplay.stormLine(storm, units: units, now: Date(), timeZone: report.timeZone,
+                                                     weekday: Fmt.weekday, spokenWeekday: Self.stormWeekday)
+                Text(WinterDisplay.displayText(spoken.text))
+                    .font(.callout.weight(.semibold))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .padding(.top, 8)
+                    .accessibilityLabel(spoken.accessibility)
+            }
         }
         .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
         .padding(.top, isWide ? 18 : 30)
         .padding(.bottom, 16)
+    }
+
+    private static func stormWeekday(_ date: Date, _ timeZone: TimeZone) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = timeZone
+        f.dateFormat = "EEEE"
+        return f.string(from: date)
     }
 }
 
@@ -501,16 +519,25 @@ struct DailyCard: View {
                     }
                 }
             VStack(spacing: 0) {
-                WeatherSymbol(condition: day.condition, isDay: true, size: 18)
+                WeatherSymbol(condition: day.condition, isDay: true, size: 18,
+                              spokenLabel: WinterDisplay.conditionLabel(weatherCode: day.weatherCode,
+                                                                        winter: day.winter,
+                                                                        analysed: day.winterAnalysed == true))
                 let caption: DailyPrecipCaption? = HourlyDisplay.dailyCaption(day, units: units)
                 if let caption {
                     switch caption {
-                    case .snow(let text):
+                    case .snow(let text), .mix(let text):
                         Text(text)
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(.white)
                             .lineLimit(1).fixedSize()
-                            .accessibilityLabel(caption.accessibilityLabel)
+                            .accessibilityLabel(caption.spoken(iceFromNow: false))
+                    case .ice(let text):
+                        Text(text)
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(Color(red: 0.55, green: 0.82, blue: 1.0))
+                            .lineLimit(1).fixedSize()
+                            .accessibilityLabel(caption.spoken(iceFromNow: day.winter?.iceFromNow == true))
                     case .chance(let text):
                         Text(text)
                             .font(.caption2.weight(.bold))

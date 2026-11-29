@@ -4,28 +4,29 @@ import Foundation
 /// and does not wait for it (A1, A5).
 public actor WinterCollector {
     public nonisolated let store: WinterStore
+    public nonisolated let gridProvider: WinterGridProvider
     private let client: HTTPClient
     private let now: @Sendable () -> Date
     private let settings: WinterSettings
     private let scorecardInterval: TimeInterval
-    private var gridAt: [String: Date] = [:]
-    private var gridNegativeUntil: [String: Date] = [:]
-    private var gridGood: [String: (at: Date, parsed: NWSGridParsed)] = [:]
     private var networks: [String: String] = [:]
     private var obsAt: [String: Date] = [:]
 
     public init(directory: URL, client: HTTPClient, now: @escaping @Sendable () -> Date = { Date() },
                 settings: WinterSettings = WinterSettings(), caps: WinterCaps = .production,
-                scorecardInterval: TimeInterval = WinterConstants.scorecardInterval) {
+                scorecardInterval: TimeInterval = WinterConstants.scorecardInterval,
+                gridProvider: WinterGridProvider? = nil) {
         self.store = WinterStore(directory: directory, now: now, caps: caps)
         self.client = client
         self.now = now
         self.settings = settings
         self.scorecardInterval = scorecardInterval
+        self.gridProvider = gridProvider ?? WinterGridProvider(client: client, now: now, settings: settings)
     }
 
     public func reset() async {
-        gridAt = [:]; gridNegativeUntil = [:]; gridGood = [:]; networks = [:]; obsAt = [:]
+        await gridProvider.reset()
+        networks = [:]; obsAt = [:]
         await store.reset()
     }
 
@@ -51,11 +52,12 @@ public actor WinterCollector {
                                       qa: snapshot.qa)
             await store.upsertHourly(row, expectedGeneration: gen)
         }
-        let nonZero = await store.hasNonZeroDaily(key: snapshot.key)
+        let today = WinterDates.dayString(now(), timeZone: tz, factory: settings.factory)
+        let since = WinterDates.dayByAdding(-5, to: today, timeZone: tz, factory: settings.factory) ?? today
+        let nonZero = await store.hasNonZeroDaily(key: snapshot.key, sinceDay: since)
         if snapshot.gate || nonZero {
             await fillGrid(snapshot, timeZone: tz, generation: gen)
         }
-        let today = WinterDates.dayString(now(), timeZone: tz, factory: settings.factory)
         let pending = await store.pendingObservationDays(key: snapshot.key, today: today, timeZone: tz,
                                                         now: now(), factory: settings.factory)
         if !pending.isEmpty, observationsDue(snapshot.key),
@@ -77,26 +79,8 @@ public actor WinterCollector {
 
     private func fillGrid(_ snapshot: WinterSnapshot, timeZone: TimeZone, generation: Int) async {
         guard let url = snapshot.forecastGridData, url.host == "api.weather.gov" else { return }
-        let key = snapshot.key
-        let t = now()
-        if let until = gridNegativeUntil[key], t < until { return }
-        if let at = gridAt[key], t.timeIntervalSince(at) < WinterConstants.gridInterval, gridGood[key] != nil { return }
-        gridAt[key] = t
-        let result = await fetch(url)
-        switch result {
-        case .success(let data):
-            guard let parsed = NWSGrid.parse(data, timeZone: timeZone, factory: settings.factory) else { return }
-            gridGood[key] = (t, parsed)
-            await applyGrid(parsed, snapshot: snapshot, generation: generation)
-        case .failure(let error):
-            if case HTTPError.status(404, _) = error {
-                gridNegativeUntil[key] = t.addingTimeInterval(WinterConstants.gridNegativeTTL)
-                return
-            }
-            if let good = gridGood[key], t.timeIntervalSince(good.at) <= WinterConstants.gridStaleMax {
-                await applyGrid(good.parsed, snapshot: snapshot, generation: generation)
-            }
-        }
+        guard let parsed = await gridProvider.ensure(url: url, key: snapshot.key, timeZone: timeZone) else { return }
+        await applyGrid(parsed, snapshot: snapshot, generation: generation)
     }
 
     private func applyGrid(_ grid: NWSGridParsed, snapshot: WinterSnapshot, generation: Int) async {
@@ -120,9 +104,7 @@ public actor WinterCollector {
 
     private func nwsKindString(_ grid: NWSGridParsed, issued: Date) -> String {
         let first = WinterTotals.nextHourEnding(issued)
-        return String((0..<48).map { i in
-            grid.kind(at: first.addingTimeInterval(Double(i) * 3600 - 1800)).character
-        })
+        return WinterDisplay.kindString(grid, firstHourEnding: first, count: 48)
     }
 
     private func fillObservations(_ snapshot: WinterSnapshot, days: [String], icao: String, candidates: [String], timeZone: TimeZone, generation: Int) async {
