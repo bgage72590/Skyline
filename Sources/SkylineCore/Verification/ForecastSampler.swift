@@ -6,6 +6,9 @@ public enum ForecastSampler {
     /// Lead times (hours) recorded per issuance: dense early, sparse later (~21 rows per issuance).
     public static let leads: [Int] = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 18, 21, 24, 30, 36, 42, 48, 60, 72, 96, 120]
 
+    /// Daily NWS reading name used by `ForecastBlender` and `NWSOnlyForecast`. Matched exactly, plus any "NWS…" prefix.
+    static let nwsDailySourceName = "National Weather Service"
+
     // MARK: DST daily-date accuracy compat (plan-dst / CR-signed)
 
     /// Issuances on or after this instant used corrected `dailyTimes`; never drop them for DST skew.
@@ -175,7 +178,9 @@ public enum ForecastSampler {
             let localDay = cal.startOfDay(for: day.date)
             var highs: [String: Double] = [BenchmarkForecastKind.skyline.rawValue: day.high]
             var lows: [String: Double] = [BenchmarkForecastKind.skyline.rawValue: day.low]
-            if let nws = day.sources.first(where: { $0.name.hasPrefix("NWS") }) {
+            if let nws = day.sources.first(where: {
+                $0.name == Self.nwsDailySourceName || $0.name.hasPrefix("NWS")
+            }) {
                 if let h = nws.high { highs[BenchmarkForecastKind.nws.rawValue] = h }
                 if let l = nws.low { lows[BenchmarkForecastKind.nws.rawValue] = l }
             }
