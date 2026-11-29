@@ -8,6 +8,15 @@ import Testing
 
 /// Item 4: local KOKX radar rendered smoothly from IEM's scan raster (fixture: KOKX 17:48Z Oct 16, 2026).
 struct RidgeRasterTests {
+    /// `PalettePNG.inflate` needs Apple's Compression framework. On Linux it returns nil, so PNG-backed
+    /// cases cannot run. Synthetic raster tests stay enabled.
+    static let pngInflateAvailable: Bool = {
+        #if canImport(Compression)
+        true
+        #else
+        false
+        #endif
+    }()
     static func fixture(_ name: String, _ ext: String) throws -> Data {
         let url = try #require(Bundle.module.url(forResource: name, withExtension: ext, subdirectory: "Fixtures"))
         return try Data(contentsOf: url)
@@ -19,7 +28,8 @@ struct RidgeRasterTests {
     }
     static let tile = (z: 10, x: 307, y: 383)
 
-    @Test func decodesPaletteIndicesAndGeo() throws {
+    @Test(.enabled(if: pngInflateAvailable, "PNG inflate needs Compression"))
+    func decodesPaletteIndicesAndGeo() throws {
         let r = try Self.raster()
         #expect(r.width == 1000 && r.height == 1000 && r.palette.count == 256)
         #expect(abs(r.dLon - 0.010969) < 1e-9 && abs(r.lat0 - 46.349683) < 1e-9)
@@ -50,7 +60,8 @@ struct RidgeRasterTests {
 
     /// The default argument is `t: 1`, so this only checks that the explicit argument takes that path.
     /// Base output is pinned by `renderTileFullSmoothMatchesBaseDigest`.
-    @Test func renderTileDefaultCallMatchesExplicitFullSmooth() throws {
+    @Test(.enabled(if: pngInflateAvailable, "PNG inflate needs Compression"))
+    func renderTileDefaultCallMatchesExplicitFullSmooth() throws {
         let r = try Self.raster()
         for (z, x, y) in [(10, 307, 383), (9, 153, 191), (8, 76, 95)] {
             #expect(r.renderTile(z: z, x: x, y: y, t: 1) == r.renderTile(z: z, x: x, y: y))
@@ -156,7 +167,8 @@ struct RidgeRasterTests {
 
     // CR #7.3: every core keeps its raw maximum. For each 16×16-cell block of the raster inside the tile,
     // the highest rendered level equals the highest raw level of the cells whose centres fall inside it.
-    @Test func smoothingPreservesPeakReflectivityPerRegion() throws {
+    @Test(.enabled(if: pngInflateAvailable, "PNG inflate needs Compression"))
+    func smoothingPreservesPeakReflectivityPerRegion() throws {
         let r = try Self.raster()
         for (z, x, y) in [(10, 307, 383), (9, 153, 191), (8, 76, 95)] {
             let px = r.renderTile(z: z, x: x, y: y)
@@ -280,7 +292,8 @@ struct RidgeRasterTests {
     }
 #endif
 
-    @Test func tilesOutsideTheRasterAreEmpty() throws {
+    @Test(.enabled(if: pngInflateAvailable, "PNG inflate needs Compression"))
+    func tilesOutsideTheRasterAreEmpty() throws {
         let r = try Self.raster()
         #expect(r.renderTile(z: 10, x: 100, y: 383).allSatisfy { $0 == 0 })
     }
@@ -304,7 +317,8 @@ struct RidgeRasterTests {
     final class Flag: @unchecked Sendable { var down = true; var calls = 0 }
 
     // CR #7.4: failures are negative-cached with back-off (no storm), then retried.
-    @Test func rasterStoreBacksOffFailuresThenRetries() async throws {
+    @Test(.enabled(if: pngInflateAvailable, "PNG inflate needs Compression"))
+    func rasterStoreBacksOffFailuresThenRetries() async throws {
         let png = try Self.fixture("OKX_N0B_202610161748", "png"), wld = try Self.fixture("OKX_N0B_202610161748", "wld")
         let clock = Clock(), flag = Flag()
         let store = RidgeRasterStore(clock: { clock.now }) { url in
@@ -325,7 +339,8 @@ struct RidgeRasterTests {
     }
 
     // CR #7.5: LRU, and memory pressure trims to the newest scans until restored.
-    @Test func rasterStoreIsLRUAndTrimsUnderPressure() async throws {
+    @Test(.enabled(if: pngInflateAvailable, "PNG inflate needs Compression"))
+    func rasterStoreIsLRUAndTrimsUnderPressure() async throws {
         let png = try Self.fixture("OKX_N0B_202610161748", "png"), wld = try Self.fixture("OKX_N0B_202610161748", "wld")
         let store = RidgeRasterStore(limit: 3) { url in url.pathExtension == "png" ? png : wld }
         for k in 1...3 { _ = await store.raster(base: "https://a/\(k)") }
@@ -344,7 +359,8 @@ struct RidgeRasterTests {
     }
 
     // Memory: closing the window purges every scan; the cap is unchanged and the next radar re-fetches.
-    @Test func rasterStorePurgeDropsEverythingAndKeepsTheCap() async throws {
+    @Test(.enabled(if: pngInflateAvailable, "PNG inflate needs Compression"))
+    func rasterStorePurgeDropsEverythingAndKeepsTheCap() async throws {
         let png = try Self.fixture("OKX_N0B_202610161748", "png"), wld = try Self.fixture("OKX_N0B_202610161748", "wld")
         let store = RidgeRasterStore(limit: 3) { url in url.pathExtension == "png" ? png : wld }
         for k in 1...3 { _ = await store.raster(base: "https://a/\(k)") }
@@ -358,7 +374,8 @@ struct RidgeRasterTests {
     }
 
     // CR #7.5: decodes run concurrently, off the actor (two slow fetches overlap).
-    @Test func decodesRunConcurrently() async throws {
+    @Test(.enabled(if: pngInflateAvailable, "PNG inflate needs Compression"))
+    func decodesRunConcurrently() async throws {
         let png = try Self.fixture("OKX_N0B_202610161748", "png"), wld = try Self.fixture("OKX_N0B_202610161748", "wld")
         final class Gauge: @unchecked Sendable { let lock = NSLock(); var now = 0, peak = 0
             func enter() { lock.lock(); now += 1; peak = max(peak, now); lock.unlock() }
@@ -375,7 +392,8 @@ struct RidgeRasterTests {
         #expect(g.peak >= 3) // both scans' png + wld in flight together
     }
 
-    @Test func rasterStoreCachesPerScanAndRetriesFailures() async throws {
+    @Test(.enabled(if: pngInflateAvailable, "PNG inflate needs Compression"))
+    func rasterStoreCachesPerScanAndRetriesFailures() async throws {
         let png = try Self.fixture("OKX_N0B_202610161748", "png"), wld = try Self.fixture("OKX_N0B_202610161748", "wld")
         final class Flag: @unchecked Sendable { var down = true }
         final class TestClock: @unchecked Sendable { var now = Date(timeIntervalSince1970: 0) }
