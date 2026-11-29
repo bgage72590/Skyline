@@ -425,7 +425,19 @@ public enum BenchmarkScorer {
             let sum = rows.reduce(0.0) { $0 + abs($1.forecastC - $1.observedC) }
             maes[kind] = sum / Double(rows.count)
         }
-        return PairedHourly(kinds: maes, n: shared.count, windowDays: BenchmarkStore.retentionDays)
+        let span: Double
+        if let minValid = shared.min(), let maxValid = shared.max() {
+            span = pairedWindowDays(minValid: minValid, maxValid: maxValid)
+        } else {
+            span = BenchmarkStore.retentionDays
+        }
+        return PairedHourly(kinds: maes, n: shared.count, windowDays: span)
+    }
+
+    /// Span of shared hours, rounded up to a whole number of days, at least 1.
+    static func pairedWindowDays(minValid: Date, maxValid: Date) -> Double {
+        let raw = maxValid.timeIntervalSince(minValid) / 86400
+        return max(1, raw.rounded(.up))
     }
 
     // MARK: Accuracy PR 2 — training / gate helpers

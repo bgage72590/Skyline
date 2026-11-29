@@ -169,6 +169,12 @@ public actor BenchmarkStore {
         return hourlyBench.filter { $0.loc == key }.count
     }
 
+    /// Stored hourly pairs for one city. Read-only: does not compact, prune, or rewrite.
+    public func hourlyPairs(for key: String) -> [BenchmarkHourlyPair] {
+        load()
+        return hourlyBench.filter { $0.loc == key }
+    }
+
     public func totalByteSize() -> Int {
         load()
         let names = ["metars.jsonl", "daily-issues.jsonl", "daily-obs.jsonl", "hourly.jsonl",

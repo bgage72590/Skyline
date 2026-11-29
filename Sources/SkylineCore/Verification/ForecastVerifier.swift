@@ -71,6 +71,8 @@ public actor ForecastVerifier {
     private let directory: URL
     private let client: HTTPClient
     private let now: @Sendable () -> Date
+    /// Display-only. Default reads `AccuracyHourlyPairing` (ON unless `-SkylineAccuracyHourlyPairing NO`).
+    private let hourlyPairingIsEnabled: @Sendable () -> Bool
     private let config: AdaptiveWeighting.Config
     private var loaded = false
     private var pending: [ForecastRecord] = []
@@ -134,12 +136,14 @@ public actor ForecastVerifier {
                 now: @escaping @Sendable () -> Date = { Date() },
                 benchmarkDirectory: URL? = nil,
                 launchArguments: [String] = ProcessInfo.processInfo.arguments,
-                winterSettings: WinterSettings? = nil) {
+                winterSettings: WinterSettings? = nil,
+                hourlyPairingEnabled: @escaping @Sendable () -> Bool = { AccuracyHourlyPairing.isEnabled() }) {
         self.directory = directory
         self.qaOverrideC = BiasCorrection.QAOverride.celsius(arguments: launchArguments)
         self.client = client
         self.config = config
         self.now = now
+        self.hourlyPairingIsEnabled = hourlyPairingEnabled
         self.benchmark = BenchmarkStore(directory: benchmarkDirectory ?? BenchmarkStore.directoryAlongside(verification: directory),
                                         client: client, now: now)
         let settings = winterSettings ?? WinterSettings(arguments: launchArguments)
@@ -586,8 +590,38 @@ public actor ForecastVerifier {
     // MARK: Accuracy PR 1 — measurement only (isolated store)
 
     /// Cached benchmark summary for the Accuracy screen (reads only; never fetches).
-    public func benchmarkSummary(_ key: String) async -> BenchmarkSummary? {
-        await benchmark.summary(for: key)
+    ///
+    /// When hourly pairing is on, `pairedHourly` is replaced in memory with the union of stored
+    /// pairs and pairs derived from `verified`. Nothing is written. `rows` stay as stored.
+    /// The derived pairs are not fed to `recomputeSummaries`, `learnTraining`, or `skylineGradingErrors`.
+    /// `hourlyPairingEnabled` overrides the stored flag for tests; nil uses that flag.
+    /// The cutoff is `now()`, never `Date()`.
+    public func benchmarkSummary(_ key: String, hourlyPairingEnabled: Bool? = nil) async -> BenchmarkSummary? {
+        guard var summary = await benchmark.summary(for: key) else { return nil }
+        let enabled = hourlyPairingEnabled ?? hourlyPairingIsEnabled()
+        guard enabled else { return summary }
+        load()
+        let cutoff = now().addingTimeInterval(-BenchmarkStore.retentionDays * 86400)
+        var derived: [BenchmarkHourlyPair] = []
+        for rec in verified {
+            guard rec.r.loc == key, rec.r.valid >= cutoff, let observed = rec.o.t else { continue }
+            if let forecast = rec.r.values(.blend)?.t {
+                derived.append(BenchmarkHourlyPair(loc: key, issued: rec.r.issued, valid: rec.r.valid,
+                                                   kind: .skyline, forecastC: forecast, observedC: observed,
+                                                   uncorrectedC: forecast))
+            }
+            if let forecast = rec.r.values(.nws)?.t {
+                derived.append(BenchmarkHourlyPair(loc: key, issued: rec.r.issued, valid: rec.r.valid,
+                                                   kind: .nws, forecastC: forecast, observedC: observed))
+            }
+            if let forecast = rec.r.values(.bestMatch)?.t {
+                derived.append(BenchmarkHourlyPair(loc: key, issued: rec.r.issued, valid: rec.r.valid,
+                                                   kind: .bestMatch, forecastC: forecast, observedC: observed))
+            }
+        }
+        let stored = await benchmark.hourlyPairs(for: key)
+        summary.pairedHourly = BenchmarkScorer.pairedHourly(stored + derived, loc: key)
+        return summary
     }
 
     public func benchmarkStoreDirectory() async -> URL {
@@ -1110,7 +1144,8 @@ public actor ForecastVerifier {
                 reason = "worse on recent days"
             case .collecting:
                 state = "collecting"
-                reason = "held-out days < 7"
+                reason = assessed.gradedDays >= PopCalibration.heldOutMinDays
+                    ? "no held-out gain" : "held-out days < 7"
             }
             popCal.log.append(PopCalibration.LogLine(
                 loc: key, state: state, reason: reason, date: day, n: assessed.gradedDays,

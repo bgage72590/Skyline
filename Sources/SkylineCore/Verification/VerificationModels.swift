@@ -143,6 +143,16 @@ public enum AccuracyMeasurement {
     }
 }
 
+/// Kill switch for the Accuracy card's derived hourly pairing (default ON).
+/// Hidden defaults / `-SkylineAccuracyHourlyPairing NO` returns the stored summary with no derived pairs.
+/// The real-span day count on `pairedHourly` is not gated by this switch.
+public enum AccuracyHourlyPairing {
+    public static let defaultsKey = "SkylineAccuracyHourlyPairing"
+    public static func isEnabled(defaults: UserDefaults = .standard) -> Bool {
+        DefaultsFlag.value(defaults, defaultsKey, default: true)
+    }
+}
+
 /// Reads a hidden boolean switch. A `-Key NO` launch argument arrives in the argument domain as the
 /// *string* "NO" (not a Bool), so `object(forKey:) as? Bool` would silently fall back to the default.
 /// PR 2 review fix H3.
@@ -313,7 +323,8 @@ public struct PairedHourly: Codable, Hashable, Sendable, Equatable {
     public var kinds: [BenchmarkForecastKind: Double]
     /// Shared hour count. Every included source uses this n.
     public var n: Int
-    /// Window the pairs were drawn from, in days.
+    /// Real span of the shared hours, in days, rounded up (minimum 1).
+    /// An empty result keeps `BenchmarkStore.retentionDays`.
     public var windowDays: Double
 
     public init(kinds: [BenchmarkForecastKind: Double], n: Int, windowDays: Double) {

@@ -49,6 +49,7 @@ struct AccuracyPanel: View {
     @Environment(WeatherStore.self) private var store
     @State private var bucket: LeadBucket?
     @State private var showDetails = false
+    @State private var showHow = false
     @State private var benchmark: BenchmarkSummary?
     @State private var correctionLines: [CorrectionStatus] = []
     @State private var rainCalibrationLine: String?
@@ -88,10 +89,7 @@ struct AccuracyPanel: View {
             benchmarkSection()
             correctionSection
             rainCalibrationSection
-            Text("How it works: every few hours Skyline saves what each source predicted for this place, then compares it with what the \(AccuracyStationCopy.stationPhrase(isUS: location.isLikelyInNWSCoverage)) measured. Typical error is the mean absolute difference; rain calls count hours with ≥ 50 % chance (or ≥ 0.2 mm) against hours the station reported precipitation. Once there are \(Int(r?.minDays ?? 3))+ days of pairs, the blend gives more weight to the sources that have been most accurate here, and never drops any source entirely.\(AccuracyCorrectionCopy.howItWorksSuffix)\(AccuracyCorrectionCopy.rainHowItWorksSuffix)")
-                .font(.caption)
-                .foregroundStyle(Glass.secondaryText)
-                .fixedSize(horizontal: false, vertical: true)
+            howItWorks
         }
         .task(id: location.id) {
             await store.refreshAccuracy(for: location)
@@ -146,6 +144,17 @@ struct AccuracyPanel: View {
                     }
                     .padding(.vertical, 1)
                 }
+                if AccuracyCorrectionCopy.showsBiasDaysFootnote(
+                    AccuracyCorrectionCopy.biasFootnoteDays(correctionLines.map { s in
+                        AccuracyCorrectionCopy.BiasFootnoteRow(
+                            nDays: s.nDays, gated: s.gated, autoOff: s.autoOff,
+                            sitingOK: s.sitingOK, switchOn: SkylineAccuracyCorrection.isEnabled())
+                    })) {
+                    Text(AccuracyCorrectionCopy.biasDaysFootnote)
+                        .font(.caption2)
+                        .foregroundStyle(Glass.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 // Only while a line is actually paused: auto-off, switch on, and siting OK.
                 // "off: switched off" and "off: station" take precedence, so no footnote then.
                 if SkylineAccuracyCorrection.isEnabled(),
@@ -197,8 +206,9 @@ struct AccuracyPanel: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Skyline vs other forecasts")
                     .font(.title2.weight(.semibold))
-                Text("How Skyline’s forecast compares with other free forecasts at this place. Hidden until there are at least 20 verified samples.")
+                Text(AccuracyCorrectionCopy.benchmarkBlurb)
                     .font(.caption).foregroundStyle(Glass.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
                 if !hourly.isEmpty {
                     Text("HOURLY TEMPERATURE (TYPICAL ERROR)")
                         .font(.caption2.weight(.semibold)).foregroundStyle(Glass.secondaryText)
@@ -211,8 +221,13 @@ struct AccuracyPanel: View {
                         .padding(.vertical, 2)
                     }
                     if let paired = benchmark?.pairedHourly {
-                        Text("Compared on the same \(paired.n) hours (last \(Int(paired.windowDays)) days)")
-                            .font(.caption).foregroundStyle(Glass.secondaryText)
+                        let lines = AccuracyCorrectionCopy.hourlyComparisonLines(n: paired.n, windowDays: paired.windowDays)
+                        ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.caption)
+                                .foregroundStyle(Glass.secondaryText)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
                 if !daily.isEmpty {
@@ -226,6 +241,13 @@ struct AccuracyPanel: View {
                             Text(row.value).font(.callout.monospacedDigit())
                         }
                         .padding(.vertical, 2)
+                    }
+                    if location.isLikelyInNWSCoverage,
+                       !daily.contains(where: { $0.title == BenchmarkForecastKind.nws.displayName }) {
+                        Text(AccuracyCorrectionCopy.nwsDailyPending)
+                            .font(.caption)
+                            .foregroundStyle(Glass.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 if let b = benchmark {
@@ -363,14 +385,25 @@ struct AccuracyPanel: View {
         .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
+    /// View label only. Does not change `VerificationSource.displayName`.
+    private func displayName(for source: VerificationSource) -> String {
+        source == .bestMatch ? "Best Match †" : source.displayName
+    }
+
     private func maeChart(_ rows: [SourceScore]) -> some View {
-        let data = rows.compactMap { s in s.tempMAE.map { (name: s.source.displayName, mae: units.temperatureDelta($0), blend: s.source == .blend) } }
+        let data = rows.compactMap { s -> (name: String, mae: Double, blend: Bool, access: String)? in
+            guard let mae = s.tempMAE else { return nil }
+            let name = displayName(for: s.source)
+            let access = s.source == .bestMatch ? AccuracyCorrectionCopy.bestMatchAccessibilityName : name
+            return (name, units.temperatureDelta(mae), s.source == .blend, access)
+        }
         return VStack(alignment: .leading, spacing: 4) {
             Text("TYPICAL TEMPERATURE ERROR (LOWER IS BETTER)").font(.caption2.weight(.semibold)).foregroundStyle(Glass.secondaryText)
             Chart(data, id: \.name) { d in
                 BarMark(x: .value("Error", d.mae), y: .value("Source", d.name))
                     .foregroundStyle(d.blend ? Color(red: 0.45, green: 0.82, blue: 1) : Color.white.opacity(0.35))
                     .cornerRadius(3)
+                    .accessibilityLabel(Text(d.access))
                     .annotation(position: .trailing, spacing: 4) {
                         Text(String(format: "±%.1f°", d.mae)).font(.caption2.weight(.semibold)).monospacedDigit()
                     }
@@ -380,6 +413,11 @@ struct AccuracyPanel: View {
                 AxisMarks { _ in AxisValueLabel().foregroundStyle(.white) }
             }
             .frame(height: CGFloat(data.count) * 24 + 8)
+            Text(AccuracyCorrectionCopy.bestMatchFootnote)
+                .font(.caption2)
+                .foregroundStyle(Glass.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel(Text(AccuracyCorrectionCopy.bestMatchFootnoteAccessibility))
         }
     }
 
@@ -393,7 +431,11 @@ struct AccuracyPanel: View {
             .font(.caption2.weight(.semibold)).foregroundStyle(Glass.secondaryText)
             ForEach(rows, id: \.source) { s in
                 GridRow {
-                    Text(s.source.displayName).fontWeight(s.source == .blend ? .bold : .regular)
+                    Text(displayName(for: s.source))
+                        .fontWeight(s.source == .blend ? .bold : .regular)
+                        .accessibilityLabel(Text(s.source == .bestMatch
+                            ? AccuracyCorrectionCopy.bestMatchAccessibilityName
+                            : s.source.displayName))
                     Text(s.tempMAE.map { "±" + AccuracyFormat.delta($0, units) } ?? "—")
                     Text(s.tempBiasMean.map { AccuracyFormat.signed($0, units) } ?? "—")
                     Text(s.windMAE.map { String(format: "±%.1f", units.speed($0)) } ?? "—")
@@ -407,8 +449,28 @@ struct AccuracyPanel: View {
         }
         .padding(10)
         .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        Text("Temp and wind: typical error (wind in \(units.speedUnit)). Bias: + means forecasts ran warm. Hours: recent-weighted hours checked. Brier: rain-probability score, lower is better (only sources that give a probability). Where Best Match is a copy of GFS or HRRR, the table scores it only on the hours it differs from them, so it can look worse than it is; the learned weights use every hour.")
+        Text("Temp and wind: typical error (wind in \(units.speedUnit)). Bias: + means forecasts ran warm. Hours: recent-weighted hours checked. Brier: rain-probability score, lower is better (only sources that give a probability). Where Best Match is a copy of GFS or HRRR, the table scores it only on the hours it differs from them, so it can look worse than it is; the learned weights use every hour.\(AccuracyCorrectionCopy.hrrrFootnoteSuffix)")
             .font(.caption2).foregroundStyle(Glass.secondaryText)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var howItWorks: some View {
+        let r = store.accuracy[location.id]
+        let lines = AccuracyCorrectionCopy.howItWorksLines(
+            stationPhrase: AccuracyStationCopy.stationPhrase(isUS: location.isLikelyInNWSCoverage),
+            minDays: Int(r?.minDays ?? 3))
+        return DisclosureGroup("How this page works", isExpanded: $showHow) {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                    Text(line)
+                        .font(.caption)
+                        .foregroundStyle(Glass.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .font(.caption)
+        .tint(.white)
     }
 
     @ViewBuilder

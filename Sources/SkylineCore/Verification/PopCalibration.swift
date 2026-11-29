@@ -204,6 +204,10 @@ enum PopCalibration {
         if !trainingReady { return "off: not enough rainy hours yet" }
         switch phase {
         case .collecting:
+            if days >= heldOutMinDays {
+                return String(format: "off: not helping yet (Brier %.3f vs %.3f, needs a ≥%.3f cut)",
+                              rawBrier, calBrier, heldOutOnGain)
+            }
             return "collecting: \(days) of \(heldOutMinDays) held-out days"
         case .on:
             return String(format: "on · held-out Brier %.3f -> %.3f (%d days)", rawBrier, calBrier, days)
