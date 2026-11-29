@@ -595,14 +595,25 @@ public actor ForecastVerifier {
     /// pairs and pairs derived from `verified`. Nothing is written. `rows` stay as stored.
     /// The derived pairs are not fed to `recomputeSummaries`, `learnTraining`, or `skylineGradingErrors`.
     /// `hourlyPairingEnabled` overrides the stored flag for tests; nil uses that flag.
+    /// Passing `false` returns `benchmark.summary(for:)` and does not read `verified.jsonl`.
     /// The cutoff is `now()`, never `Date()`.
+    /// A later call reuses `verified` already held in memory; `load()` reads the file only once.
     public func benchmarkSummary(_ key: String, hourlyPairingEnabled: Bool? = nil) async -> BenchmarkSummary? {
         guard var summary = await benchmark.summary(for: key) else { return nil }
         let enabled = hourlyPairingEnabled ?? hourlyPairingIsEnabled()
         guard enabled else { return summary }
         load()
-        let cutoff = now().addingTimeInterval(-BenchmarkStore.retentionDays * 86400)
+        let stored = await benchmark.hourlyPairs(for: key)
+        summary.pairedHourly = Self.derivedPairedHourly(stored: stored, verified: verified, key: key, now: now())
+        return summary
+    }
+
+    /// Display-only pairing from history the caller already holds. No file read and no write.
+    static func derivedPairedHourly(stored: [BenchmarkHourlyPair], verified: [VerifiedRecord],
+                                    key: String, now: Date) -> PairedHourly {
+        let cutoff = now.addingTimeInterval(-BenchmarkStore.retentionDays * 86400)
         var derived: [BenchmarkHourlyPair] = []
+        derived.reserveCapacity(verified.count)
         for rec in verified {
             guard rec.r.loc == key, rec.r.valid >= cutoff, let observed = rec.o.t else { continue }
             if let forecast = rec.r.values(.blend)?.t {
@@ -619,9 +630,7 @@ public actor ForecastVerifier {
                                                    kind: .bestMatch, forecastC: forecast, observedC: observed))
             }
         }
-        let stored = await benchmark.hourlyPairs(for: key)
-        summary.pairedHourly = BenchmarkScorer.pairedHourly(stored + derived, loc: key)
-        return summary
+        return BenchmarkScorer.pairedHourly(stored + derived, loc: key)
     }
 
     public func benchmarkStoreDirectory() async -> URL {

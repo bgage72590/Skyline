@@ -92,10 +92,23 @@ struct AccuracyPanel: View {
             howItWorks
         }
         .task(id: location.id) {
-            await store.refreshAccuracy(for: location)
             let key = VerificationKey.key(for: location)
-            benchmark = await store.service.verifier?.benchmarkSummary(key)
-            if let v = store.service.verifier {
+            let verifier = store.service.verifier
+            // Stored card first. This does not read verified.jsonl, so the first paint is not
+            // waiting on that file. The derived pass runs off the main actor and then replaces it.
+            if let verifier {
+                benchmark = await verifier.benchmarkSummary(key, hourlyPairingEnabled: false)
+            }
+            guard !Task.isCancelled else { return }
+            await store.refreshAccuracy(for: location)
+            guard !Task.isCancelled else { return }
+            if let verifier {
+                let derived = await Task.detached {
+                    await verifier.benchmarkSummary(key)
+                }.value
+                guard !Task.isCancelled else { return }
+                benchmark = derived
+                let v = verifier
                 // Read-only (L8): the panel never refreshes correction state (rate limit / appliedOn) and never
                 // falls back to the Mac's time zone. Statuses are built by the verifier in the city's zone.
                 let raw = await v.correctionStatuses(key)
