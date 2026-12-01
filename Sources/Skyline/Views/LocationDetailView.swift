@@ -226,6 +226,13 @@ struct ForecastColumn: View {
                             .scaleEffect(1 - 0.25 * t, anchor: .top)
                             .opacity(1 - Double(t) * 0.9)
                     }
+                if let notice = report.sourceNotice, !notice.isEmpty {
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(Glass.secondaryText)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity)
+                }
                 Section {
                     if !report.activeAlerts().isEmpty {
                         AlertBanner(alerts: report.activeAlerts(), timeZone: report.timeZone)
@@ -566,13 +573,30 @@ struct DailyCard: View {
 struct SourcesFooter: View {
     let report: WeatherReport
 
+    /// Kill switch off, and a normal blend, keep the single-time line this view has always shown.
+    private var legacyLine: Bool {
+        (report.forecastMode == nil || report.forecastMode == .blend) && report.openMeteoDegraded != true
+    }
+
     var body: some View {
         VStack(spacing: 4) {
-            Text("Blended forecast from " + report.sources.joined(separator: ", "))
-            if let office = report.nwsOffice, !office.isEmpty {
-                Text("Official forecast & alerts: National Weather Service (\(office))")
+            if legacyLine {
+                Text("Blended forecast from " + report.sources.joined(separator: ", "))
+                if let office = report.nwsOffice, !office.isEmpty {
+                    Text("Official forecast & alerts: National Weather Service (\(office))")
+                }
+                Text("Data from \(Fmt.dayTime(report.dataAsOf, .current)) · Weather data by Open-Meteo.com (CC BY 4.0)")
+            } else {
+                Text(SourceLabels.headline(report))
+                if let office = report.nwsOffice, !office.isEmpty, report.forecastMode != .metNorwayOnly {
+                    Text("Official forecast & alerts: National Weather Service (\(office))")
+                }
+                let times = SourceLabels.perSourceLine(report, timeZone: report.timeZone, locale: .current)
+                if !times.isEmpty {
+                    Text(times)
+                }
+                Text(SourceLabels.attribution(report))
             }
-            Text("Data from \(Fmt.dayTime(report.dataAsOf, .current)) · Weather data by Open-Meteo.com (CC BY 4.0)")
         }
         .font(.caption2)
         .multilineTextAlignment(.center)

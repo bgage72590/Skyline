@@ -351,6 +351,9 @@ public struct AirQuality: Codable, Hashable, Sendable {
 public enum ForecastMode: String, Codable, Sendable, Equatable {
     case blend
     case nwsOnly
+    /// MET Norway hours shown because Open-Meteo is down and the city is outside NWS coverage.
+    /// New raw value; older payloads that only knew `.blend` / `.nwsOnly` still decode.
+    case metNorwayOnly
 }
 
 /// Everything the UI needs for one location, produced by `WeatherService`.
@@ -389,6 +392,15 @@ public struct WeatherReport: Codable, Hashable, Sendable {
     public var forecastMode: ForecastMode? = nil
     /// Storm chip or stand-alone ice line. Nil, and omitted, when display is off or nothing qualifies.
     public var winterStorm: WinterStormTotal? = nil
+    /// When the NWS forecast used for this report was downloaded. Nil when NWS did not contribute.
+    public var nwsAsOf: Date? = nil
+    /// When the MET Norway display fetch succeeded. Nil unless that source is shown.
+    public var metAsOf: Date? = nil
+    /// The forecast host is degraded (backoff, 503/429, timeout, or another non-success) and the
+    /// source fallback is on. Nil on older reports and when the kill switch is off.
+    public var openMeteoDegraded: Bool? = nil
+    /// Subtle “Open-Meteo unavailable …” line. Nil when there is nothing to add to the orange banner.
+    public var sourceNotice: String? = nil
 
     public init(location: WeatherLocation, fetchedAt: Date, timeZoneIdentifier: String,
                 current: CurrentConditions, hourly: [HourlyForecast], daily: [DailyForecast],
@@ -406,10 +418,21 @@ public struct WeatherReport: Codable, Hashable, Sendable {
     /// How old the forecast data is at `now` (seconds).
     public func dataAge(at now: Date = Date()) -> TimeInterval { max(0, now.timeIntervalSince(dataAsOf)) }
 
-    /// When the shown forecast counts as fresh: Open-Meteo's download time, or `dataAsOf` when NWS is
-    /// the only source (and when an older saved report has no `forecastAsOf`).
+    /// When the shown forecast counts as fresh: Open-Meteo's download time, or `dataAsOf` when NWS or
+    /// MET Norway is the shown source (and when an older saved report has no `forecastAsOf`).
     public var freshnessDate: Date {
-        forecastMode == .nwsOnly ? dataAsOf : (forecastAsOf ?? dataAsOf)
+        switch forecastMode {
+        case .nwsOnly, .metNorwayOnly:
+            return dataAsOf
+        default:
+            return forecastAsOf ?? dataAsOf
+        }
+    }
+
+    /// Stale Open-Meteo model curves stay off the comparison card.
+    public var suppressesOpenMeteoModels: Bool {
+        if let forecastMode, forecastMode != .blend { return true }
+        return openMeteoDegraded == true && isOfflineFallback
     }
 
     /// How old the shown forecast is at `now` (seconds).
@@ -432,6 +455,73 @@ public struct WeatherReport: Codable, Hashable, Sendable {
     /// notification does, so the two give the same start time).
     public func nowcastSummary(at now: Date) -> String? {
         Nowcast.summary(minutely, now: now, temperature: current.temperature)
+    }
+}
+
+extension WeatherReport {
+    private enum CodingKeys: String, CodingKey {
+        case location, fetchedAt, timeZoneIdentifier, current, hourly, daily, minutely, alerts
+        case airQuality, sources, nwsOffice, dataAsOf, isOfflineFallback, forecastAsOf, fallbackCause
+        case nwsGridID, earlierOutlook, severeOutlooks, modelSeries, forecastMode, winterStorm
+        case nwsAsOf, metAsOf, openMeteoDegraded, sourceNotice
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        location = try c.decode(WeatherLocation.self, forKey: .location)
+        fetchedAt = try c.decode(Date.self, forKey: .fetchedAt)
+        timeZoneIdentifier = try c.decode(String.self, forKey: .timeZoneIdentifier)
+        current = try c.decode(CurrentConditions.self, forKey: .current)
+        hourly = try c.decode([HourlyForecast].self, forKey: .hourly)
+        daily = try c.decode([DailyForecast].self, forKey: .daily)
+        minutely = try c.decodeIfPresent([MinutelyPrecipitation].self, forKey: .minutely) ?? []
+        alerts = try c.decodeIfPresent([WeatherAlert].self, forKey: .alerts) ?? []
+        airQuality = try c.decodeIfPresent(AirQuality.self, forKey: .airQuality)
+        sources = try c.decodeIfPresent([String].self, forKey: .sources) ?? []
+        nwsOffice = try c.decodeIfPresent(String.self, forKey: .nwsOffice)
+        dataAsOf = try c.decodeIfPresent(Date.self, forKey: .dataAsOf) ?? fetchedAt
+        isOfflineFallback = try c.decodeIfPresent(Bool.self, forKey: .isOfflineFallback) ?? false
+        forecastAsOf = try c.decodeIfPresent(Date.self, forKey: .forecastAsOf)
+        fallbackCause = try c.decodeIfPresent(FallbackCause.self, forKey: .fallbackCause)
+        nwsGridID = try c.decodeIfPresent(String.self, forKey: .nwsGridID)
+        earlierOutlook = try c.decodeIfPresent(ForecastSnapshot.self, forKey: .earlierOutlook)
+        severeOutlooks = try c.decodeIfPresent([SevereOutlook].self, forKey: .severeOutlooks) ?? []
+        modelSeries = try c.decodeIfPresent([ModelSeries].self, forKey: .modelSeries) ?? []
+        forecastMode = try c.decodeIfPresent(ForecastMode.self, forKey: .forecastMode)
+        winterStorm = try c.decodeIfPresent(WinterStormTotal.self, forKey: .winterStorm)
+        nwsAsOf = try c.decodeIfPresent(Date.self, forKey: .nwsAsOf)
+        metAsOf = try c.decodeIfPresent(Date.self, forKey: .metAsOf)
+        openMeteoDegraded = try c.decodeIfPresent(Bool.self, forKey: .openMeteoDegraded)
+        sourceNotice = try c.decodeIfPresent(String.self, forKey: .sourceNotice)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(location, forKey: .location)
+        try c.encode(fetchedAt, forKey: .fetchedAt)
+        try c.encode(timeZoneIdentifier, forKey: .timeZoneIdentifier)
+        try c.encode(current, forKey: .current)
+        try c.encode(hourly, forKey: .hourly)
+        try c.encode(daily, forKey: .daily)
+        try c.encode(minutely, forKey: .minutely)
+        try c.encode(alerts, forKey: .alerts)
+        try c.encodeIfPresent(airQuality, forKey: .airQuality)
+        try c.encode(sources, forKey: .sources)
+        try c.encodeIfPresent(nwsOffice, forKey: .nwsOffice)
+        try c.encode(dataAsOf, forKey: .dataAsOf)
+        try c.encode(isOfflineFallback, forKey: .isOfflineFallback)
+        try c.encodeIfPresent(forecastAsOf, forKey: .forecastAsOf)
+        try c.encodeIfPresent(fallbackCause, forKey: .fallbackCause)
+        try c.encodeIfPresent(nwsGridID, forKey: .nwsGridID)
+        try c.encodeIfPresent(earlierOutlook, forKey: .earlierOutlook)
+        try c.encode(severeOutlooks, forKey: .severeOutlooks)
+        try c.encode(modelSeries, forKey: .modelSeries)
+        try c.encodeIfPresent(forecastMode, forKey: .forecastMode)
+        try c.encodeIfPresent(winterStorm, forKey: .winterStorm)
+        try c.encodeIfPresent(nwsAsOf, forKey: .nwsAsOf)
+        try c.encodeIfPresent(metAsOf, forKey: .metAsOf)
+        try c.encodeIfPresent(openMeteoDegraded, forKey: .openMeteoDegraded)
+        try c.encodeIfPresent(sourceNotice, forKey: .sourceNotice)
     }
 }
 

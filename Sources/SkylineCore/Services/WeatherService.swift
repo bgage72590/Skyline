@@ -144,6 +144,11 @@ public actor WeatherService {
     var testForceWinterGateClosed = false
     /// Test seam. Lets a suite pretend the previous refresh already opened the gate, so C starts up front.
     var testAssumeLastWinterGate = false
+    func setTestAssumeLastWinterGate(_ on: Bool) { testAssumeLastWinterGate = on }
+    /// Launch-arg kill switch (`-SkylineSourceFallback NO` restores the 12 h stale blend). Default on.
+    private let sourceFallbackEnabled: @Sendable () -> Bool
+    /// The verify task started for a source-fallback report, so tests can wait without sleeping.
+    private var sourceVerifyTask: Task<Void, Never>?
 
     public init(client: HTTPClient = URLSessionHTTPClient(),
                 cache: ResponseCache = ResponseCache(directory: ResponseCache.defaultDirectory()),
@@ -151,13 +156,15 @@ public actor WeatherService {
                 history: ForecastHistory? = nil,
                 persistQuotaMarker: Bool = true,
                 now: @escaping @Sendable () -> Date = { Date() },
-                winterSettings: WinterSettings? = nil) {
+                winterSettings: WinterSettings? = nil,
+                sourceFallbackEnabled: @escaping @Sendable () -> Bool = { SourceFallbackSwitch.isEnabled() }) {
         self.client = client
         self.cache = cache
         self.verifier = verifier
         self.history = history
         self.persistQuotaMarker = persistQuotaMarker
         self.now = now
+        self.sourceFallbackEnabled = sourceFallbackEnabled
         let settings = winterSettings ?? WinterSettings()
         self.winterSettings = settings
         self.ownedGridProvider = WinterGridProvider(client: client, now: now, settings: settings)
@@ -412,7 +419,9 @@ public actor WeatherService {
         // Issuance-due background loads pass lightOverride = false so A+B runs and can record.
         let lightBackground = lightOverride ?? (role == .background && !force)
         let winterKey = VerificationKey.key(for: location)
-        if winterSettings.totalsEnabled {
+        // A forecast-host backoff must not start another request-C GET on the same host.
+        let forecastHostBackingOff = backoff(for: OpenMeteoQuota.forecastHost) != nil
+        if winterSettings.totalsEnabled && !(sourceFallbackEnabled() && forecastHostBackingOff) {
             let cURL = Endpoints.openMeteoWinter(coord, inCONUS: location.isInCONUS)
             let remembered = winterGateMemory[winterKey] == true || testAssumeLastWinterGate
             let cached = await cache.entry(cURL.absoluteString, maxAge: WinterConstants.staleMax) != nil
@@ -460,10 +469,36 @@ public actor WeatherService {
                                                      alerts: alerts, air: air, outlooks: outlooks,
                                                      error: error)
             }
+            // No usable OM pair (nothing cached, or older than 12 h). NWS or MET can still be the report.
+            if sourceFallbackEnabled(), FallbackCause(error) != .dailyLimit,
+               let alternate = await assembleLiveAlternate(location: location, coord: coord, nws: nws,
+                                                           alerts: alerts, air: air, outlooks: outlooks,
+                                                           cause: FallbackCause(error), omAsOf: nil) {
+                return alternate
+            }
             throw error
         }
 
         guard let pair else { throw HTTPError.invalidResponse }
+        // Degraded is host state, not only `pair.isFallback`: a TTL hit never looks at backoffUntil.
+        let forecastHost = OpenMeteoQuota.forecastHost
+        let decisionAge = now().timeIntervalSince(pair.storedAt)
+        let backoffDeadline = backoff(for: forecastHost)
+        let degraded = sourceFallbackEnabled()
+            && pair.cause != .dailyLimit
+            && (backoffDeadline != nil || pair.isFallback)
+        let pastLiveThreshold = decisionAge >= TTL.forecast
+        if degraded && pastLiveThreshold {
+            let cause = pair.cause ?? .busy
+            if cause != .dailyLimit,
+               let alternate = await assembleLiveAlternate(location: location, coord: coord, nws: nws,
+                                                           alerts: alerts, air: air, outlooks: outlooks,
+                                                           cause: cause, omAsOf: pair.storedAt) {
+                return alternate
+            }
+        }
+        let stripStaleSnow = degraded && pastLiveThreshold
+        let noteDegradedBlend = degraded && !pastLiveThreshold
         let om = pair.response
         guard var current = om.currentConditions() else { throw HTTPError.invalidResponse }
 
@@ -526,7 +561,7 @@ public actor WeatherService {
         let gateMet = WinterTotals.gate(openMeteo: om, now: issuedNow)
         if totalsOn { winterGateMemory[key] = gateMet }
         let winterOverride = winterSettings.gateOverride
-        let winterGate = totalsOn && (gateMet || winterOverride) && !testForceWinterGateClosed
+        let winterGate = totalsOn && (gateMet || winterOverride) && !testForceWinterGateClosed && !stripStaleSnow
         let winterURL = Endpoints.openMeteoWinter(coord, inCONUS: location.isInCONUS)
         var winterReady: Fetched?
         if winterGate {
@@ -583,7 +618,14 @@ public actor WeatherService {
         let halvesFresh = !pair.halfA.isFallback && !pair.halfB.isFallback
         let issuanceOK = halvesFresh && pairAge <= TTL.forecast && !pair.isBOnly && !pair.isSingleModelB
         let measureFresh = issuanceOK
-        if let verifier {
+        if stripStaleSnow, let verifier {
+            let key = VerificationKey.key(for: location)
+            let stations = nws?.point.observationStations
+            let near = coord
+            sourceVerifyTask = Task.detached(priority: .utility) {
+                await verifier.verifyIfDue(key: key, stationsURL: stations, near: near, cityElevationM: nil)
+            }
+        } else if let verifier {
             let issued = issuedNow
             let nwsHourly = nws?.hourly ?? []
             let stations = nws?.point.observationStations
@@ -667,10 +709,119 @@ public actor WeatherService {
                                                          now: current.time)
         report.forecastMode = .blend
         report.winterStorm = winterStormForReport
-        if displayOn && winterSettings.displayQA {
+        if displayOn && winterSettings.displayQA && !stripStaleSnow {
             report = WinterDisplay.applyQA(report, now: issuedNow, factory: winterSettings.factory)
         }
+        if sourceFallbackEnabled() {
+            report.nwsAsOf = nws?.forecastStoredAt.min()
+        }
+        if noteDegradedBlend {
+            report.isOfflineFallback = false
+            report.openMeteoDegraded = true
+            if let backoffDeadline, backoffDeadline > now() {
+                report.sourceNotice = SourceFallbackCopy.busy(until: backoffDeadline, timeZone: tz, locale: .current)
+            } else {
+                report.sourceNotice = SourceFallbackCopy.unavailable(updated: pair.storedAt, timeZone: tz, locale: .current)
+            }
+        }
+        if stripStaleSnow {
+            clearStaleSnow(&report)
+            report.openMeteoDegraded = true
+            report.modelSeries = []
+        }
         return report
+    }
+
+    /// Drops Open-Meteo / request-C snowfall and model curves from a last-resort saved pair.
+    private func clearStaleSnow(_ report: inout WeatherReport) {
+        for index in report.daily.indices {
+            report.daily[index].snowfallSum = nil
+            report.daily[index].legacySnowfallSum = nil
+            report.daily[index].winter = nil
+            report.daily[index].winterAnalysed = nil
+        }
+        for index in report.hourly.indices {
+            report.hourly[index].snowfall = nil
+        }
+        report.winterStorm = nil
+    }
+
+    /// NWS (US) or MET Norway (elsewhere) when the forecast host is degraded and the OM pair is not live.
+    /// Returns nil when neither source is live, so the caller can keep a < 12 h pair or throw.
+    private func assembleLiveAlternate(location: WeatherLocation, coord: Coordinate, nws: NWSBundle?,
+                                       alerts: [WeatherAlert], air: AirQuality?, outlooks: [SevereOutlook],
+                                       cause: FallbackCause, omAsOf: Date?) async -> WeatherReport? {
+        if cause == .dailyLimit { return nil }
+        if location.isLikelyInNWSCoverage {
+            guard let nws, nws.liveHourly,
+                  let parts = NWSOnlyForecast.build(periods: nws.periods, hourlyPeriods: nws.hourly,
+                                                    coordinate: coord, timeZone: location.timeZone, now: now())
+            else { return nil }
+            return finishAlternate(location: location, coord: coord, alerts: alerts, air: air, outlooks: outlooks,
+                                   cause: cause, omAsOf: omAsOf, nws: nws,
+                                   current: parts.current, hourly: parts.hourly, daily: parts.daily, metAt: nil)
+        }
+        let fetchedAt = now()
+        guard let outcome = await METNorwayClient.fetch(coordinate: coord, loc: location.id, client: client,
+                                                        cached: nil, now: fetchedAt) else { return nil }
+        let decoded = MetNorwayDisplay.decode(outcome.body)
+        let hours = decoded.isEmpty ? MetNorwayDisplay.hours(from: outcome.hours) : decoded
+        guard let parts = MetNorwayDisplay.build(hours: hours, coordinate: coord, timeZone: location.timeZone,
+                                                 now: fetchedAt) else { return nil }
+        return finishAlternate(location: location, coord: coord, alerts: alerts, air: air, outlooks: outlooks,
+                               cause: cause, omAsOf: omAsOf, nws: nil,
+                               current: parts.current, hourly: parts.hourly, daily: parts.daily, metAt: fetchedAt)
+    }
+
+    private func finishAlternate(location: WeatherLocation, coord: Coordinate, alerts: [WeatherAlert],
+                                 air: AirQuality?, outlooks: [SevereOutlook], cause: FallbackCause,
+                                 omAsOf: Date?, nws: NWSBundle?,
+                                 current: CurrentConditions, hourly: [HourlyForecast], daily: [DailyForecast],
+                                 metAt: Date?) -> WeatherReport {
+        let shownAt = metAt ?? (nws?.forecastStoredAt.min() ?? now())
+        let tzID = location.timeZoneIdentifier ?? location.timeZone.identifier
+        let mode: ForecastMode = metAt == nil ? .nwsOnly : .metNorwayOnly
+        var sources: [String] = []
+        if let nws, metAt == nil { sources.append("NWS \(nws.point.gridID)") }
+        if metAt != nil { sources.append("MET Norway") }
+        let office: String? = {
+            guard metAt == nil, let nws else { return nil }
+            let label = [nws.point.city, nws.point.state].compactMap { $0 }.joined(separator: ", ")
+            return label.isEmpty ? nil : label
+        }()
+        var report = WeatherReport(location: location, fetchedAt: now(), timeZoneIdentifier: tzID,
+                                   current: current, hourly: hourly, daily: daily,
+                                   minutely: [], alerts: alerts, airQuality: air, sources: sources,
+                                   nwsOffice: office,
+                                   dataAsOf: shownAt, isOfflineFallback: false)
+        report.nwsGridID = metAt == nil ? nws?.point.gridID : nil
+        report.forecastAsOf = omAsOf
+        report.fallbackCause = cause
+        report.severeOutlooks = metAt == nil ? outlooks : []
+        report.forecastMode = mode
+        report.modelSeries = []
+        report.nwsAsOf = metAt == nil ? shownAt : nil
+        report.metAsOf = metAt
+        report.openMeteoDegraded = true
+        let zone = location.timeZone
+        if let metAt {
+            report.sourceNotice = SourceFallbackCopy.showingMET(updated: metAt, timeZone: zone, locale: .current)
+        } else {
+            report.sourceNotice = SourceFallbackCopy.showingNWS(updated: shownAt, timeZone: zone, locale: .current)
+        }
+        if let verifier {
+            let key = VerificationKey.key(for: location)
+            let stations = nws?.point.observationStations
+            let near = coord
+            sourceVerifyTask = Task.detached(priority: .utility) {
+                await verifier.verifyIfDue(key: key, stationsURL: stations, near: near, cityElevationM: nil)
+            }
+        }
+        return report
+    }
+
+    func waitForSourceFallbackVerificationForTesting() async {
+        await sourceVerifyTask?.value
     }
 
     /// NWS-only (or throw) when OM is unavailable due to daily limit / pair miss while limited.
@@ -1083,6 +1234,8 @@ public actor WeatherService {
         var hourly: [NWSPeriod]
         /// Download times of the NWS forecasts that were used.
         var forecastStoredAt: [Date] = []
+        /// Hourly periods came from a non-fallback download (a TTL hit or a 200), so they can replace OM.
+        var liveHourly: Bool = false
     }
 
     /// Everything NWS for a point; nil when the point is outside NWS coverage or the API is down.
@@ -1116,7 +1269,9 @@ public actor WeatherService {
         var storedAt: [Date] = []
         if !periods.isEmpty, let fEntry { storedAt.append(fEntry.storedAt) }
         if !hourly.isEmpty, let hEntry { storedAt.append(hEntry.storedAt) }
-        return NWSBundle(point: point, periods: periods, hourly: hourly, forecastStoredAt: storedAt)
+        let liveHourly = (hEntry?.isFallback == false) && !hourly.isEmpty
+        return NWSBundle(point: point, periods: periods, hourly: hourly, forecastStoredAt: storedAt,
+                         liveHourly: liveHourly)
     }
 
     /// SPC Day 1 and Day 2 outlooks at the point (marginal risk or higher). Failures just mean no line.

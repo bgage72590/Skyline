@@ -32,9 +32,10 @@ final class FalseOfflineBannerTests: XCTestCase {
         }
     }
 
-    func primed() async throws -> (FlakyClient, TestClock, WeatherService) {
+    func primed(sourceFallback: Bool = true) async throws -> (FlakyClient, TestClock, WeatherService) {
         let client = FlakyClient(), clock = TestClock(t0)
-        let s = WeatherService(client: client, cache: ResponseCache(directory: nil, now: { clock.now }), now: { clock.now })
+        let s = WeatherService(client: client, cache: ResponseCache(directory: nil, now: { clock.now }), now: { clock.now },
+                               sourceFallbackEnabled: { sourceFallback })
         await s.setTransientRetryDelay(0)
         _ = try await s.report(for: nyc)
         clock.now = t0.addingTimeInterval(20 * 60) // past the forecast TTL: Refresh goes to the network
@@ -59,8 +60,33 @@ final class FalseOfflineBannerTests: XCTestCase {
         client.fail(with: [HTTPError.status(502, URL(string: "https://api.open-meteo.com")!),
                            HTTPError.status(502, URL(string: "https://api.open-meteo.com")!)])
         let r = try await s.report(for: nyc, forceRefresh: true, priority: .interactive)
+        // NWS is still answering, and the Open-Meteo pair is older than the live threshold, so the
+        // shown forecast is NWS. The 502 is still not "Offline" and not the daily-limit banner.
+        XCTAssertEqual(r.forecastMode, .nwsOnly)
+        XCTAssertFalse(r.isOfflineFallback)
+        XCTAssertEqual(r.fallbackCause, .unreachable)
+        let notice = try XCTUnwrap(r.sourceNotice)
+        XCTAssertFalse(notice.contains("Offline"))
+        XCTAssertFalse(notice.hasPrefix(OpenMeteoQuota.messagePrefix))
+        XCTAssertTrue(notice.hasPrefix(SourceFallbackCopy.showingNWSPrefix))
+        let route = SourceFallbackRoute.decide(degraded: r.openMeteoDegraded == true,
+                                               isOfflineFallback: r.isOfflineFallback,
+                                               fallbackCause: r.fallbackCause, dailyLimitUntil: nil)
+        XCTAssertTrue(route.liveSourceFallback)
+        XCTAssertFalse(route.quotaBanner)
+        XCTAssertFalse(route.savedData)
+    }
+
+    /// Kill switch off: the same 502 still shows saved data and still must not say "Offline".
+    func testServerTroubleWithFallbackOffStillNeverSaysOffline() async throws {
+        let (client, _, s) = try await primed(sourceFallback: false)
+        client.fail(with: [HTTPError.status(502, URL(string: "https://api.open-meteo.com")!),
+                           HTTPError.status(502, URL(string: "https://api.open-meteo.com")!)])
+        let r = try await s.report(for: nyc, forceRefresh: true, priority: .interactive)
+        XCTAssertEqual(r.forecastMode, .blend)
         XCTAssertTrue(r.isOfflineFallback)
         XCTAssertEqual(r.fallbackCause, .unreachable)
+        XCTAssertNil(r.sourceNotice)
         let follow = RefreshBookkeeping.afterReport(isOfflineFallback: true, cause: r.fallbackCause, backoffUntil: nil)
         XCTAssertEqual(follow.message, RefreshBookkeeping.savedDataMessage)
         XCTAssertEqual(follow.quickRetry, RefreshBookkeeping.quickRetryAfterFallback, "retried in seconds, not after the ladder")

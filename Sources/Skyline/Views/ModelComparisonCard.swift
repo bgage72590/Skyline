@@ -17,7 +17,19 @@ struct ModelComparisonCard: View {
     ]
 
     var body: some View {
-        let series = report.modelSeries
+        if report.suppressesOpenMeteoModels {
+            Card(title: "Model Comparison", systemImage: "chart.xyaxis.line") {
+                Text(SourceFallbackCopy.modelsUnavailable)
+                    .font(.callout)
+                    .foregroundStyle(Glass.secondaryText)
+            }
+        } else if report.modelSeries.filter({ !$0.isBlend }).count >= 2 {
+            chartCard(report.modelSeries)
+        }
+    }
+
+    @ViewBuilder
+    private func chartCard(_ series: [ModelSeries]) -> some View {
         if series.filter({ !$0.isBlend }).count >= 2 {
             Card(title: "Model Comparison", systemImage: "chart.xyaxis.line", subtitle: summary(series)) {
                 VStack(alignment: .leading, spacing: 8) {

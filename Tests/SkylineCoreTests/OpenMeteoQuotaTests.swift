@@ -408,7 +408,8 @@ final class OpenMeteoQuotaTests: XCTestCase {
         }
         let service = WeatherService(client: recording, cache: cache, now: { clock.now })
         let report = try await service.report(for: nyc)
-        XCTAssertTrue(report.isOfflineFallback)
+        XCTAssertEqual(report.forecastMode, .nwsOnly, "a timed-out B past the live threshold is not a live blend")
+        XCTAssertFalse(report.isOfflineFallback)
         let afterA = await cache.entry(urlA.absoluteString, maxAge: .infinity)
         XCTAssertEqual(afterA?.storedAt, beforeA?.storedAt, "fresh A must not be newly cached when B fails")
     }
@@ -444,7 +445,8 @@ final class OpenMeteoQuotaTests: XCTestCase {
         let service = WeatherService(client: client, cache: cache, now: { clock.now })
         let report = try await service.report(for: nyc)
         XCTAssertEqual(client.openMeteoForecastURLs.count, 2)
-        XCTAssertTrue(report.isOfflineFallback, "mismatched fresh pair must fall back to the cached pair")
+        XCTAssertEqual(report.forecastMode, .nwsOnly, "a mismatched fresh pair is not merged into a live blend")
+        XCTAssertFalse(report.isOfflineFallback)
         let afterA = await cache.entry(urlA.absoluteString, maxAge: .infinity)
         let afterB = await cache.entry(urlB.absoluteString, maxAge: .infinity)
         XCTAssertEqual(afterA?.storedAt, beforeA?.storedAt)

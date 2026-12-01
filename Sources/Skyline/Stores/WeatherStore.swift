@@ -385,8 +385,12 @@ final class WeatherStore {
               lightBackground: Bool? = nil) async {
         let resolvedRole = role ?? roleFor(location.id)
         // 10-min store guard: only fresh-cadence with no explicit allowNetwork (CR M3).
+        // A live NWS/MET stand-in, or a forecast host still in backoff, must retry when the backoff ends.
+        let hostBackoff = await service.backoff(for: OpenMeteoQuota.forecastHost) != nil
         if !force, RefreshPlanner.appliesStoreGuard(role: role, allowNetwork: allowNetwork),
            let existing = reports[location.id], errors[location.id] == nil, !existing.isOfflineFallback,
+           !SourceFallbackRoute.bypassesStoreGuard(degraded: existing.openMeteoDegraded == true,
+                                                   hostBackoff: hostBackoff),
            Date().timeIntervalSince(existing.fetchedAt) < staleAfter,
            existing.location.coordinate == location.coordinate {
             return
@@ -428,11 +432,21 @@ final class WeatherStore {
             attemptBook.recordAttempt(id: location.id, role: resolvedRole)
 
             let dailyUntil = await service.dailyLimit(for: OpenMeteoQuota.forecastHost)
-            let stillLimited = dailyUntil != nil
-                || report.fallbackCause == .dailyLimit
-                || report.forecastMode == .nwsOnly
-            let follow: RefreshBookkeeping.FollowUp
-            if stillLimited {
+            let route = SourceFallbackRoute.decide(degraded: report.openMeteoDegraded == true,
+                                                   isOfflineFallback: report.isOfflineFallback,
+                                                   fallbackCause: report.fallbackCause,
+                                                   dailyLimitUntil: dailyUntil)
+            let stillLimited = route.quotaBanner
+            var follow: RefreshBookkeeping.FollowUp?
+            if route.liveSourceFallback {
+                if errors[location.id] != nil { errors[location.id] = nil }
+                quietRetries.succeeded(location.id)
+                retryTasks.removeValue(forKey: location.id)?.cancel()
+                retryAttempts[location.id] = nil
+                if let until = await service.backoff(for: OpenMeteoQuota.forecastHost), until > Date() {
+                    scheduleRetry(location, notBefore: until)
+                }
+            } else if stillLimited {
                 let until = dailyUntil ?? OpenMeteoQuota.until(after: Date(), jitter: 0)
                 let message = dailyLimitMessage(for: report, until: until)
                 let owner = RefreshPlanner.retryOwner(
@@ -449,12 +463,12 @@ final class WeatherStore {
                 follow = RefreshBookkeeping.afterReport(isOfflineFallback: report.isOfflineFallback,
                                                         cause: report.fallbackCause, backoffUntil: until)
             }
-            if follow.clearError {
+            if let follow, follow.clearError {
                 if errors[location.id] != nil { errors[location.id] = nil }
                 quietRetries.succeeded(location.id)
                 retryTasks.removeValue(forKey: location.id)?.cancel()
                 retryAttempts[location.id] = nil
-            } else {
+            } else if let follow {
                 // Follow-ups M2/M3: saved data is on screen, so no quiet quick retries; the banner shows
                 // at once (a real offline included) and the PR #2 ladder applies.
                 quietRetries.abandoned(location.id)
@@ -601,12 +615,18 @@ final class WeatherStore {
     }
 
     /// The real service, or a QA hook whose network is synthetic:
+    /// `-SkylineSimulateOMDown YES` → forecast host answers 503 (launch arg only; quota marker not persisted).
     /// `-SkylineSimulateOMDailyLimit YES` → Open-Meteo hosts answer daily-limit 429 (no verifier/history;
     ///   quota marker not persisted so a relaunch without the flag resumes at once).
     /// `-SkylineSimulateOffline YES|cold` → every request fails; `YES` keeps the on-disk cache (offline
     ///   fallback, stale banner), `cold` starts with an empty cache (error states). Nothing is recorded
     ///   for verification in either offline mode.
     nonisolated static func makeService() -> WeatherService {
+        let args = ProcessInfo.processInfo.arguments
+        if SourceFallbackSwitch.simulateDown(arguments: args) {
+            return WeatherService(client: SimulateOMDownHTTPClient(), persistQuotaMarker: false,
+                                  sourceFallbackEnabled: { SourceFallbackSwitch.isEnabled(arguments: args) })
+        }
         let defaults = UserDefaults.standard
         let omLimit = defaults.bool(forKey: "SkylineSimulateOMDailyLimit")
             || ["yes", "1", "true"].contains(defaults.string(forKey: "SkylineSimulateOMDailyLimit")?.lowercased() ?? "")

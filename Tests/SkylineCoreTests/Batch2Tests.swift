@@ -257,31 +257,30 @@ final class Batch2Tests: XCTestCase {
         client.throttled = true
         clock.now = fixtureTime.addingTimeInterval(15 * 60)
         let r1 = try await service.report(for: nyc)
-        XCTAssertTrue(r1.isOfflineFallback, "429 → cached copy, flagged")
+        XCTAssertEqual(r1.forecastMode, .nwsOnly, "429 past the live threshold shows NWS, not the stale blend")
+        XCTAssertFalse(r1.isOfflineFallback)
+        XCTAssertEqual(r1.fallbackCause, .busy)
+        XCTAssertNotEqual(r1.fallbackCause, .dailyLimit)
         let hits = client.forecastHits
         let until = await service.backoff(for: "api.open-meteo.com")
         let windowEnd = try XCTUnwrap(until)
         XCTAssertEqual(windowEnd.timeIntervalSince(clock.now), 120, accuracy: 1)
 
-        // Non-force traffic still honours the window (no network, stale copy, retry time intact).
+        // Non-force traffic still honours the window (no Open-Meteo GET, same NWS time).
         clock.now = clock.now.addingTimeInterval(60) // 60s left — longer than the force-wait cap
         let held = try await service.report(for: nyc)
-        XCTAssertTrue(held.isOfflineFallback)
+        XCTAssertEqual(held.forecastMode, .nwsOnly)
+        XCTAssertFalse(held.isOfflineFallback)
         XCTAssertEqual(held.dataAsOf, r1.dataAsOf)
         XCTAssertEqual(client.forecastHits, hits, "no non-force request inside the Retry-After window")
         let still = await service.backoff(for: "api.open-meteo.com")
         XCTAssertEqual(still, windowEnd)
 
-        // A long remainder must not sleep on the force path. The store schedules from this error.
+        // A long remainder must not sleep on the force path, and must not GET Open-Meteo.
         client.throttled = false
         let beforeForce = clock.now
-        do {
-            _ = try await service.report(for: nyc, forceRefresh: true)
-            XCTFail("force during a long back-off should throw, not fetch")
-        } catch let error as HTTPError {
-            guard case .backingOff(_, let until) = error else { return XCTFail("\(error)") }
-            XCTAssertEqual(until, windowEnd)
-        }
+        let forced = try await service.report(for: nyc, forceRefresh: true)
+        XCTAssertEqual(forced.forecastMode, .nwsOnly)
         XCTAssertEqual(clock.now, beforeForce, "no sleep longer than the 30s cap")
         XCTAssertEqual(client.forecastHits, hits, "long back-off does not hit the network")
 
@@ -314,11 +313,8 @@ final class Batch2Tests: XCTestCase {
             await service.setBackoffForTesting("api.open-meteo.com", until: clock.now.addingTimeInterval(90))
             clock.now = clock.now.addingTimeInterval(1)
         }
-        do {
-            _ = try await service.report(for: nyc, forceRefresh: true)
-            XCTFail("extended back-off should not be fetched")
-        } catch is HTTPError {
-        } catch { XCTFail("\(error)") }
+        let extended = try await service.report(for: nyc, forceRefresh: true)
+        XCTAssertEqual(extended.forecastMode, .nwsOnly, "an extended back-off is not fetched")
         XCTAssertEqual(client.forecastHits, hits)
         let until = await service.backoff(for: "api.open-meteo.com")
         XCTAssertEqual(until?.timeIntervalSince(clock.now) ?? 0, 89, accuracy: 1)
