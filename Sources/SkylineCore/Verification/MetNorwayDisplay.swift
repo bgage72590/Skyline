@@ -190,6 +190,16 @@ public enum MetNorwayDisplay {
             let sun = Astronomy.sunTimes(on: day, coordinate: coordinate, timeZone: timeZone)
             var hi = extremes.high
             var lo = extremes.low
+            // The shared extremes stay on the local calendar day (measurement uses that). A night low
+            // that falls after midnight would otherwise copy the afternoon temperature into the low.
+            let window = LocalDayAggregator.window(forDay: day, timeZone: timeZone)
+            let overnightEnd = calendar.date(byAdding: .hour, value: 6, to: window.end)
+                ?? window.end.addingTimeInterval(6 * 3600)
+            let overnight = hours.compactMap { hour -> Double? in
+                guard hour.time >= window.end && hour.time < overnightEnd else { return nil }
+                return hour.lowC ?? hour.temperatureC
+            }.min()
+            if let overnight { lo = min(lo, overnight) }
             if lo > hi { swap(&lo, &hi) }
             var forecast = DailyForecast(
                 date: day,

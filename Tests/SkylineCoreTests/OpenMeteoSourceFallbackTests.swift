@@ -478,6 +478,75 @@ final class OpenMeteoSourceFallbackTests: XCTestCase {
         XCTAssertEqual(decoded.forecastMode, .metNorwayOnly)
     }
 
+    /// Afternoon NWS grid: "Today" 48°F and "Tonight" 30°F. Tonight ends tomorrow morning, so it must
+    /// not be dropped and replaced with a copy of the daytime high.
+    func testNWSFallbackDailyLowComesFromTheNightPeriod() throws {
+        let json = """
+        {"properties":{"periods":[
+          {"name":"Today","startTime":"2026-12-01T06:00:00-05:00","endTime":"2026-12-01T18:00:00-05:00","isDaytime":true,"temperature":48,"temperatureUnit":"F","shortForecast":"Sunny","detailedForecast":"Sunny"},
+          {"name":"Tonight","startTime":"2026-12-01T18:00:00-05:00","endTime":"2026-12-02T06:00:00-05:00","isDaytime":false,"temperature":30,"temperatureUnit":"F","shortForecast":"Clear","detailedForecast":"Clear"},
+          {"name":"Wednesday","startTime":"2026-12-02T06:00:00-05:00","endTime":"2026-12-02T18:00:00-05:00","isDaytime":true,"temperature":51,"temperatureUnit":"F","shortForecast":"Sunny","detailedForecast":"Sunny"}
+        ]}}
+        """
+        let periods = try NWSPeriod.decodeList(Data(json.utf8))
+        let tz = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-01T15:00:00-05:00"))
+        let daily = NWSOnlyForecast.dailyForecasts(periods: periods, hourly: [],
+                                                   coordinate: nyc.coordinate, timeZone: tz, now: now)
+        let today = try XCTUnwrap(daily.first)
+        let shown = DisplayUnits.imperial
+        XCTAssertEqual(shown.temperatureString(today.high), "48°")
+        XCTAssertEqual(shown.temperatureString(today.low), "30°")
+        XCTAssertNotEqual(today.high, today.low)
+        XCTAssertEqual(today.sources.first?.low, today.low)
+    }
+
+    /// No night period at all: the low is the hourly minimum, including the hours after midnight.
+    func testNWSFallbackDailyLowUsesHourlyMinimumWhenTheNightPeriodIsMissing() throws {
+        let tz = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = tz
+        let today = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 1)))
+        let dayStart = calendar.date(bySettingHour: 6, minute: 0, second: 0, of: today)!
+        let dayEnd = calendar.date(bySettingHour: 18, minute: 0, second: 0, of: today)!
+        let overnight = calendar.date(byAdding: .hour, value: 8, to: dayEnd)!
+        let f: (Double) -> Double = { ($0 - 32) * 5 / 9 }
+        let periods = [
+            NWSPeriod(name: "Today", startTime: dayStart, endTime: dayEnd, isDaytime: true,
+                      temperatureC: f(48), probabilityOfPrecipitation: nil, relativeHumidity: nil,
+                      windSpeedKmh: nil, windDirection: nil, shortForecast: "Sunny", detailedForecast: "Sunny")
+        ]
+        let hourly = [
+            HourlyForecast(time: dayStart, temperature: f(48), weatherCode: 0, isDay: true),
+            HourlyForecast(time: overnight, temperature: f(30), weatherCode: 0, isDay: false)
+        ]
+        let now = calendar.date(bySettingHour: 15, minute: 0, second: 0, of: today)!
+        let daily = NWSOnlyForecast.dailyForecasts(periods: periods, hourly: hourly,
+                                                   coordinate: nyc.coordinate, timeZone: tz, now: now)
+        let row = try XCTUnwrap(daily.first)
+        XCTAssertEqual(DisplayUnits.imperial.temperatureString(row.high), "48°")
+        XCTAssertEqual(DisplayUnits.imperial.temperatureString(row.low), "30°")
+    }
+
+    /// MET calendar-day extremes miss a low that falls after midnight. The display low must use it.
+    func testMETFallbackDailyLowIncludesTheOvernightHour() throws {
+        let tz = try XCTUnwrap(TimeZone(identifier: "Europe/Paris"))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = tz
+        let afternoon = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 15)))
+        let overnight = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 2)))
+        let f: (Double) -> Double = { ($0 - 32) * 5 / 9 }
+        let hours = [
+            MetNorwayDisplay.Hour(time: afternoon, temperatureC: f(48), highC: f(48), lowC: f(48), symbolCode: "clearsky_day"),
+            MetNorwayDisplay.Hour(time: overnight, temperatureC: f(30), symbolCode: "clearsky_night")
+        ]
+        let parts = try XCTUnwrap(MetNorwayDisplay.build(hours: hours, coordinate: paris.coordinate, timeZone: tz, now: afternoon))
+        let today = try XCTUnwrap(parts.daily.first)
+        XCTAssertEqual(DisplayUnits.imperial.temperatureString(today.high), "48°")
+        XCTAssertEqual(DisplayUnits.imperial.temperatureString(today.low), "30°")
+        XCTAssertNotEqual(today.high, today.low)
+    }
+
     func testTTLsAndStaleAfterAreUnchanged() {
         XCTAssertEqual(WeatherService.TTL.forecast, 10 * 60)
         XCTAssertEqual(WeatherService.MaxStale.forecast, 12 * 3600)
