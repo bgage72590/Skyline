@@ -64,7 +64,10 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
 
     public init(report: WeatherReport, locationName: String, units: DisplayUnits, now: Date = Date()) {
         writtenAt = now
-        dataTime = report.fetchedAt
+        // A live blend is stamped when the report was assembled. A fallback or saved pair uses the
+        // shown source's time, so a stale Open-Meteo stand-in does not look freshly downloaded.
+        let liveBlend = (report.forecastMode == nil || report.forecastMode == .blend) && !report.isOfflineFallback
+        dataTime = liveBlend ? report.fetchedAt : report.freshnessDate
         self.locationName = locationName
         timeZoneIdentifier = report.timeZoneIdentifier
         temperature = report.current.temperature

@@ -90,6 +90,7 @@ public enum NWSOnlyForecast {
                 let d = calendar.startOfDay(for: p.startTime)
                 nwsHigh[d] = nwsHigh[d] ?? p
             } else {
+                // A night's low is near its end, so the period ending this morning is this day's low.
                 let d = calendar.startOfDay(for: p.endTime.addingTimeInterval(-1))
                 nwsNight[d] = nwsNight[d] ?? p
                 if calendar.component(.hour, from: p.startTime) >= 12 {
@@ -102,9 +103,14 @@ public enum NWSOnlyForecast {
         var result: [DailyForecast] = []
         for day in days {
             let highP = nwsHigh[day]
-            let lowP = nwsNight[day]
-            guard let high = highP?.temperatureC ?? lowP?.temperatureC,
-                  let low = lowP?.temperatureC ?? highP?.temperatureC else { continue }
+            // Afternoon forecasts drop last night and keep "Tonight", which ends tomorrow morning and
+            // is therefore stored on the next day. That evening period is still today's low. The
+            // hourly minimum (through 06:00 next morning) covers a night NWS left out of the periods.
+            let nightPeriod = nwsNight[day] ?? nwsEvening[day]
+            let nightTemp = nightPeriod?.temperatureC
+            let hourLow = nightTemp == nil ? hourlyMinimum(on: day, hourly: hourly, calendar: calendar) : nil
+            guard let high = highP?.temperatureC ?? nightTemp ?? hourLow,
+                  let low = nightTemp ?? hourLow ?? highP?.temperatureC else { continue }
             var hi = high, lo = low
             if lo > hi { swap(&lo, &hi) }
             let pop = highP?.probabilityOfPrecipitation
@@ -118,15 +124,25 @@ public enum NWSOnlyForecast {
                 precipitationProbability: pop.map { min(100, max(0, $0)) },
                 precipitationSum: nil,
                 sunrise: sun.sunrise, sunset: sun.sunset,
-                summary: (highP ?? lowP).map { $0.detailedForecast.isEmpty ? $0.shortForecast : $0.detailedForecast })
+                summary: (highP ?? nightPeriod).map { $0.detailedForecast.isEmpty ? $0.shortForecast : $0.detailedForecast })
             forecast.sources = [
                 SourceReading(name: "National Weather Service", high: highP?.temperatureC,
-                              low: lowP?.temperatureC, weight: 1)
+                              low: nightTemp ?? hourLow, weight: 1)
             ]
             result.append(forecast)
         }
         // Cap near Open-Meteo's 10-day window.
         return Array(result.prefix(10))
+    }
+
+    /// Coldest hourly temperature from local midnight through 06:00 the next morning.
+    private static func hourlyMinimum(on day: Date, hourly: [HourlyForecast], calendar: Calendar) -> Double? {
+        guard let nextMidnight = calendar.date(byAdding: .day, value: 1, to: day),
+              let overnightEnd = calendar.date(byAdding: .hour, value: 6, to: nextMidnight) else { return nil }
+        return hourly.compactMap { hour -> Double? in
+            guard hour.time >= day && hour.time < overnightEnd else { return nil }
+            return hour.temperature
+        }.min()
     }
 
     private static func dominantDayCode(day: Date, hourly: [HourlyForecast], timeZone: TimeZone) -> Int? {

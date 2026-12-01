@@ -178,11 +178,12 @@ final class FetchReliabilityTests: XCTestCase {
         let client = OrderClient(); client.holdFirst = .zero
         let s = service(client, clock)
         await s.setBackoffForTesting(om, until: clock.now.addingTimeInterval(10))
-        do { _ = try await s.report(for: city(40.0)); XCTFail("background must not wait or fetch") }
-        catch HTTPError.backingOff {}
+        let background = try await s.report(for: city(40.0))
+        XCTAssertEqual(background.forecastMode, .nwsOnly, "no OM cache, but NWS is live")
+        XCTAssertFalse(background.isOfflineFallback)
         await s.setBackoffForTesting(om, until: clock.now.addingTimeInterval(600))
-        do { _ = try await s.report(for: city(41.0), priority: .interactive); XCTFail("10 min back-off is not waited") }
-        catch HTTPError.backingOff {}
+        let interactive = try await s.report(for: city(41.0), priority: .interactive)
+        XCTAssertEqual(interactive.forecastMode, .nwsOnly, "a 10 min back-off is not waited out")
         XCTAssertEqual(client.order, [], "no GET during a back-off")
     }
 
