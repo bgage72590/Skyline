@@ -53,7 +53,7 @@ public actor BenchmarkStore {
         }
     }
 
-    public struct GlobalMeta: Codable, Sendable {
+    public struct GlobalMeta: Codable, Equatable, Sendable {
         var lastAWCBatchAt: Date?
         var knownStationIDs: [String] = []
         var requestCountWindowStart: Date?
@@ -1148,7 +1148,9 @@ public actor BenchmarkStore {
     private func capped<T>(_ items: [T], perCity: (T) -> String, time: (T) -> Date) -> [T] {
         var out: [T] = []
         let groups = Dictionary(grouping: items, by: perCity)
-        for (_, rows) in groups {
+        // City order is part of the file bytes. Dictionary iteration is not stable across loads.
+        for key in groups.keys.sorted() {
+            let rows = groups[key] ?? []
             let sorted = rows.sorted { time($0) < time($1) }
             out.append(contentsOf: sorted.suffix(Self.maxRecordsPerCity))
         }
@@ -1243,7 +1245,8 @@ public actor BenchmarkStore {
         let groups = Dictionary(grouping: training.filter { $0.localDay >= cutoff }) {
             "\($0.loc)|\($0.target.rawValue)"
         }
-        for (_, rows) in groups {
+        for key in groups.keys.sorted() {
+            let rows = groups[key] ?? []
             let sorted = rows.sorted { $0.localDay < $1.localDay }
             kept.append(contentsOf: sorted.suffix(BiasCorrection.trainingCapPerCityTarget))
         }
@@ -1299,12 +1302,17 @@ public actor BenchmarkStore {
         try? lines(items).write(to: directory.appendingPathComponent(name), options: .atomic)
     }
 
-    /// Skip the write when the bytes already match, so a second load does not touch mtime.
+    /// Skip the write when the bytes already match, or the decoded rows already equal `items`.
+    /// Apple's JSONEncoder does not keep object key order, so a second load must not rewrite
+    /// identical rows just because the encoding bytes moved.
     @discardableResult
-    private func writeAllIfChanged<T: Encodable>(_ items: [T], to name: String) -> Bool {
+    private func writeAllIfChanged<T: Codable & Equatable>(_ items: [T], to name: String) -> Bool {
         let data = lines(items)
         let url = directory.appendingPathComponent(name)
-        if let existing = try? Data(contentsOf: url), existing == data { return false }
+        if let existing = try? Data(contentsOf: url) {
+            if existing == data { return false }
+            if readAll(T.self, from: name) == items { return false }
+        }
         try? data.write(to: url, options: .atomic)
         return true
     }
@@ -1323,7 +1331,10 @@ public actor BenchmarkStore {
     private func saveGlobalIfChanged() -> Bool {
         guard let d = try? Self.encoder.encode(global) else { return false }
         let url = directory.appendingPathComponent("global.json")
-        if let existing = try? Data(contentsOf: url), existing == d { return false }
+        if let existing = try? Data(contentsOf: url) {
+            if existing == d { return false }
+            if (try? Self.decoder.decode(GlobalMeta.self, from: existing)) == global { return false }
+        }
         try? d.write(to: url, options: .atomic)
         return true
     }

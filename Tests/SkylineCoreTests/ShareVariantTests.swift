@@ -230,8 +230,8 @@ struct ShareVariantTests {
         _ = await second.metarCount(for: "nyc")
         let after = try snapshot(dir)
         for name in before.keys {
-            #expect(before[name]?.sha == after[name]?.sha)
-            #expect(before[name]?.mtime == after[name]?.mtime)
+            #expect(before[name]?.sha == after[name]?.sha, "sha \(name)")
+            #expect(before[name]?.mtime == after[name]?.mtime, "mtime \(name)")
         }
         for required in ["training.jsonl", "met-pending.jsonl", "global.json", "metars.jsonl"] {
             #expect(before[required] != nil)

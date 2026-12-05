@@ -89,6 +89,11 @@ if bad:
 PY
 
 base=096fa3bc9e5c913b83c351637df8f9881da08653
+# pull_request checkouts are shallow, so the base commit is not always present.
+if ! git cat-file -e "${base}^{commit}" >/dev/null 2>&1; then
+  git fetch --depth=1 origin "$base" >/dev/null 2>&1 \
+    || fail "base commit $base is not in this checkout"
+fi
 git diff --exit-code "$base" -- Sources/SkylineCore/Services/HTTPClient.swift \
   || fail "HTTPClient.swift changed"
 git diff --exit-code "$base" -- Package.swift Resources/Skyline.entitlements \
