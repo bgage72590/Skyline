@@ -88,6 +88,29 @@ final class DailyDateLabelTests: XCTestCase {
         }
     }
 
+    /// 1:01 AM in the city: yesterday can still be `daily.first`, and it is not today. The real civil day is.
+    func testStaleFirstRowAfterMidnightIsNotToday() {
+        withForeignDefault {
+            XCTAssertEqual(NSTimeZone.default.identifier, "Asia/Tokyo")
+            let now = date(2026, 10, 12, 1, 1, newYork)
+            let calendar = gregorian(newYork)
+            let today = calendar.startOfDay(for: now)
+            let yesterday = calendar.date(byAdding: .day, value: -1, to: today)!
+            XCTAssertEqual(calendar.component(.day, from: yesterday), 11)
+            XCTAssertEqual(calendar.component(.day, from: today), 12)
+            XCTAssertFalse(DailyDateLabel.isToday(day: yesterday, now: now, timeZone: newYork))
+            XCTAssertTrue(DailyDateLabel.isToday(day: today, now: now, timeZone: newYork))
+            let stale = DailyDateLabel.label(day: yesterday, now: now, timeZone: newYork, locale: enUS)
+            let current = DailyDateLabel.label(day: today, now: now, timeZone: newYork, locale: enUS)
+            XCTAssertEqual(stale.isToday, DailyDateLabel.isToday(day: yesterday, now: now, timeZone: newYork))
+            XCTAssertEqual(current.isToday, DailyDateLabel.isToday(day: today, now: now, timeZone: newYork))
+            XCTAssertFalse(stale.isToday)
+            XCTAssertNotEqual(stale.weekdayTitle, "Today")
+            XCTAssertTrue(current.isToday)
+            XCTAssertEqual(current.weekdayTitle, "Today")
+        }
+    }
+
     func testDSTStartOfDayKeepsCivilDate() {
         withForeignDefault {
             let santiago = TimeZone(identifier: "America/Santiago")!

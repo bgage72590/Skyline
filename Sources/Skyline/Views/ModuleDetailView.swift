@@ -119,10 +119,11 @@ struct ModuleDetailView: View {
             } else {
             dayStrip
             if let d = selectedDay {
-                let dateLabel = DailyDateLabel.label(day: d.date, now: Date(), timeZone: tz)
+                let now = Date()
+                let dateLabel = DailyDateLabel.label(day: d.date, now: now, timeZone: tz)
                 VStack(alignment: .leading, spacing: 2) {
                     selectedDayCaption(dateLabel)
-                    headline(d, isToday: dateLabel.isToday)
+                    headline(d, isToday: DailyDateLabel.isToday(day: d.date, now: now, timeZone: tz))
                 }
                 if module == .confidence {
                     confidenceTable(d)
@@ -308,7 +309,7 @@ struct ModuleDetailView: View {
         let pts = points(d)
         let domain = domain(pts)
         let now = report.current.time
-        let isToday = d.date == report.daily.first?.date
+        let isToday = DailyDateLabel.isToday(day: d.date, now: Date(), timeZone: tz)
         // Past hours dotted, forecast solid; the forecast series starts at the last past point so they join.
         let past = pts.filter { $0.time <= now }
         let future = pts.filter { $0.time >= (past.last?.time ?? .distantPast) }
@@ -569,10 +570,10 @@ struct ModuleDetailView: View {
 
     @ViewBuilder
     private func sunBody(_ d: DailyForecast) -> some View {
-        let isToday = d.date == report.daily.first?.date
+        let now = Date()
+        let isToday = DailyDateLabel.isToday(day: d.date, now: now, timeZone: tz)
         let progress: Double? = {
             guard isToday, let rise = d.sunrise, let set = d.sunset, set > rise else { return nil }
-            let now = Date()
             guard now > rise, now < set else { return nil }
             return now.timeIntervalSince(rise) / set.timeIntervalSince(rise)
         }()
@@ -617,7 +618,7 @@ struct ModuleDetailView: View {
     }
 
     private func airHeadline(_ d: DailyForecast) -> some View {
-        let isToday = d.date == report.daily.first?.date
+        let isToday = DailyDateLabel.isToday(day: d.date, now: Date(), timeZone: tz)
         return HStack(alignment: .firstTextBaseline, spacing: 10) {
             if let aq = report.airQuality, isToday {
                 Text("\(aq.usAQI)").font(.system(size: 40, weight: .medium))
@@ -651,7 +652,7 @@ struct ModuleDetailView: View {
                 .fixedSize(horizontal: false, vertical: true)
         } else {
             let pts = aqiPoints(d)
-            let isToday = d.date == report.daily.first?.date
+            let isToday = DailyDateLabel.isToday(day: d.date, now: Date(), timeZone: tz)
             if isToday, let line = nowPollutants {
                 Text(line).font(.callout).foregroundStyle(Glass.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)

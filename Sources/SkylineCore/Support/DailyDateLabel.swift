@@ -14,10 +14,17 @@ public struct DailyDateLabel: Equatable, Sendable {
     /// Spoken date. "Today, " is prefixed when `isToday`. The year is included on the same rows as `dateLine`.
     public var accessibility: String
 
+    /// Civil date of `day` against `now` in `timeZone`. A stale first row that is still yesterday is not today.
+    public static func isToday(day: Date, now: Date, timeZone: TimeZone) -> Bool {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        return calendar.isDate(day, inSameDayAs: now)
+    }
+
     public static func label(day: Date, now: Date, timeZone: TimeZone, locale: Locale = .current) -> DailyDateLabel {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
-        let isToday = calendar.isDate(day, inSameDayAs: now)
+        let isToday = isToday(day: day, now: now, timeZone: timeZone)
         let includeYear = calendar.component(.year, from: day) != calendar.component(.year, from: now)
         let weekdayTitle = isToday ? "Today" : DailyDateFormatter.string(day, template: "EEE", timeZone: timeZone, locale: locale)
         let dateLine = DailyDateFormatter.string(day, template: includeYear ? "yMMMd" : "MMMd", timeZone: timeZone, locale: locale)

@@ -26,17 +26,18 @@ struct OutlookCard: View {
     var body: some View {
         let days = Array(report.daily.prefix(2))
         let changes = InsightFormat.changes(report, units: units)
+        let now = Date()
         if !days.isEmpty {
             Button(action: onOpen) {
             Card(title: "Forecast Confidence", systemImage: "gauge.with.dots.needle.50percent") {
                 VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(days.enumerated()), id: \.element.id) { offset, day in
+                    ForEach(Array(days.enumerated()), id: \.element.id) { _, day in
                         let c = InsightFormat.confidence(report, day: day, units: units)
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Image(systemName: Self.symbol(c.level))
                                 .foregroundStyle(Self.tint(c.level))
                                 .accessibilityHidden(true)
-                            Text(offset == 0 ? "Today" : "Tomorrow").font(.callout.weight(.semibold))
+                            Text(dayTitle(day, now: now)).font(.callout.weight(.semibold))
                                 .frame(width: 74, alignment: .leading)
                             Text(c.sentence).font(.callout)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -58,6 +59,17 @@ struct OutlookCard: View {
             }
             .buttonStyle(.plain)
         }
+    }
+
+    /// "Today" and "Tomorrow" by civil date in the city zone. A stale first row that is still yesterday keeps its weekday.
+    private func dayTitle(_ day: DailyForecast, now: Date) -> String {
+        let tz = report.timeZone
+        if DailyDateLabel.isToday(day: day.date, now: now, timeZone: tz) { return "Today" }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = tz
+        let diff = calendar.dateComponents([.day], from: calendar.startOfDay(for: now), to: calendar.startOfDay(for: day.date)).day
+        if diff == 1 { return "Tomorrow" }
+        return DailyDateLabel.label(day: day.date, now: now, timeZone: tz).weekdayTitle
     }
 
     static func symbol(_ l: ForecastInsight.Level?) -> String {
