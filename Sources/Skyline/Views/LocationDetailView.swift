@@ -484,6 +484,28 @@ struct HourlyCard: View {
     }
 }
 
+/// Debug-only `-SkylineLogDailyDates` (argument domain, not a stored default). One stdout line per daily row.
+enum DailyDateLog {
+    static func line(timeZone: TimeZone, now: Date, label: DailyDateLabel) {
+        #if DEBUG
+        guard LaunchArguments.enabled("SkylineLogDailyDates") else { return }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        calendar.locale = Locale(identifier: "en_US_POSIX")
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.locale = calendar.locale
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        let stamp = formatter.string(from: now)
+        print("[dailydates] tz=\(timeZone.identifier) now=\(stamp) isToday=\(label.isToday) weekday=\(label.weekdayTitle) date=\(label.dateLine) a11y=\(label.accessibility)")
+        fflush(stdout)
+        #else
+        _ = (timeZone, now, label)
+        #endif
+    }
+}
+
 struct DailyCard: View {
     let report: WeatherReport
     let units: DisplayUnits
@@ -496,11 +518,17 @@ struct DailyCard: View {
         Card(title: "\(days.count)-Day Forecast", systemImage: "calendar") {
             VStack(spacing: 0) {
                 ForEach(Array(days.enumerated()), id: \.element.id) { offset, day in
+                    let now = Date()
+                    let label = DailyDateLabel.label(day: day.date, now: now, timeZone: report.timeZone)
                     VStack(spacing: 0) {
                         Button { onOpenDay(day.date) } label: {
-                            row(offset: offset, day: day, rangeLow: low, rangeHigh: high)
+                            row(day: day, label: label, rangeLow: low, rangeHigh: high)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(spokenRow(day, label: label))
+                        .accessibilityAddTraits(.isButton)
+                        .onAppear { DailyDateLog.line(timeZone: report.timeZone, now: now, label: label) }
                         if offset < days.count - 1 {
                             Rectangle().fill(.white.opacity(0.18)).frame(height: 0.5)
                         }
@@ -510,21 +538,45 @@ struct DailyCard: View {
         }
     }
 
-    private func row(offset: Int, day: DailyForecast, rangeLow: Double, rangeHigh: Double) -> some View {
+    /// Date, then the condition / precip / temperatures VoiceOver already spoke, plus the low-confidence sentence.
+    private func spokenRow(_ day: DailyForecast, label: DailyDateLabel) -> String {
+        let condition = WinterDisplay.conditionLabel(weatherCode: day.weatherCode, winter: day.winter,
+                                                     analysed: day.winterAnalysed == true)
+            ?? day.condition.description
+        var parts = [label.accessibility, condition]
+        if let caption = HourlyDisplay.dailyCaption(day, units: units) {
+            parts.append(caption.spoken(iceFromNow: day.winter?.iceFromNow == true))
+        }
+        parts.append(units.temperatureString(day.low, withUnit: true))
+        parts.append(units.temperatureString(day.high, withUnit: true))
+        let confidence = InsightFormat.confidence(report, day: day, units: units)
+        if confidence.level == .low { parts.append(confidence.sentence) }
+        return parts.joined(separator: ", ")
+    }
+
+    private func row(day: DailyForecast, label: DailyDateLabel, rangeLow: Double, rangeHigh: Double) -> some View {
         HStack(spacing: 10) {
-            Text(offset == 0 ? "Today" : Fmt.weekday(day.date, report.timeZone))
-                .frame(width: 58, alignment: .leading)
-                .overlay(alignment: .trailing) {
-                    // Low-confidence days get a small marker; hover says why (T11).
-                    let c = InsightFormat.confidence(report, day: day, units: units)
-                    if c.level == .low {
-                        Image(systemName: "questionmark.circle")
-                            .font(.caption2.weight(.semibold))
-                            .opacity(0.8)
-                            .help(c.sentence)
-                            .accessibilityLabel(c.sentence)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(label.weekdayTitle)
+                    .frame(width: 58, alignment: .leading)
+                    .overlay(alignment: .trailing) {
+                        // Low-confidence days get a small marker; hover says why (T11).
+                        let c = InsightFormat.confidence(report, day: day, units: units)
+                        if c.level == .low {
+                            Image(systemName: "questionmark.circle")
+                                .font(.caption2.weight(.semibold))
+                                .opacity(0.8)
+                                .help(c.sentence)
+                                .accessibilityLabel(c.sentence)
+                        }
                     }
-                }
+                Text(label.dateLine)
+                    .font(.caption)
+                    .foregroundStyle(Glass.secondaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .frame(width: 58, alignment: .leading)
+            }
             VStack(spacing: 0) {
                 WeatherSymbol(condition: day.condition, isDay: true, size: 18,
                               spokenLabel: WinterDisplay.conditionLabel(weatherCode: day.weatherCode,
@@ -558,7 +610,7 @@ struct DailyCard: View {
                 .lineLimit(1).minimumScaleFactor(0.7)
                 .frame(width: 58, alignment: .trailing)
             TemperatureRangeBar(rangeLow: rangeLow, rangeHigh: rangeHigh, low: day.low, high: day.high,
-                                current: offset == 0 ? report.current.temperature : nil)
+                                current: label.isToday ? report.current.temperature : nil)
             Text(units.temperatureString(day.high, withUnit: true))
                 .lineLimit(1).minimumScaleFactor(0.7)
                 .frame(width: 58, alignment: .trailing)
