@@ -14,8 +14,24 @@ brctl download "$HERE/VERSION.txt" >/dev/null 2>&1 || true
 brctl download "$HERE/Skyline.sha256" >/dev/null 2>&1 || true
 brctl download "$ZIPFILE" >/dev/null 2>&1 || true
 echo "  Waiting for iCloud to download Skyline.zip…"
+EXPECTED_BYTES=""
+if [[ -f "$HERE/Skyline.sha256" ]]; then
+  EXPECTED_BYTES="$(awk 'NR==2 && $1 ~ /^[0-9]+$/ { print $1; exit }' "$HERE/Skyline.sha256" | tr -d '[:space:]')"
+fi
 for _ in $(seq 1 300); do
-  if [[ -f "$ZIPFILE" ]] && ! stat -f %Sf "$ZIPFILE" | grep -q dataless && zipinfo -1 "$ZIPFILE" >/dev/null 2>&1; then break; fi
+  flags=""
+  if [[ -f "$ZIPFILE" ]]; then
+    flags="$(stat -f %Sf "$ZIPFILE" 2>/dev/null || true)"
+  fi
+  if [[ -f "$ZIPFILE" && "$flags" != *dataless* ]]; then
+    size="$(stat -f %z "$ZIPFILE" 2>/dev/null || echo 0)"
+    size="${size//[[:space:]]/}"
+    if [[ -n "$EXPECTED_BYTES" && "$size" != 0 && "$size" != "$EXPECTED_BYTES" ]]; then
+      echo "Skyline.zip is $size bytes, expected $EXPECTED_BYTES. Nothing changed." >&2
+      exit 1
+    fi
+    zipinfo -1 "$ZIPFILE" >/dev/null 2>&1 && break
+  fi
   sleep 1
 done
 zipinfo -1 "$ZIPFILE" >/dev/null 2>&1 || { echo "Skyline.zip didn't download from iCloud within 5 minutes. Check iCloud Drive/Skyline-Releases, then run this again." >&2; exit 1; }

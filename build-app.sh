@@ -239,7 +239,9 @@ fi
 # second timestamp). Written before signing, so both normal and --no-zip builds include it, and the
 # signature covers it. The in-app updater reads Skyline.version (the build number), not this file.
 COMMIT="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
-DIRTY="$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null | grep -q . && echo ' (uncommitted changes)' || true)"
+# No `git | grep -q`: grep -q exits early and SIGPIPE fails the pipeline under pipefail.
+dirty_out="$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null || true)"
+if [[ -n "$dirty_out" ]]; then DIRTY=' (uncommitted changes)'; else DIRTY=""; fi
 printf 'Skyline build %s\ncommit %s%s\npublished %s\n' "$GIT_REV" "$COMMIT" "$DIRTY" "$(date '+%Y-%m-%d %H:%M %Z')" \
   > "$APP/Contents/Resources/VERSION.txt"
 
@@ -374,8 +376,14 @@ if ! sign_all "$SIGN_ID" 2>"$CODESIGN_LOG"; then
   sign_all -
 fi
 codesign --verify --strict --deep "$APP"
-app_id="$(codesign -dv "$APP" 2>&1 | awk -F= '/^Identifier=/{print $2; exit}')"
-widget_id="$(codesign -dv "$APPEX" 2>&1 | awk -F= '/^Identifier=/{print $2; exit}')"
+# Capture first. `codesign | awk ... exit` under pipefail is SIGPIPE (exit 141) and skips the rest of the build.
+codesign_identifier() {
+  local out
+  out="$(codesign -dv "$1" 2>&1 || true)"
+  awk -F= '/^Identifier=/{print $2; exit}' <<< "$out"
+}
+app_id="$(codesign_identifier "$APP")"
+widget_id="$(codesign_identifier "$APPEX")"
 plist_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")"
 wplist_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APPEX/Contents/Info.plist")"
 if [[ "$app_id" != "$BUNDLE_ID" || "$plist_id" != "$BUNDLE_ID" ]]; then

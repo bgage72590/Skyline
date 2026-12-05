@@ -249,11 +249,16 @@ struct MenuBarContentView: View {
         .foregroundStyle(.white)
         .dropdownSurface(report: report)
         .environment(\.colorScheme, .dark)
-        .background(DropdownWindowConfigurator(cornerRadius: DropdownShape.radius,
-                                                onBecomeKey: { Task { await store.dropdownOpened() } }))
+        .background(DropdownWindowConfigurator(
+            cornerRadius: DropdownShape.radius,
+            onBecomeKey: {
+                store.applyMenuExtra(.becameKey)
+                Task { await store.dropdownOpened() }
+            },
+            onDismiss: { store.applyMenuExtra($0) }))
         .task { await store.dropdownOpened() }
-        .onAppear { store.menuExtraOpen = true }
-        .onDisappear { store.menuExtraOpen = false }
+        .onAppear { store.applyMenuExtra(.appeared) }
+        .onDisappear { store.applyMenuExtra(.disappeared) }
     }
 
     static let amber = Color(red: 1.0, green: 0.76, blue: 0.24)

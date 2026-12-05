@@ -409,7 +409,7 @@ final class RadarImageCache {
                                                   precip: PrecipFlagStore, slot: Date) async -> Outcome {
         let field = await precip.fieldIfReady(slot: slot)
         let types = field?.typeTile(z: tile.z, x: tile.x, y: tile.y) ?? []
-        if let field, types.contains(where: { $0 >= 2 }) {
+        if field != nil, types.contains(where: { $0 >= 2 }) {
             let mask: [UInt8]? = if let maskTemplate {
                 await masks.mask(template: maskTemplate, tile: RadarQCMask.maskTile(for: tile).tile)
             } else { nil }

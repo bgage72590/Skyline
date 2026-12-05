@@ -337,7 +337,11 @@ enum ShareAutoUpdate {
             radarPlaying: store?.radar.isPlaying == true,
             scrubbing: store?.radar.isScrubbingRadar == true || store?.isScrubbing == true,
             windowVisible: store?.isMainWindowVisible == true,
-            dropdownOpen: store?.menuExtraOpen == true || GlobalHotkey.isPanelOpen,
+            dropdownOpen: MenuExtraGate.dropdownOpen(
+                .init(flag: store?.menuExtraOpen == true,
+                      openedAt: store?.menuExtraOpenedAt,
+                      hotkeyPanelOpen: GlobalHotkey.isPanelOpen),
+                now: Date()),
             updateInFlight: UpdateActivity.shared.isPending,
             markerPresent: ShareFeedIO.markerPresent(),
             lockPresent: ShareFeedIO.lockExists(),

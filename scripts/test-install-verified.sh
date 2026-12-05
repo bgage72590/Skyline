@@ -214,6 +214,10 @@ if [[ "${1:-}" == "-f" && "${2:-}" == "%Sf" && -n "${3:-}" ]]; then
   fi
   exit 0
 fi
+if [[ "${1:-}" == "-f" && "${2:-}" == "%z" && -n "${3:-}" && -f "$3" ]]; then
+  wc -c < "$3" | tr -d '[:space:]'
+  exit 0
+fi
 echo "unexpected stat: $*" >&2
 exit 1
 EOF
@@ -810,7 +814,7 @@ for h in 7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6 54F905943CCCFD406F9E8CE0089B19
   grep -q "$h" "$ROOT/build-app.sh" || fail "build-app.sh missing $h"
   grep -q "$h" "$ROOT/README.md" || fail "README.md missing $h"
   # publish-icloud.sh splices the installer in with `sed 1d`, so the pins must survive that.
-  sed '1d' "$INSTALLER" | grep -q "$h" || fail "Install Skyline.command would drop $h"
+  grep -q "$h" <<< "$(sed '1d' "$INSTALLER")" || fail "Install Skyline.command would drop $h"
 done
 grep -q 'CERT_SHA1_M1=' "$INSTALLER" || fail "missing CERT_SHA1_M1"
 grep -q 'CERT_SHA1_NEO=' "$INSTALLER" || fail "missing CERT_SHA1_NEO"

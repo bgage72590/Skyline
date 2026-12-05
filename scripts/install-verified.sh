@@ -81,6 +81,8 @@ MATCHED_REQUIREMENT=""
 STAGE_PARENT=""
 BACKUP=""
 MOVED_ASIDE=0
+# 1 after the new app is in place. Pre-swap failures reopen the old app; post-swap paths open themselves.
+SWAPPED=0
 LOCK=""
 LOCK_HELD=0
 SWAP_AT=""
@@ -96,7 +98,6 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 SRC="${1:-$DEFAULT_ZIP}"
-[[ -e "$SRC" ]] || { echo "Not found: $SRC (is iCloud Drive synced?)" >&2; exit 1; }
 
 plist_get() {
   local key="$1" file="$2" value=""
@@ -210,11 +211,29 @@ remove_owned_dir() {
 # Restores the previous app only if this run moved it aside and the new one is not in place.
 # Removes this run's temp dir and staging dir. Does not remove another run's files, and does not
 # delete a backup that is the only remaining copy.
+# Share only. One `open` of the destination path. Never `open -a`. At-quit, preflight, verify-only,
+# a swap that already reopens, a lock clash, and a destination that is not this bundle do nothing.
+reopen_share_preswap() {
+  [[ "$IS_SHARE" == 1 ]] || return 0
+  [[ "$NO_RELAUNCH" == 1 || "$PREFLIGHT" == 1 || "$VERIFY_ONLY" == 1 ]] && return 0
+  [[ "$SWAPPED" == 1 ]] && return 0
+  [[ -d "$DEST" ]] || return 0
+  local existing_id
+  existing_id="$(plist_get CFBundleIdentifier "$DEST/Contents/Info.plist")"
+  [[ "$existing_id" == "$BUNDLE_ID" ]] || return 0
+  "$OPEN_CMD" "$DEST" || true
+}
+
 cleanup() {
   local rc=$?
   set +e
   if [[ "$MOVED_ASIDE" == 1 && ! -e "$DEST" && -n "$BACKUP" && -e "$BACKUP" ]]; then
     mv "$BACKUP" "$DEST"
+  fi
+  # Automatic and manual installs have already quit. A failure before the swap has to bring that
+  # app back; rollback and the success path open on their own, so this must not run after a swap.
+  if [[ "$rc" -ne 0 && "$rc" -ne 4 ]]; then
+    reopen_share_preswap
   fi
   remove_owned_dir "$TMP" tmp
   remove_owned_dir "$STAGE_PARENT" stage
@@ -228,13 +247,32 @@ is_dataless() {
   [[ "$flags" == *dataless* ]]
 }
 
+# Second line of a share sidecar, when publish-shared-release.sh recorded the zip's byte count.
+sidecar_expected_bytes() {
+  local side="$1"
+  [[ -n "$side" && -f "$side" ]] || return 0
+  awk 'NR==2 && $1 ~ /^[0-9]+$/ { print $1; exit }' "$side" | tr -d '[:space:]'
+}
+
+file_bytes() {
+  local n
+  n="$("$STAT_CMD" -f %z "$1" 2>/dev/null || echo 0)"
+  n="${n//[[:space:]]/}"
+  printf '%s' "$n"
+}
+
 # brctl download, then poll until the file is a real local file. For a zip, zipinfo must succeed
 # too, so a placeholder that is no longer flagged dataless but is still unreadable keeps waiting.
+# A share zip that is already local and short of its sidecar size, or local and not a zip, is refused
+# on the next poll instead of sitting out the download timeout.
 wait_until_ready() {
   local src="$1" need_zip="$2"
   local timeout="${SKYLINE_DOWNLOAD_TIMEOUT:-300}"
   local interval="${SKYLINE_POLL_INTERVAL:-1}"
-  local start now ready=1
+  local start now ready=1 expected_bytes="" prev_size="" size=""
+  if [[ "$IS_SHARE" == 1 && "$need_zip" == 1 ]]; then
+    expected_bytes="$(sidecar_expected_bytes "$(sidecar_path "$src")")"
+  fi
   if [[ ! -f "$src" ]] || is_dataless "$src"; then
     ready=0
   elif [[ "$need_zip" == 1 ]] && ! "$ZIPINFO" -1 "$src" >/dev/null 2>&1; then
@@ -252,9 +290,19 @@ wait_until_ready() {
   while true; do
     if [[ -f "$src" ]] && ! is_dataless "$src"; then
       if [[ "$need_zip" == 1 ]]; then
+        size="$(file_bytes "$src")"
+        if [[ "$IS_SHARE" == 1 && -n "$expected_bytes" && "$size" != 0 && "$size" != "$expected_bytes" ]]; then
+          echo "REFUSING: $(basename "$src") is $size bytes, expected $expected_bytes; nothing changed." >&2
+          exit 1
+        fi
         if "$ZIPINFO" -1 "$src" >/dev/null 2>&1; then
           return 0
         fi
+        if [[ "$IS_SHARE" == 1 && "$size" != 0 && "$size" == "$prev_size" ]]; then
+          echo "REFUSING: $(basename "$src") is truncated or not a zip ($size bytes); nothing changed." >&2
+          exit 1
+        fi
+        prev_size="$size"
       elif [[ -s "$src" ]]; then
         return 0
       fi
@@ -496,6 +544,7 @@ fi
 
 TMP="$(mktemp -d)"
 trap cleanup EXIT
+[[ -e "$SRC" ]] || { echo "Not found: $SRC (is iCloud Drive synced?)" >&2; exit 1; }
 
 case "$SRC" in
   *.zip)
@@ -525,7 +574,8 @@ case "$SRC" in
     # Note (QA N2): if a future build ever ships a .framework (those contain symlinks), allowlist
     # paths under Skyline.app/Contents/Frameworks/*.framework/ only — refuse every other symlink.
     LISTING="$("$ZIPINFO" -l "$LOCAL")" || { echo "Not a readable zip: $SRC" >&2; exit 1; }
-    if "$ZIPINFO" -1 "$LOCAL" | grep -qE '(^/|(^|/)\.\.(/|$))'; then echo "REFUSING: unsafe path in $SRC" >&2; exit 1; fi
+    ZIP_NAMES="$("$ZIPINFO" -1 "$LOCAL" || true)"
+    if grep -qE '(^/|(^|/)\.\.(/|$))' <<< "$ZIP_NAMES"; then echo "REFUSING: unsafe path in $SRC" >&2; exit 1; fi
     if grep -qE '^l' <<<"$LISTING"; then echo "REFUSING: symlink entry in $SRC" >&2; exit 1; fi
     "$DITTO" -x -k "$LOCAL" "$TMP" || { echo "REFUSING: could not extract the update archive (ditto failed); nothing changed." >&2; exit 1; }
     NEW="$TMP/$APP_NAME.app" ;;
@@ -624,6 +674,7 @@ if ! mv "$STAGE" "$DEST"; then
   echo "Install failed; previous version restored." >&2
   exit 1
 fi
+SWAPPED=1
 MOVED_ASIDE=0
 trap - HUP INT TERM
 if [[ "$IS_SHARE" == 1 ]]; then

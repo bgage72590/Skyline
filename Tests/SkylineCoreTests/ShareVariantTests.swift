@@ -120,6 +120,29 @@ struct ShareVariantTests {
         #expect(radar.refusal(.init(windowVisible: true)) == nil)
         #expect(radar.refusal(.init(radarPlaying: true)) == .radarPlaying)
         #expect(strict.refusal(.init(dropdownOpen: true)) == .dropdownOpen)
+        let now = Date(timeIntervalSince1970: 1_000)
+        let open = MenuExtraGate.Snapshot(flag: true, openedAt: now, hotkeyPanelOpen: false)
+        #expect(MenuExtraGate.dropdownOpen(open, now: now))
+        #expect(strict.refusal(.init(dropdownOpen: MenuExtraGate.dropdownOpen(open, now: now))) == .dropdownOpen)
+        let stuck = MenuExtraGate.Snapshot(flag: true, openedAt: now.addingTimeInterval(-(MenuExtraGate.safetyTimeout + 1)), hotkeyPanelOpen: false)
+        #expect(!MenuExtraGate.dropdownOpen(stuck, now: now))
+        #expect(strict.refusal(.init(dropdownOpen: MenuExtraGate.dropdownOpen(stuck, now: now))) == nil)
+        let fresh = MenuExtraGate.Snapshot(flag: true, openedAt: now.addingTimeInterval(-(MenuExtraGate.safetyTimeout - 1)), hotkeyPanelOpen: false)
+        #expect(MenuExtraGate.dropdownOpen(fresh, now: now))
+        let hotkey = MenuExtraGate.Snapshot(flag: false, openedAt: nil, hotkeyPanelOpen: true)
+        #expect(MenuExtraGate.dropdownOpen(hotkey, now: now))
+        let unknown = MenuExtraGate.Snapshot(flag: true, openedAt: nil, hotkeyPanelOpen: false)
+        #expect(MenuExtraGate.dropdownOpen(unknown, now: now))
+        for event in [MenuExtraGate.PanelEvent.didResignKey, .willClose, .occluded, .disappeared] {
+            let cleared = MenuExtraGate.reduce(open, event, now: now.addingTimeInterval(1))
+            #expect(!cleared.flag)
+            #expect(cleared.openedAt == nil)
+            #expect(!MenuExtraGate.dropdownOpen(cleared, now: now.addingTimeInterval(1)))
+        }
+        let again = MenuExtraGate.reduce(stuck, .becameKey, now: now)
+        #expect(again.flag)
+        #expect(again.openedAt == now)
+        #expect(MenuExtraGate.dropdownOpen(again, now: now))
         #expect(strict.refusal(.init(updateInFlight: true)) == .inFlight)
         #expect(strict.refusal(.init(markerPresent: true)) == .inFlight)
         #expect(strict.refusal(.init(lockPresent: true)) == .inFlight)
@@ -202,6 +225,33 @@ struct ShareVariantTests {
         #expect(pinned.contains("open -a Skyline"))
         #expect(ShareInstallCommand.lockName == "skyline-share-install.lock")
         #expect(ShareInstallCommand.logPrefix == "skyline-share-update-")
+        for kind in [ShareInstallCommand.Kind.automatic, .manual, .atQuit, .preflight] {
+            let shell = ShareInstallCommand.make(
+                kind: kind, installer: "/i", zip: "/z", expectBuild: 2, newerThan: 1,
+                dest: "/d", home: "/h", tmpdir: "/t", resultLog: "/l/skyline-share-update-x.txt").shell
+            #expect(!shell.contains("open "))
+            #expect(!shell.contains("open -a"))
+        }
+        #expect(atQuit.installerArguments.contains("--no-relaunch"))
+        #expect(!manual.installerArguments.contains("--no-relaunch"))
+        #expect(!made.installerArguments.contains("--no-relaunch"))
+    }
+
+    @Test func shareLaunchDoesNotReadBrianUpdateLogs() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let app = try String(contentsOf: root.appendingPathComponent("Sources/Skyline/App/SkylineApp.swift"), encoding: .utf8)
+        let lines = app.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let calls = lines.indices.filter { lines[$0].contains("showUpdateResultIfNeeded()") }
+        #expect(calls.count == 1)
+        let idx = try #require(calls.first)
+        #expect(lines[idx - 1].trimmingCharacters(in: .whitespaces) == "#if !SKYLINE_SHARE")
+        #expect(lines[idx + 1].trimmingCharacters(in: .whitespaces) == "#endif")
+        #expect(app.contains("ShareManualUpdate.showResultIfNeeded()"))
+        #expect(UpdateScript.isFailureLogName("skyline-update-1.txt"))
+        #expect(!UpdateScript.isFailureLogName("skyline-share-update-1.txt"))
+        #expect(ShareInstallCommand.isShareFailureLogName("skyline-share-update-1.txt"))
+        #expect(!ShareInstallCommand.isShareFailureLogName("skyline-update-1.txt"))
     }
 
     @Test func attributionCopyIsPinned() throws {

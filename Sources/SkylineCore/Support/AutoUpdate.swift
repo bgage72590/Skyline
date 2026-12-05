@@ -71,6 +71,55 @@ public enum AutoUpdateDestination {
     }
 }
 
+/// The menu-extra dropdown flag. SwiftUI's `onDisappear` does not always run when the panel
+/// closes, so window events clear it and a stuck flag stops deferring installs after `safetyTimeout`.
+public enum MenuExtraGate {
+    public static let safetyTimeout: TimeInterval = 30
+
+    public struct Snapshot: Equatable, Sendable {
+        public var flag: Bool
+        public var openedAt: Date?
+        public var hotkeyPanelOpen: Bool
+
+        public init(flag: Bool, openedAt: Date?, hotkeyPanelOpen: Bool) {
+            self.flag = flag
+            self.openedAt = openedAt
+            self.hotkeyPanelOpen = hotkeyPanelOpen
+        }
+    }
+
+    public enum PanelEvent: Equatable, Sendable {
+        case appeared
+        case becameKey
+        case disappeared
+        case didResignKey
+        case willClose
+        case occluded
+    }
+
+    public static func reduce(_ snapshot: Snapshot, _ event: PanelEvent, now: Date) -> Snapshot {
+        var next = snapshot
+        switch event {
+        case .appeared, .becameKey:
+            next.flag = true
+            next.openedAt = now
+        case .disappeared, .didResignKey, .willClose, .occluded:
+            next.flag = false
+            next.openedAt = nil
+        }
+        return next
+    }
+
+    /// Hotkey-panel visibility is authoritative. A SwiftUI flag with no timestamp still counts as open.
+    /// A timestamp older than `safetyTimeout` does not, so a missed `onDisappear` cannot block updates.
+    public static func dropdownOpen(_ snapshot: Snapshot, now: Date) -> Bool {
+        if snapshot.hotkeyPanelOpen { return true }
+        guard snapshot.flag else { return false }
+        guard let openedAt = snapshot.openedAt else { return true }
+        return now.timeIntervalSince(openedAt) < safetyTimeout
+    }
+}
+
 /// When an automatic install may quit the app. B5's default is `noVisibleWindow`; `radarOnly` is the fallback.
 public struct AutoUpdateGate: Equatable, Sendable {
     public enum Policy: Equatable, Sendable {

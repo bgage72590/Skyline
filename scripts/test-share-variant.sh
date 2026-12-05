@@ -164,6 +164,7 @@ new_case() {
     SKYLINE_LOCK_DIR || true
   export SKYLINE_START_PROBE="$BASE/bin/probe-ok"
   export SKYLINE_TEST_SIGNING_SHA1="$NEO"
+  export SKYLINE_DOWNLOAD_TIMEOUT=2
 }
 
 sha_file() { sha256sum "$1" 2>/dev/null | awk '{print $1}' || shasum -a 256 "$1" | awk '{print $1}'; }
@@ -180,6 +181,16 @@ assert_no_name_kill() {
     fail "$1 logged -x Skyline"
   fi
   [[ ! -s "$CASE/pgrep.log" && ! -s "$CASE/pkill.log" ]] || fail "$1 invoked pgrep or pkill"
+}
+
+assert_open_count() {
+  local want="$1" n
+  n="$(grep -c . "$CASE/open.log" || true)"
+  [[ "$n" == "$want" ]] || { echo "open.log:" >&2; cat "$CASE/open.log" >&2; fail "$2 opened $n time(s), want $want"; }
+  if [[ "$want" != 0 ]]; then
+    grep -q -- '-a ' "$CASE/open.log" && fail "$2 used open -a"
+    grep -qxF "$DEST" "$CASE/open.log" || fail "$2 did not open $DEST by path"
+  fi
 }
 
 run_share() {
@@ -221,6 +232,7 @@ grep -q 'Signature OK' "$CASE/out.txt" || fail "good install signature"
 compgen -G "$CASE/Applications/.Skyline.app.previous.*" >/dev/null && fail "good install kept the backup"
 assert_no_name_kill "good install"
 assert_canaries "good install"
+assert_open_count 1 "good install"
 pass "good share install removes the backup after the health marker"
 
 # --- tampered sidecar, missing sidecar, downgrade, equal, mismatch, truncated, ad-hoc, M1 ---
@@ -306,6 +318,7 @@ run_share --expect-build 201 --newer-than 200 "$CASE/zip/Skyline.zip"
 [[ "$RC" != 0 ]] || fail "open fail rc=0"
 [[ "$(cat "$DEST/OLD")" == "old" ]] || fail "open fail did not restore"
 [[ -f "$HOME/Library/Caches/$SHARE_ID/update-bad-build" ]] || fail "open fail did not record the bad build"
+assert_open_count 2 "open failure"
 pass "open failure rolls back"
 
 new_case no-health
@@ -317,6 +330,7 @@ unset SKYLINE_TEST_HEALTH_PATH SKYLINE_TEST_HEALTH_BODY || true
 run_share --expect-build 201 --newer-than 200 "$CASE/zip/Skyline.zip"
 [[ "$RC" != 0 ]] || fail "missing health rc=0"
 [[ "$(cat "$DEST/OLD")" == "old" ]] || fail "missing health did not restore"
+assert_open_count 2 "missing health"
 pass "missing health marker rolls back"
 
 new_case probe-fail
@@ -328,6 +342,64 @@ run_share --expect-build 201 --newer-than 100 "$CASE/zip/Skyline.zip"
 [[ "$(cat "$HOME/Library/Caches/$SHARE_ID/update-bad-build" 2>/dev/null || true)" == "201" ]] || fail "probe fail bad build"
 [[ ! -s "$CASE/open.log" ]] || fail "probe fail opened"
 pass "probe failure leaves the destination unchanged"
+
+new_case probe-reopen
+make_zip "$SHARE_ID" 201 "$CASE/zip/Skyline.zip"
+mkdir -p "$DEST/Contents"
+write_plist "$SHARE_ID" 200 "$DEST/Contents/Info.plist"
+printf 'old\n' > "$DEST/OLD"
+export SKYLINE_START_PROBE="$BASE/bin/probe-fail"
+run_share --expect-build 201 --newer-than 200 "$CASE/zip/Skyline.zip"
+[[ "$RC" != 0 ]] || fail "probe reopen rc=0"
+[[ "$(cat "$DEST/OLD")" == "old" ]] || fail "probe reopen replaced the app"
+assert_open_count 1 "probe reopen"
+assert_no_name_kill "probe reopen"
+pass "pre-swap probe failure reopens the destination once by path"
+
+new_case probe-at-quit
+make_zip "$SHARE_ID" 201 "$CASE/zip/Skyline.zip"
+mkdir -p "$DEST/Contents"
+write_plist "$SHARE_ID" 200 "$DEST/Contents/Info.plist"
+printf 'old\n' > "$DEST/OLD"
+export SKYLINE_START_PROBE="$BASE/bin/probe-fail"
+run_share --no-relaunch --expect-build 201 --newer-than 200 "$CASE/zip/Skyline.zip"
+[[ "$RC" != 0 ]] || fail "at-quit probe rc=0"
+[[ "$(cat "$DEST/OLD")" == "old" ]] || fail "at-quit probe replaced the app"
+assert_open_count 0 "at-quit probe"
+pass "at-quit probe failure does not reopen"
+
+new_case brian-process
+make_zip "$SHARE_ID" 201 "$CASE/zip/Skyline.zip"
+mkdir -p "$DEST/Contents"
+write_plist "$SHARE_ID" 200 "$DEST/Contents/Info.plist"
+printf 'old\n' > "$DEST/OLD"
+export SKYLINE_TEST_PS_PID=4242
+export SKYLINE_TEST_PS_COMM="/Applications/Skyline.app/Contents/MacOS/Skyline"
+export SKYLINE_TEST_HEALTH_PATH="$HOME/Library/Caches/$SHARE_ID/update-health"
+export SKYLINE_TEST_HEALTH_BODY=$'build=201\nwrittenAt=9999999999'
+run_share --expect-build 201 --newer-than 200 "$CASE/zip/Skyline.zip"
+[[ "$RC" == 0 ]] || { cat "$CASE/out.txt" >&2; fail "brian process rc=$RC"; }
+grep -q -- 'pid=,comm=' "$CASE/ps.log" || fail "running check did not ask ps for the executable path"
+assert_no_name_kill "brian process"
+assert_open_count 1 "brian process"
+pass "a Brian Skyline process is not the share app"
+
+new_case short-zip
+printf 'short\n' > "$CASE/zip/Skyline.zip"
+printf 'abc\n999999\n' > "$CASE/zip/Skyline.sha256"
+mkdir -p "$DEST/Contents"
+write_plist "$SHARE_ID" 200 "$DEST/Contents/Info.plist"
+printf 'old\n' > "$DEST/OLD"
+export SKYLINE_DOWNLOAD_TIMEOUT=30
+start=$(date +%s)
+run_share --expect-build 201 --newer-than 200 "$CASE/zip/Skyline.zip"
+end=$(date +%s)
+[[ "$RC" != 0 ]] || fail "short zip rc=0"
+grep -q 'expected 999999' "$CASE/out.txt" || { cat "$CASE/out.txt" >&2; fail "short zip message"; }
+[[ "$(cat "$DEST/OLD")" == "old" ]] || fail "short zip replaced the app"
+assert_open_count 1 "short zip"
+[[ $((end - start)) -lt 10 ]] || fail "short zip waited out the download timeout ($((end - start))s)"
+pass "short zip is refused before the download timeout"
 
 new_case probe-timeout
 make_zip "$SHARE_ID" 201 "$CASE/zip/Skyline.zip"
@@ -493,6 +565,9 @@ for name in Skyline.zip Skyline.sha256 "Install Skyline.command" VERSION.txt HOW
   [[ -f "$feed/$name" ]] || fail "share publish missing $name"
 done
 [[ "$(tail -1 "$trace")" == "Skyline.version" ]] || fail "Skyline.version was not last"
+zip_bytes="$(wc -c < "$feed/Skyline.zip" | tr -d '[:space:]')"
+sha_line2="$(awk 'NR==2 { print $1; exit }' "$feed/Skyline.sha256")"
+[[ "$sha_line2" == "$zip_bytes" ]] || fail "sidecar size was $sha_line2, zip is $zip_bytes"
 [[ "$(sha_file "$pub/home/Library/Mobile Documents/com~apple~CloudDocs/Skyline/sync.json")" == "$before_sync" ]] || fail "share publish touched sibling sync"
 [[ "$(sha_file "$pub/home/Library/Mobile Documents/com~apple~CloudDocs/Skyline/accuracy.json")" == "$before_acc" ]] || fail "share publish touched sibling accuracy"
 grep -q 'Privacy & Security' "$feed/HOW-TO-INSTALL.txt" || fail "guide missing macOS 15 wording"

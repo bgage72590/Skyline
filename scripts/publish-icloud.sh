@@ -62,7 +62,10 @@ main() {
   [[ -d "$HOME/Library/Mobile Documents/com~apple~CloudDocs" ]] || { echo "    iCloud Drive not found; skipping"; exit 0; }
   BUILD="$(plist_print CFBundleVersion "$APP/Contents/Info.plist" | tr -d '[:space:]')"
   COMMIT="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
-  DIRTY="$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null | grep -q . && echo ' (uncommitted changes)' || true)"
+  # No `git | grep -q`: grep -q exits early and SIGPIPE fails the pipeline under pipefail.
+  local dirty_out=""
+  dirty_out="$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null || true)"
+  if [[ -n "$dirty_out" ]]; then DIRTY=' (uncommitted changes)'; else DIRTY=""; fi
   mkdir -p "$DIR"
   # Stale artifacts out (kept in a local backup).
   local stale B

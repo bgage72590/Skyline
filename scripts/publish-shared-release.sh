@@ -87,6 +87,9 @@ note "Skyline.zip"
 # shellcheck source=publish-icloud.sh
 source "$ROOT/scripts/publish-icloud.sh"
 write_sha256_file "$DEST/Skyline.zip" "$DEST/Skyline.sha256"
+# Second line is the zip's byte count. The installer refuses a short local zip instead of waiting out iCloud.
+bytes="$(wc -c < "$DEST/Skyline.zip" | tr -d '[:space:]')"
+printf '%s\n' "$bytes" >> "$DEST/Skyline.sha256"
 note "Skyline.sha256"
 
 BAKED="$(mktemp)"

@@ -86,8 +86,31 @@ final class WeatherStore {
     var focusedAlertID: String?
     /// True while the user drags a chart or radar scrubber (the living background pauses).
     var isScrubbing = false
-    /// Menu-bar dropdown (or hotkey panel content) is on screen. Read by the share auto-update gate.
+    /// Menu-bar dropdown is on screen. Read by the share auto-update gate.
+    /// Cleared from panel notifications as well as SwiftUI disappear, because `onDisappear` can stick.
     var menuExtraOpen = false
+    var menuExtraOpenedAt: Date?
+    @ObservationIgnored private var menuExtraTimeout: Task<Void, Never>?
+
+    func applyMenuExtra(_ event: MenuExtraGate.PanelEvent, now: Date = Date()) {
+        let next = MenuExtraGate.reduce(
+            .init(flag: menuExtraOpen, openedAt: menuExtraOpenedAt, hotkeyPanelOpen: false),
+            event, now: now)
+        menuExtraOpen = next.flag
+        menuExtraOpenedAt = next.openedAt
+        menuExtraTimeout?.cancel()
+        menuExtraTimeout = nil
+        guard menuExtraOpen, let openedAt = menuExtraOpenedAt else { return }
+        menuExtraTimeout = Task { @MainActor in
+            let delay = MenuExtraGate.safetyTimeout - Date().timeIntervalSince(openedAt)
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            guard !Task.isCancelled, menuExtraOpen, menuExtraOpenedAt == openedAt else { return }
+            menuExtraOpen = false
+            menuExtraOpenedAt = nil
+        }
+    }
     /// Bumped to ask the detail area to take keyboard focus (⌘⇧F); views move @FocusState on change.
     var focusContentRequest = 0
 

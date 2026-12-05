@@ -241,7 +241,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             GlobalHotkey.runTestIfRequested()
             GlobalHotkey.showDropdownIfRequested()
             SearchTypeTest.runIfRequested()
+            // Brian's updater logs. The share build must not read or delete them (AU9).
+            #if !SKYLINE_SHARE
             Updater.showUpdateResultIfNeeded()
+            #endif
             #if SKYLINE_SHARE
             ShareManualUpdate.showResultIfNeeded()
             ShareAutoUpdate.startAfterLaunch()
