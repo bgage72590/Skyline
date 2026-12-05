@@ -218,7 +218,14 @@ struct MenuBarContentView: View {
                         // SettingsLink is inert in the ⌃⌥W HotkeyPanel, so Settings opens the AppKit way (QA #3).
                         // Each item also closes the ⌃⌥W hotkey panel (QA build-41 F1).
                         Button("Settings…") { GlobalHotkey.closePanel(); AppExit.openSettings() }
-                        Button(updates.downloadingTitle ?? "Check for Updates…") { GlobalHotkey.closePanel(); Updater.checkForUpdates() }
+                        Button(updates.downloadingTitle ?? "Check for Updates…") {
+                            GlobalHotkey.closePanel()
+                            #if SKYLINE_SHARE
+                            ShareManualUpdate.check()
+                            #else
+                            Updater.checkForUpdates()
+                            #endif
+                        }
                             .disabled(updates.isPending)
                         Divider()
                         Button("Quit Skyline") { GlobalHotkey.closePanel(); AppExit.perform(.menuBarQuit) }
@@ -242,9 +249,17 @@ struct MenuBarContentView: View {
         .foregroundStyle(.white)
         .dropdownSurface(report: report)
         .environment(\.colorScheme, .dark)
-        .background(DropdownWindowConfigurator(cornerRadius: DropdownShape.radius,
-                                                onBecomeKey: { Task { await store.dropdownOpened() } }))
+        .background(DropdownWindowConfigurator(
+            cornerRadius: DropdownShape.radius,
+            onBecomeKey: {
+                store.applyMenuExtra(.becameKey)
+                Task { await store.dropdownOpened() }
+            },
+            onDismiss: { store.applyMenuExtra($0) },
+            onPanelProbe: { store.menuExtraPanelPresence = $0 }))
         .task { await store.dropdownOpened() }
+        .onAppear { store.applyMenuExtra(.appeared) }
+        .onDisappear { store.applyMenuExtra(.disappeared) }
     }
 
     static let amber = Color(red: 1.0, green: 0.76, blue: 0.24)

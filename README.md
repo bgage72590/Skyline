@@ -107,7 +107,7 @@ Tests/SkylineCoreTests/   XCTest with real fixture JSON captured from each API
 | Need | Source | Why |
 | --- | --- | --- |
 | Global forecast | **Open-Meteo** `/v1/forecast` with `models=best_match,gfs_hrrr,ecmwf_ifs025,gfs_seamless,icon_seamless` | Free, no key, one request returns several models side by side. |
-| US official forecast | **NWS api.weather.gov** `/points` → `/forecast` + `/forecast/hourly` | Forecaster-edited National Blend of Models, bias-corrected locally. Requires a User-Agent with a contact: `Skyline/1.0 (Brian.gage@gmail.com)` is sent only to api.weather.gov; every other host gets plain `Skyline/1.0` (`URLSessionHTTPClient.userAgent(for:)`). |
+| US official forecast | **NWS api.weather.gov** `/points` → `/forecast` + `/forecast/hourly` | Forecaster-edited National Blend of Models, bias-corrected locally. Requires a User-Agent with a contact: `Skyline/1.0 (Brian.gage@gmail.com)` is sent to api.weather.gov and api.met.no; every other host gets plain `Skyline/1.0` (`URLSessionHTTPClient.userAgent(for:)`). |
 | Alerts | NWS `/alerts/active?point=` | Authoritative US warnings/watches. |
 | Next-2-hours precip | Open-Meteo `minutely_15` | HRRR 15-minute data in the US. |
 | Air quality | Open-Meteo Air Quality (CAMS) | Free US AQI, PM2.5, ozone. |

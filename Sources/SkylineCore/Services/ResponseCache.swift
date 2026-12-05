@@ -27,7 +27,7 @@ public actor ResponseCache {
     public static func defaultDirectory() -> URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        return base.appendingPathComponent("com.briangage.Skyline/responses", isDirectory: true)
+        return SkylineIdentity.responsesDirectory(identity: SkylineIdentity.bundleID, base: base)
     }
 
     /// Deletes entries older than `maxAge` (default 14 days) so old "My Location" responses don't pile

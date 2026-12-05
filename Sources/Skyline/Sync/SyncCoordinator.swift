@@ -34,10 +34,10 @@ final class SyncCoordinator {
     @ObservationIgnored private var lastLegacyFingerprint: LegacyAccuracyFingerprint?
 
     static func iCloudFolder() -> URL? {
-        let docs = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs", isDirectory: true)
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let docs = home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs", isDirectory: true)
         guard FileManager.default.fileExists(atPath: docs.path) else { return nil }
-        return docs.appendingPathComponent("Skyline", isDirectory: true)
+        return ReleaseFeed.paths(identity: SkylineIdentity.bundleID, home: home)?.folder
     }
 
     /// Item 1: `env` comes from `SyncEnvironment.resolve` (real bundle only, or the isolated

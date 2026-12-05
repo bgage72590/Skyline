@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import SkylineCore
 
 /// Reaches the window hosting the dropdown (the MenuBarExtra panel or HotkeyPanel) with public AppKit
 /// only, to make it transparent and give it the dropdown's rounded shape (build 57, glass spec path B).
@@ -8,19 +9,52 @@ struct DropdownWindowConfigurator: NSViewRepresentable {
     /// Called each time the dropdown's window becomes key, i.e. every time it opens. The MenuBarExtra
     /// keeps its view alive between openings, so `.task` alone ran only on the first open (QA item 5).
     var onBecomeKey: (() -> Void)? = nil
+    /// Menu-extra panel closed, resigned key, or occluded. `onDisappear` does not always arrive.
+    /// Delivered only when the panel is not visible, or when it is closing.
+    var onDismiss: ((MenuExtraGate.PanelEvent) -> Void)? = nil
+    /// Receives a live read of this panel: visible, or hidden/gone.
+    /// The probe is stored on the weather store, so the function parameter is escaping.
+    var onPanelProbe: ((@escaping () -> MenuExtraGate.PanelPresence) -> Void)? = nil
 
-    func makeNSView(context: Context) -> ProbeView { ProbeView(cornerRadius: cornerRadius, onBecomeKey: onBecomeKey) }
-    func updateNSView(_ view: ProbeView, context: Context) { view.onBecomeKey = onBecomeKey }
+    func makeNSView(context: Context) -> ProbeView {
+        ProbeView(cornerRadius: cornerRadius, onBecomeKey: onBecomeKey, onDismiss: onDismiss, onPanelProbe: onPanelProbe)
+    }
+    func updateNSView(_ view: ProbeView, context: Context) {
+        view.onBecomeKey = onBecomeKey
+        view.onDismiss = onDismiss
+        view.onPanelProbe = onPanelProbe
+        view.publishPanelProbe()
+    }
 
     final class ProbeView: NSView {
         let cornerRadius: CGFloat
         var onBecomeKey: (() -> Void)?
-        private var keyObserver: NSObjectProtocol?
-        init(cornerRadius: CGFloat, onBecomeKey: (() -> Void)?) {
-            self.cornerRadius = cornerRadius; self.onBecomeKey = onBecomeKey; super.init(frame: .zero)
+        var onDismiss: ((MenuExtraGate.PanelEvent) -> Void)?
+        var onPanelProbe: ((@escaping () -> MenuExtraGate.PanelPresence) -> Void)?
+        private var observers: [NSObjectProtocol] = []
+        init(cornerRadius: CGFloat, onBecomeKey: (() -> Void)?, onDismiss: ((MenuExtraGate.PanelEvent) -> Void)?,
+             onPanelProbe: ((@escaping () -> MenuExtraGate.PanelPresence) -> Void)?) {
+            self.cornerRadius = cornerRadius
+            self.onBecomeKey = onBecomeKey
+            self.onDismiss = onDismiss
+            self.onPanelProbe = onPanelProbe
+            super.init(frame: .zero)
+        }
+
+        /// Visible only when the window is on screen and not occluded. A missing window is gone.
+        func panelPresence() -> MenuExtraGate.PanelPresence {
+            guard let window else { return .hidden }
+            let onScreen = window.isVisible && window.occlusionState.contains(.visible)
+            return onScreen ? .visible : .hidden
+        }
+
+        func publishPanelProbe() {
+            onPanelProbe?({ [weak self] in
+                self?.panelPresence() ?? .hidden
+            })
         }
         required init?(coder: NSCoder) { fatalError() }
-        deinit { if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) } }
+        deinit { observers.forEach { NotificationCenter.default.removeObserver($0) } }
 
         override func layout() {
             super.layout()
@@ -29,11 +63,39 @@ struct DropdownWindowConfigurator: NSViewRepresentable {
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            if let keyObserver { NotificationCenter.default.removeObserver(keyObserver); self.keyObserver = nil }
+            observers.forEach { NotificationCenter.default.removeObserver($0) }
+            observers = []
             guard let window else { return }
-            keyObserver = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window,
-                                                                 queue: .main) { [weak self] _ in
+            publishPanelProbe()
+            observers.append(NotificationCenter.default.addObserver(
+                forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.onBecomeKey?() }
+            })
+            let dismiss: [(Notification.Name, MenuExtraGate.PanelEvent)] = [
+                (NSWindow.didResignKeyNotification, .didResignKey),
+                (NSWindow.willCloseNotification, .willClose),
+                (NSWindow.didChangeOcclusionStateNotification, .occluded)
+            ]
+            for pair in dismiss {
+                let name = pair.0
+                let event = pair.1
+                observers.append(NotificationCenter.default.addObserver(
+                    forName: name, object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        // Closing is gone. Resign-key and occlusion clear only when the panel
+                        // is actually not visible; a visible panel stays deferred and re-arms.
+                        if event == .willClose {
+                            self.onDismiss?(.willClose)
+                            return
+                        }
+                        if self.panelPresence() == .visible {
+                            self.onBecomeKey?()
+                            return
+                        }
+                        self.onDismiss?(event)
+                    }
+                })
             }
             // Root cause of the square-ish corners: the panel is transparent already, but the dropdown
             // painted an opaque rectangle edge to edge, so the only rounding was the window server's small

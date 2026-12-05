@@ -82,9 +82,8 @@ public enum StormMotion {
         guard let header = lines.first?.lowercased() else { return [] }
         let cols = header.split(separator: ",").map(String.init)
         func idx(_ name: String) -> Int? { cols.firstIndex(of: name) }
-        guard let iRadar = idx("nexrad"), let iStorm = idx("storm_id"),
-              let iDBZ = idx("max_dbz"), let iDrct = idx("drct"), let iSknt = idx("sknt"),
-              let iValid = idx("valid") else { return [] }
+        guard idx("nexrad") != nil, idx("storm_id") != nil, idx("max_dbz") != nil,
+              idx("drct") != nil, idx("sknt") != nil, idx("valid") != nil else { return [] }
         // CSV from IEM has no lat/lon — GeoJSON is preferred. Skip CSV without geometry.
         return []
     }

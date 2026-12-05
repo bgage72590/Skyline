@@ -1,5 +1,8 @@
 .build/
+.build-shared/
 build/
+build-shared/
+codesign0
 .swiftpm/
 *.xcodeproj/
 xcuserdata/

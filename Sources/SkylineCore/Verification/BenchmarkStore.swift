@@ -1,7 +1,7 @@
 import Foundation
 
 /// Isolated, unsynced measurement store for Accuracy PR 1.
-/// Path: `Application Support/com.briangage.Skyline/verification/benchmark/`.
+/// Path: Application Support / SkylineIdentity / verification/benchmark/.
 /// Never writes to verified.jsonl, accuracy.json, or sync.json. Caps retention and total size.
 public actor BenchmarkStore {
     public static let retentionDays = 45.0
@@ -53,16 +53,20 @@ public actor BenchmarkStore {
         }
     }
 
-    public struct GlobalMeta: Codable, Sendable {
+    public struct GlobalMeta: Codable, Equatable, Sendable {
         var lastAWCBatchAt: Date?
         var knownStationIDs: [String] = []
         var requestCountWindowStart: Date?
         var requestCountInWindow: Int = 0
+        /// When the on-disk prune last rewrote rows. Optional so older builds ignore it.
+        var lastPruneAt: Date?
         init(lastAWCBatchAt: Date? = nil, knownStationIDs: [String] = [],
-             requestCountWindowStart: Date? = nil, requestCountInWindow: Int = 0) {
+             requestCountWindowStart: Date? = nil, requestCountInWindow: Int = 0,
+             lastPruneAt: Date? = nil) {
             self.lastAWCBatchAt = lastAWCBatchAt; self.knownStationIDs = knownStationIDs
             self.requestCountWindowStart = requestCountWindowStart
             self.requestCountInWindow = requestCountInWindow
+            self.lastPruneAt = lastPruneAt
         }
     }
 
@@ -102,7 +106,7 @@ public actor BenchmarkStore {
     public static func defaultDirectory() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        return base.appendingPathComponent("com.briangage.Skyline/verification/benchmark", isDirectory: true)
+        return SkylineIdentity.benchmarkDirectory(identity: SkylineIdentity.bundleID, base: base)
     }
 
     /// Parent of the classic verification directory → sibling `benchmark/`.
@@ -367,7 +371,7 @@ public actor BenchmarkStore {
         metPending = migrateMetPending(metPending)
         metPending = applyMetPendingCaps(metPending, now: t)
         if rewrite || metPending.count != before {
-            writeAll(metPending, to: "met-pending.jsonl")
+            _ = writeAllIfChanged(metPending, to: "met-pending.jsonl")
         }
     }
 
@@ -1084,7 +1088,8 @@ public actor BenchmarkStore {
     private var lastPruneAt: Date?
     /// Review fix: full rewrite of every file at most hourly (and at load), not on every append.
     private func pruneIfDue() {
-        if let last = lastPruneAt, now().timeIntervalSince(last) < 3600, totalByteSize() <= Self.maxTotalBytes { return }
+        let last = global.lastPruneAt ?? lastPruneAt
+        if let last, now().timeIntervalSince(last) < 3600, totalByteSize() <= Self.maxTotalBytes { return }
         prune()
     }
 
@@ -1093,8 +1098,9 @@ public actor BenchmarkStore {
     }
 
     private func prune() {
-        lastPruneAt = now()
-        let cutoff = now().addingTimeInterval(-Self.retentionDays * 86400)
+        let stamp = now()
+        lastPruneAt = stamp
+        let cutoff = stamp.addingTimeInterval(-Self.retentionDays * 86400)
         metars = capped(metars.filter { $0.time >= cutoff }, perCity: \.loc, time: \.time)
         dailyIssues = capped(dailyIssues.filter { $0.issued >= cutoff }, perCity: \.loc, time: \.issued)
         dailyObs = capped(dailyObs.filter { $0.localDay >= cutoff }, perCity: \.loc, time: \.localDay)
@@ -1103,11 +1109,12 @@ public actor BenchmarkStore {
         // DST daily-date compat: drop pre-ship skewed issue days (and their daily training rows).
         applyDSTDailyDateCompatScrub(rewriteTraining: true)
         pruneMetPendingIfNeeded(rewrite: true)
-        writeAll(metars, to: "metars.jsonl")
-        writeAll(dailyIssues, to: "daily-issues.jsonl")
-        writeAll(dailyObs, to: "daily-obs.jsonl")
-        writeAll(hourlyBench, to: "hourly.jsonl")
-        writeAll(metarVerified, to: "metar-verified.jsonl")
+        var didWrite = false
+        didWrite = writeAllIfChanged(metars, to: "metars.jsonl") || didWrite
+        didWrite = writeAllIfChanged(dailyIssues, to: "daily-issues.jsonl") || didWrite
+        didWrite = writeAllIfChanged(dailyObs, to: "daily-obs.jsonl") || didWrite
+        didWrite = writeAllIfChanged(hourlyBench, to: "hourly.jsonl") || didWrite
+        didWrite = writeAllIfChanged(metarVerified, to: "metar-verified.jsonl") || didWrite
         // Hard size ceiling, one pass per file (review fix: the old loop re-encoded and rewrote the whole
         // file once per distinct timestamp). Oldest rows go first, hourly pairs before METARs as before.
         var excess = totalByteSize() - Self.maxTotalBytes
@@ -1116,7 +1123,7 @@ public actor BenchmarkStore {
             let drop = min(hourlyBench.count, Int(Double(excess) / Double(size) * Double(hourlyBench.count)) + 1)
             hourlyBench.sort { $0.valid < $1.valid }
             hourlyBench.removeFirst(drop)
-            writeAll(hourlyBench, to: "hourly.jsonl")
+            didWrite = writeAllIfChanged(hourlyBench, to: "hourly.jsonl") || didWrite
             excess = totalByteSize() - Self.maxTotalBytes
         }
         if excess > 0, !metars.isEmpty {
@@ -1124,14 +1131,26 @@ public actor BenchmarkStore {
             let drop = min(metars.count, Int(Double(excess) / Double(size) * Double(metars.count)) + 1)
             metars.sort { $0.time < $1.time }
             metars.removeFirst(drop)
-            writeAll(metars, to: "metars.jsonl")
+            didWrite = writeAllIfChanged(metars, to: "metars.jsonl") || didWrite
+        }
+        let due: Bool
+        if let previous = global.lastPruneAt {
+            due = stamp.timeIntervalSince(previous) >= 3600
+        } else {
+            due = true
+        }
+        if due || didWrite {
+            global.lastPruneAt = stamp
+            _ = saveGlobalIfChanged()
         }
     }
 
     private func capped<T>(_ items: [T], perCity: (T) -> String, time: (T) -> Date) -> [T] {
         var out: [T] = []
         let groups = Dictionary(grouping: items, by: perCity)
-        for (_, rows) in groups {
+        // City order is part of the file bytes. Dictionary iteration is not stable across loads.
+        for key in groups.keys.sorted() {
+            let rows = groups[key] ?? []
             let sorted = rows.sorted { time($0) < time($1) }
             out.append(contentsOf: sorted.suffix(Self.maxRecordsPerCity))
         }
@@ -1226,12 +1245,13 @@ public actor BenchmarkStore {
         let groups = Dictionary(grouping: training.filter { $0.localDay >= cutoff }) {
             "\($0.loc)|\($0.target.rawValue)"
         }
-        for (_, rows) in groups {
+        for key in groups.keys.sorted() {
+            let rows = groups[key] ?? []
             let sorted = rows.sorted { $0.localDay < $1.localDay }
             kept.append(contentsOf: sorted.suffix(BiasCorrection.trainingCapPerCityTarget))
         }
         training = dedupeTraining(kept)
-        writeAll(training, to: "training.jsonl")
+        _ = writeAllIfChanged(training, to: "training.jsonl")
         // Hard 2 MB ceiling inside the 10 MB total — drop oldest across all cities in one pass.
         let excess = fileSize("training.jsonl") - BiasCorrection.trainingMaxBytes
         if excess > 0, !training.isEmpty {
@@ -1239,7 +1259,7 @@ public actor BenchmarkStore {
             let size = max(1, fileSize("training.jsonl"))
             let drop = min(training.count, Int(Double(excess) / Double(size) * Double(training.count)) + 1)
             training.removeFirst(drop)
-            writeAll(training, to: "training.jsonl")
+            _ = writeAllIfChanged(training, to: "training.jsonl")
         }
     }
 
@@ -1282,6 +1302,21 @@ public actor BenchmarkStore {
         try? lines(items).write(to: directory.appendingPathComponent(name), options: .atomic)
     }
 
+    /// Skip the write when the bytes already match, or the decoded rows already equal `items`.
+    /// Apple's JSONEncoder does not keep object key order, so a second load must not rewrite
+    /// identical rows just because the encoding bytes moved.
+    @discardableResult
+    private func writeAllIfChanged<T: Codable & Equatable>(_ items: [T], to name: String) -> Bool {
+        let data = lines(items)
+        let url = directory.appendingPathComponent(name)
+        if let existing = try? Data(contentsOf: url) {
+            if existing == data { return false }
+            if readAll(T.self, from: name) == items { return false }
+        }
+        try? data.write(to: url, options: .atomic)
+        return true
+    }
+
     private func saveMeta() {
         if let d = try? Self.encoder.encode(meta) {
             try? d.write(to: directory.appendingPathComponent("meta.json"), options: .atomic)
@@ -1289,9 +1324,19 @@ public actor BenchmarkStore {
     }
 
     private func saveGlobal() {
-        if let d = try? Self.encoder.encode(global) {
-            try? d.write(to: directory.appendingPathComponent("global.json"), options: .atomic)
+        _ = saveGlobalIfChanged()
+    }
+
+    @discardableResult
+    private func saveGlobalIfChanged() -> Bool {
+        guard let d = try? Self.encoder.encode(global) else { return false }
+        let url = directory.appendingPathComponent("global.json")
+        if let existing = try? Data(contentsOf: url) {
+            if existing == d { return false }
+            if (try? Self.decoder.decode(GlobalMeta.self, from: existing)) == global { return false }
         }
+        try? d.write(to: url, options: .atomic)
+        return true
     }
 
     private func saveMetCache() {

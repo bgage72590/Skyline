@@ -61,8 +61,8 @@ final class RadarImageCache {
 
     private init() {
         let config = URLSessionConfiguration.default
-        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("com.briangage.Skyline/radar-tiles", isDirectory: true)
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            .map { SkylineIdentity.radarTilesDirectory(identity: SkylineIdentity.bundleID, base: $0) }
         // Encoded PNGs: the disk cache does the real work; RAM only for the last few bursts (L8 / E1).
         urlCache = URLCache(memoryCapacity: 4 << 20, diskCapacity: 300 << 20, directory: dir)
         config.urlCache = urlCache
@@ -409,7 +409,7 @@ final class RadarImageCache {
                                                   precip: PrecipFlagStore, slot: Date) async -> Outcome {
         let field = await precip.fieldIfReady(slot: slot)
         let types = field?.typeTile(z: tile.z, x: tile.x, y: tile.y) ?? []
-        if let field, types.contains(where: { $0 >= 2 }) {
+        if field != nil, types.contains(where: { $0 >= 2 }) {
             let mask: [UInt8]? = if let maskTemplate {
                 await masks.mask(template: maskTemplate, tile: RadarQCMask.maskTile(for: tile).tile)
             } else { nil }

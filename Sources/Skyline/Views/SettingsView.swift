@@ -91,12 +91,16 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
+            #if SKYLINE_SHARE
+            ShareSyncSection()
+            #else
             SyncSection()
+            #endif
 
             PrivacyEnergySection()
 
             Section("Data sources") {
-                Text("Forecasts blend Open-Meteo models (best match, NOAA HRRR, ECMWF IFS, NOAA GFS, DWD ICON) with the official National Weather Service forecast in the US. Alerts from NWS. Radar from NOAA NEXRAD via Iowa Environmental Mesonet (US) and RainViewer (global). NOAA MRMS precipitation type (AWS Open Data / NCEP). Accuracy checks also use aviationweather.gov METARs and MET Norway Locationforecast (measurement only; they do not change the displayed forecast). All free, no API keys.")
+                Text(DataSourceCopy.settingsSentence)
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -282,6 +286,24 @@ enum LoginItem {
 
 /// Settings › Privacy & energy (L23): what Skyline keeps, a reset, and how much it's doing.
 /// Polish 1 and 2: where cities and settings sync, and updating from the build Mac's iCloud zip.
+#if SKYLINE_SHARE
+struct ShareSyncSection: View {
+    @State private var automatic = ShareAutoUpdate.isEnabled
+
+    var body: some View {
+        Section("This Mac") {
+            Text("Cities stay on this Mac. Updates come from iCloud Drive/Skyline-Releases, a releases-only folder. Nothing here reads or writes the Skyline sync or accuracy files.")
+                .font(.callout).foregroundStyle(.secondary)
+            Toggle("Install updates automatically", isOn: $automatic)
+                .onChange(of: automatic) { _, on in ShareAutoUpdate.setEnabled(on) }
+            Text(ShareAutoUpdate.statusLine)
+                .font(.caption).foregroundStyle(.secondary)
+            Button("Update Skyline…") { ShareManualUpdate.check() }
+        }
+    }
+}
+#endif
+
 struct SyncSection: View {
     @Environment(WeatherStore.self) private var store
 
@@ -326,7 +348,13 @@ struct SyncSectionBody: View {
             HStack {
                 Text("Build \(Updater.installedBuild)").font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Button(updates.downloadingTitle ?? "Update Skyline…") { Updater.checkForUpdates() }
+                Button(updates.downloadingTitle ?? "Update Skyline…") {
+                    #if SKYLINE_SHARE
+                    ShareManualUpdate.check()
+                    #else
+                    Updater.checkForUpdates()
+                    #endif
+                }
                     .disabled(updates.isPending)
             }
         }

@@ -35,6 +35,6 @@
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Skyline uses your location to show the weather, radar and severe-weather alerts where you are.</string>
 	<key>NSHumanReadableCopyright</key>
-	<string>© 2026 Brian Gage. Weather data: Open-Meteo (CC BY 4.0), NOAA/NWS, Iowa Environmental Mesonet, RainViewer.</string>
+	<string>© 2026 Brian Gage. Weather data: Open-Meteo (CC BY 4.0), NOAA/NWS, Iowa Environmental Mesonet, RainViewer. Weather data from MET Norway (CC BY 4.0).</string>
 </dict>
 </plist>

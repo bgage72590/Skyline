@@ -11,6 +11,11 @@ import SkylineCore
 @MainActor
 enum AppExit {
     static func perform(_ source: QuitPolicy.Source) {
+        #if SKYLINE_SHARE
+        if QuitPolicy.isUserInitiatedTermination(source), !ShareAutoUpdate.suppressAtQuit {
+            ShareAutoUpdate.beginAtQuitInstall()
+        }
+        #endif
         switch QuitPolicy.action(for: source) {
         case .terminate: NSApp.terminate(nil)
         case .closeWindow: closeWindows()

@@ -86,6 +86,49 @@ final class WeatherStore {
     var focusedAlertID: String?
     /// True while the user drags a chart or radar scrubber (the living background pauses).
     var isScrubbing = false
+    /// Menu-bar dropdown is on screen. Read by the share auto-update gate.
+    /// Cleared from panel notifications as well as SwiftUI disappear, because `onDisappear` can stick.
+    /// The timeout below clears it only when `menuExtraPanelPresence` says the panel is hidden or gone.
+    var menuExtraOpen = false
+    var menuExtraOpenedAt: Date?
+    /// Live menu-extra window. The dropdown view installs this; `.hidden` means not visible or gone.
+    @ObservationIgnored var menuExtraPanelPresence: () -> MenuExtraGate.PanelPresence = { .unknown }
+    @ObservationIgnored private var menuExtraTimeout: Task<Void, Never>?
+
+    func applyMenuExtra(_ event: MenuExtraGate.PanelEvent, now: Date = Date()) {
+        let next = MenuExtraGate.reduce(
+            .init(flag: menuExtraOpen, openedAt: menuExtraOpenedAt, hotkeyPanelOpen: false),
+            event, now: now)
+        menuExtraOpen = next.flag
+        menuExtraOpenedAt = next.openedAt
+        menuExtraTimeout?.cancel()
+        menuExtraTimeout = nil
+        guard menuExtraOpen, let openedAt = menuExtraOpenedAt else { return }
+        armMenuExtraWatch(openedAt: openedAt)
+    }
+
+    private func armMenuExtraWatch(openedAt: Date) {
+        menuExtraTimeout?.cancel()
+        menuExtraTimeout = Task { @MainActor in
+            let delay = MenuExtraGate.safetyTimeout - Date().timeIntervalSince(openedAt)
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            guard !Task.isCancelled, menuExtraOpen, menuExtraOpenedAt == openedAt else { return }
+            let panel = menuExtraPanelPresence()
+            switch MenuExtraGate.staleness(
+                .init(flag: true, openedAt: openedAt, hotkeyPanelOpen: false, panel: panel),
+                now: Date()) {
+            case .clear:
+                menuExtraOpen = false
+                menuExtraOpenedAt = nil
+            case .rearm:
+                let now = Date()
+                menuExtraOpenedAt = now
+                armMenuExtraWatch(openedAt: now)
+            }
+        }
+    }
     /// Bumped to ask the detail area to take keyboard focus (⌘⇧F); views move @FocusState on change.
     var focusContentRequest = 0
 

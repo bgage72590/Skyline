@@ -157,7 +157,7 @@ public actor ForecastVerifier {
     public static func defaultDirectory() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        return base.appendingPathComponent("com.briangage.Skyline/verification", isDirectory: true)
+        return SkylineIdentity.verificationDirectory(identity: SkylineIdentity.bundleID, base: base)
     }
 
     // MARK: Public API
