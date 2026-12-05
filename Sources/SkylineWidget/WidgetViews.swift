@@ -134,9 +134,17 @@ struct SkylineWidgetView: View {
             hourStrip(s, count: 6)
             Divider().overlay(.white.opacity(0.3))
             ForEach(Array(s.days(from: entry.date).enumerated()), id: \.offset) { _, d in
+                let label = DailyDateLabel.label(day: d.date, now: entry.date, timeZone: s.timeZone)
                 HStack {
-                    Text(s.dayLabel(d, now: entry.date) == "Today" ? "Today" : Self.weekday(d.date, s.timeZone))
-                        .frame(width: 48, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(label.weekdayTitle)
+                        Text(label.dateLine)
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.82))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
+                    .frame(width: 48, alignment: .leading)
                     Image(systemName: WeatherCondition(wmoCode: d.weatherCode).symbolName(isDay: true))
                         .symbolRenderingMode(.multicolor).frame(width: 24)
                         .accessibilityLabel(WinterDisplay.conditionLabel(weatherCode: d.weatherCode,
@@ -169,9 +177,25 @@ struct SkylineWidgetView: View {
                     Text(s.units.temperatureString(d.high)).frame(width: 40, alignment: .trailing)
                 }
                 .font(.callout.weight(.medium)).monospacedDigit()
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(spokenDaily(s, d, label))
             }
             Spacer(minLength: 0)
         }
+    }
+
+    /// Date, then the condition / precip / temperatures the row already spoke.
+    private func spokenDaily(_ s: WidgetSnapshot, _ d: WidgetSnapshot.Day, _ label: DailyDateLabel) -> String {
+        let condition = WinterDisplay.conditionLabel(weatherCode: d.weatherCode, winter: d.winterDisplay,
+                                                     analysed: d.winterAnalysed == true)
+            ?? WeatherCondition(wmoCode: d.weatherCode).description
+        var parts = [label.accessibility, condition]
+        if let caption = HourlyDisplay.dailyCaption(d, units: s.units) {
+            parts.append(caption.spoken(iceFromNow: d.iceFromNow == true))
+        }
+        parts.append(s.units.temperatureString(d.low))
+        parts.append(s.units.temperatureString(d.high))
+        return parts.joined(separator: ", ")
     }
 
     static func hourLabel(_ d: Date, _ tz: TimeZone) -> String {

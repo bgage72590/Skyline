@@ -506,14 +506,30 @@ struct MenuBarContentView: View {
     }
 
     private func daily(_ report: WeatherReport) -> some View {
+        func spoken(_ day: DailyForecast, _ label: DailyDateLabel) -> String {
+            var parts = [label.accessibility, day.condition.description]
+            if let pop = HourlyDisplay.popText(day), !pop.isEmpty { parts.append(pop) }
+            parts.append(store.units.temperatureString(day.low, withUnit: true))
+            parts.append(store.units.temperatureString(day.high, withUnit: true))
+            return parts.joined(separator: ", ")
+        }
         let days = Array(report.daily.prefix(5))
         let low = days.map(\.low).min() ?? 0
         let high = days.map(\.high).max() ?? 1
+        let now = Date()
         return VStack(spacing: 6) {
-            ForEach(Array(days.enumerated()), id: \.element.id) { offset, day in
+            ForEach(Array(days.enumerated()), id: \.element.id) { _, day in
+                let label = DailyDateLabel.label(day: day.date, now: now, timeZone: report.timeZone)
                 HStack(spacing: 8) {
-                    Text(offset == 0 ? "Today" : Fmt.weekday(day.date, report.timeZone))
-                        .frame(width: 46, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(label.weekdayTitle)
+                        Text(label.dateLine)
+                            .font(.caption2)
+                            .foregroundStyle(Glass.secondaryText)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
+                    .frame(width: 46, alignment: .leading)
                     WeatherSymbol(condition: day.condition, isDay: true, size: 14)
                         .frame(width: 22)
                     // Rain chance on the day's row, same rule as the hourly row.
@@ -530,6 +546,9 @@ struct MenuBarContentView: View {
                 }
                 .font(.callout.weight(.medium))
                 .monospacedDigit()
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(spoken(day, label))
+                .onAppear { DailyDateLog.line(timeZone: report.timeZone, now: now, label: label) }
             }
         }
     }
