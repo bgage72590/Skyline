@@ -255,7 +255,8 @@ struct MenuBarContentView: View {
                 store.applyMenuExtra(.becameKey)
                 Task { await store.dropdownOpened() }
             },
-            onDismiss: { store.applyMenuExtra($0) }))
+            onDismiss: { store.applyMenuExtra($0) },
+            onPanelProbe: { store.menuExtraPanelPresence = $0 }))
         .task { await store.dropdownOpened() }
         .onAppear { store.applyMenuExtra(.appeared) }
         .onDisappear { store.applyMenuExtra(.disappeared) }

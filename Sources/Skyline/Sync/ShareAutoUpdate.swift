@@ -340,7 +340,8 @@ enum ShareAutoUpdate {
             dropdownOpen: MenuExtraGate.dropdownOpen(
                 .init(flag: store?.menuExtraOpen == true,
                       openedAt: store?.menuExtraOpenedAt,
-                      hotkeyPanelOpen: GlobalHotkey.isPanelOpen),
+                      hotkeyPanelOpen: GlobalHotkey.isPanelOpen,
+                      panel: store?.menuExtraPanelPresence() ?? .unknown),
                 now: Date()),
             updateInFlight: UpdateActivity.shared.isPending,
             markerPresent: ShareFeedIO.markerPresent(),

@@ -380,6 +380,7 @@ export SKYLINE_TEST_HEALTH_BODY=$'build=201\nwrittenAt=9999999999'
 run_share --expect-build 201 --newer-than 200 "$CASE/zip/Skyline.zip"
 [[ "$RC" == 0 ]] || { cat "$CASE/out.txt" >&2; fail "brian process rc=$RC"; }
 grep -q -- 'pid=,comm=' "$CASE/ps.log" || fail "running check did not ask ps for the executable path"
+grep -q -- '-ww' "$CASE/ps.log" || fail "running check did not ask ps for a wide executable path"
 assert_no_name_kill "brian process"
 assert_open_count 1 "brian process"
 pass "a Brian Skyline process is not the share app"

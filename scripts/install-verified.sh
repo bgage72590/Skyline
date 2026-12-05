@@ -376,7 +376,8 @@ share_exe() {
 share_pids() {
   local ps_cmd="${SKYLINE_PS:-ps}" want line pid comm
   want="$(share_exe)"
-  "$ps_cmd" -axo pid=,comm= 2>/dev/null | while IFS= read -r line; do
+  # -ww: macOS truncates comm without it, so a long executable path would not compare equal.
+  "$ps_cmd" -ww -axo pid=,comm= 2>/dev/null | while IFS= read -r line; do
     line="${line#"${line%%[![:space:]]*}"}"
     [[ -n "$line" ]] || continue
     pid="${line%% *}"

@@ -72,20 +72,40 @@ public enum AutoUpdateDestination {
 }
 
 /// The menu-extra dropdown flag. SwiftUI's `onDisappear` does not always run when the panel
-/// closes, so window events clear it and a stuck flag stops deferring installs after `safetyTimeout`.
+/// closes, so window events clear it. The `safetyTimeout` may clear a stuck flag only when the
+/// panel is confirmed hidden or gone; a panel that is still visible keeps deferring the install.
 public enum MenuExtraGate {
     public static let safetyTimeout: TimeInterval = 30
+
+    /// What the menu-extra window is doing right now. `unknown` is not confirmation.
+    public enum PanelPresence: Equatable, Sendable {
+        /// `isVisible` and `occlusionState` contains `.visible`.
+        case visible
+        /// Not visible, occlusion lacks `.visible`, or the window is gone.
+        case hidden
+        case unknown
+    }
 
     public struct Snapshot: Equatable, Sendable {
         public var flag: Bool
         public var openedAt: Date?
         public var hotkeyPanelOpen: Bool
+        public var panel: PanelPresence
 
-        public init(flag: Bool, openedAt: Date?, hotkeyPanelOpen: Bool) {
+        public init(flag: Bool, openedAt: Date?, hotkeyPanelOpen: Bool, panel: PanelPresence = .unknown) {
             self.flag = flag
             self.openedAt = openedAt
             self.hotkeyPanelOpen = hotkeyPanelOpen
+            self.panel = panel
         }
+    }
+
+    /// What the staleness timer does with a flag that has reached `safetyTimeout`.
+    public enum Staleness: Equatable, Sendable {
+        /// Panel is visible, or visibility is unconfirmed. Keep the flag and look again.
+        case rearm
+        /// Panel is confirmed hidden or gone. The flag may be cleared.
+        case clear
     }
 
     public enum PanelEvent: Equatable, Sendable {
@@ -110,13 +130,22 @@ public enum MenuExtraGate {
         return next
     }
 
-    /// Hotkey-panel visibility is authoritative. A SwiftUI flag with no timestamp still counts as open.
-    /// A timestamp older than `safetyTimeout` does not, so a missed `onDisappear` cannot block updates.
-    public static func dropdownOpen(_ snapshot: Snapshot, now: Date) -> Bool {
+    /// Hotkey-panel visibility is authoritative. A confirmed-visible menu-extra panel stays open past
+    /// `safetyTimeout`. A confirmed-hidden panel does not defer, even if the flag is still set.
+    /// An unconfirmed flag is not cleared by age alone.
+    public static func dropdownOpen(_ snapshot: Snapshot, now _: Date) -> Bool {
         if snapshot.hotkeyPanelOpen { return true }
-        guard snapshot.flag else { return false }
-        guard let openedAt = snapshot.openedAt else { return true }
-        return now.timeIntervalSince(openedAt) < safetyTimeout
+        if snapshot.panel == .visible { return true }
+        if snapshot.panel == .hidden { return false }
+        // Unconfirmed visibility stays deferred at any age, including past `safetyTimeout`.
+        return snapshot.flag
+    }
+
+    /// Age alone never clears. Only a panel confirmed hidden or gone, after `safetyTimeout`, does.
+    public static func staleness(_ snapshot: Snapshot, now: Date) -> Staleness {
+        guard snapshot.flag, let openedAt = snapshot.openedAt else { return .clear }
+        guard now.timeIntervalSince(openedAt) >= safetyTimeout else { return .rearm }
+        return snapshot.panel == .hidden ? .clear : .rearm
     }
 }
 

@@ -10,26 +10,47 @@ struct DropdownWindowConfigurator: NSViewRepresentable {
     /// keeps its view alive between openings, so `.task` alone ran only on the first open (QA item 5).
     var onBecomeKey: (() -> Void)? = nil
     /// Menu-extra panel closed, resigned key, or occluded. `onDisappear` does not always arrive.
+    /// Delivered only when the panel is not visible, or when it is closing.
     var onDismiss: ((MenuExtraGate.PanelEvent) -> Void)? = nil
+    /// Receives a live read of this panel: visible, or hidden/gone.
+    var onPanelProbe: ((() -> MenuExtraGate.PanelPresence) -> Void)? = nil
 
     func makeNSView(context: Context) -> ProbeView {
-        ProbeView(cornerRadius: cornerRadius, onBecomeKey: onBecomeKey, onDismiss: onDismiss)
+        ProbeView(cornerRadius: cornerRadius, onBecomeKey: onBecomeKey, onDismiss: onDismiss, onPanelProbe: onPanelProbe)
     }
     func updateNSView(_ view: ProbeView, context: Context) {
         view.onBecomeKey = onBecomeKey
         view.onDismiss = onDismiss
+        view.onPanelProbe = onPanelProbe
+        view.publishPanelProbe()
     }
 
     final class ProbeView: NSView {
         let cornerRadius: CGFloat
         var onBecomeKey: (() -> Void)?
         var onDismiss: ((MenuExtraGate.PanelEvent) -> Void)?
+        var onPanelProbe: ((() -> MenuExtraGate.PanelPresence) -> Void)?
         private var observers: [NSObjectProtocol] = []
-        init(cornerRadius: CGFloat, onBecomeKey: (() -> Void)?, onDismiss: ((MenuExtraGate.PanelEvent) -> Void)?) {
+        init(cornerRadius: CGFloat, onBecomeKey: (() -> Void)?, onDismiss: ((MenuExtraGate.PanelEvent) -> Void)?,
+             onPanelProbe: ((() -> MenuExtraGate.PanelPresence) -> Void)?) {
             self.cornerRadius = cornerRadius
             self.onBecomeKey = onBecomeKey
             self.onDismiss = onDismiss
+            self.onPanelProbe = onPanelProbe
             super.init(frame: .zero)
+        }
+
+        /// Visible only when the window is on screen and not occluded. A missing window is gone.
+        func panelPresence() -> MenuExtraGate.PanelPresence {
+            guard let window else { return .hidden }
+            let onScreen = window.isVisible && window.occlusionState.contains(.visible)
+            return onScreen ? .visible : .hidden
+        }
+
+        func publishPanelProbe() {
+            onPanelProbe?({ [weak self] in
+                self?.panelPresence() ?? .hidden
+            })
         }
         required init?(coder: NSCoder) { fatalError() }
         deinit { observers.forEach { NotificationCenter.default.removeObserver($0) } }
@@ -44,6 +65,7 @@ struct DropdownWindowConfigurator: NSViewRepresentable {
             observers.forEach { NotificationCenter.default.removeObserver($0) }
             observers = []
             guard let window else { return }
+            publishPanelProbe()
             observers.append(NotificationCenter.default.addObserver(
                 forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.onBecomeKey?() }
@@ -57,13 +79,20 @@ struct DropdownWindowConfigurator: NSViewRepresentable {
                 let name = pair.0
                 let event = pair.1
                 observers.append(NotificationCenter.default.addObserver(
-                    forName: name, object: window, queue: .main) { [weak self] note in
+                    forName: name, object: window, queue: .main) { [weak self] _ in
                     MainActor.assumeIsolated {
-                        if event == .occluded {
-                            guard let panel = note.object as? NSWindow,
-                                  !panel.occlusionState.contains(.visible) else { return }
+                        guard let self else { return }
+                        // Closing is gone. Resign-key and occlusion clear only when the panel
+                        // is actually not visible; a visible panel stays deferred and re-arms.
+                        if event == .willClose {
+                            self.onDismiss?(.willClose)
+                            return
                         }
-                        self?.onDismiss?(event)
+                        if self.panelPresence() == .visible {
+                            self.onBecomeKey?()
+                            return
+                        }
+                        self.onDismiss?(event)
                     }
                 })
             }
