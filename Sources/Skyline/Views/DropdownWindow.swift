@@ -13,7 +13,8 @@ struct DropdownWindowConfigurator: NSViewRepresentable {
     /// Delivered only when the panel is not visible, or when it is closing.
     var onDismiss: ((MenuExtraGate.PanelEvent) -> Void)? = nil
     /// Receives a live read of this panel: visible, or hidden/gone.
-    var onPanelProbe: ((() -> MenuExtraGate.PanelPresence) -> Void)? = nil
+    /// The probe is stored on the weather store, so the function parameter is escaping.
+    var onPanelProbe: ((@escaping () -> MenuExtraGate.PanelPresence) -> Void)? = nil
 
     func makeNSView(context: Context) -> ProbeView {
         ProbeView(cornerRadius: cornerRadius, onBecomeKey: onBecomeKey, onDismiss: onDismiss, onPanelProbe: onPanelProbe)
@@ -29,10 +30,10 @@ struct DropdownWindowConfigurator: NSViewRepresentable {
         let cornerRadius: CGFloat
         var onBecomeKey: (() -> Void)?
         var onDismiss: ((MenuExtraGate.PanelEvent) -> Void)?
-        var onPanelProbe: ((() -> MenuExtraGate.PanelPresence) -> Void)?
+        var onPanelProbe: ((@escaping () -> MenuExtraGate.PanelPresence) -> Void)?
         private var observers: [NSObjectProtocol] = []
         init(cornerRadius: CGFloat, onBecomeKey: (() -> Void)?, onDismiss: ((MenuExtraGate.PanelEvent) -> Void)?,
-             onPanelProbe: ((() -> MenuExtraGate.PanelPresence) -> Void)?) {
+             onPanelProbe: ((@escaping () -> MenuExtraGate.PanelPresence) -> Void)?) {
             self.cornerRadius = cornerRadius
             self.onBecomeKey = onBecomeKey
             self.onDismiss = onDismiss
