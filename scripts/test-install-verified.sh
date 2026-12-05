@@ -130,11 +130,20 @@ if [[ "${SKYLINE_TEST_CODESIGN_REJECT_STAGE:-}" == 1 ]]; then
   done
 fi
 
+# Share post-swap check is `codesign --verify --strict` with no -R and no --deep.
+if [[ "$verify" == 1 && "$strict" == 1 && "$deep" != 1 && -z "$req" ]]; then
+  if [[ "${SKYLINE_TEST_POSTSWAP_FAIL:-}" == 1 ]]; then
+    echo "post-swap verify failed" >&2
+    exit 1
+  fi
+  exit 0
+fi
+
 if [[ "$strict" != 1 || "$deep" != 1 ]]; then
   echo "fake codesign: verification is not strict and deep" >&2
   exit 1
 fi
-if ! printf '%s\n' "$req" | grep -Eq '^identifier "com\.briangage\.Skyline" and certificate leaf = H"[0-9A-Fa-f]{40}"$'; then
+if ! printf '%s\n' "$req" | grep -Eq '^identifier "com\.briangage\.Skyline(\.share)?" and certificate leaf = H"[0-9A-Fa-f]{40}"$'; then
   echo "fake codesign: requirement is not the strict single-leaf form: $req" >&2
   exit 1
 fi
@@ -146,6 +155,32 @@ want_l="$(printf '%s' "$want" | tr 'A-F' 'a-f')"
 if [[ "$leaf_l" != "$want_l" ]]; then
   echo "code does not satisfy specified requirement" >&2
   exit 1
+fi
+# When the bundle has a real CFBundleIdentifier, it must match the requirement.
+# Text stand-ins used by the original cases do not parse and are left alone.
+target=""
+for arg in "$@"; do
+  case "$arg" in
+    -*) ;;
+    *) target="$arg" ;;
+  esac
+done
+if [[ -n "$target" && -f "$target/Contents/Info.plist" ]]; then
+  bundle_id="$(python3 - "$target/Contents/Info.plist" <<'PY' 2>/dev/null || true
+import plistlib, sys
+try:
+    with open(sys.argv[1], "rb") as handle:
+        data = plistlib.load(handle)
+except Exception:
+    sys.exit(0)
+print(data.get("CFBundleIdentifier", ""))
+PY
+)"
+  req_id="$(printf '%s\n' "$req" | sed -n 's/.*identifier "\([^"]*\)".*/\1/p')"
+  if [[ -n "$bundle_id" && -n "$req_id" && "$bundle_id" != "$req_id" ]]; then
+    echo "identifier $bundle_id does not match requirement" >&2
+    exit 1
+  fi
 fi
 exit 0
 EOF
@@ -217,6 +252,13 @@ EOF
 cat > "$FAKE/open" <<'EOF'
 #!/bin/bash
 echo "$*" >> "${SKYLINE_TEST_OPEN_LOG:-/tmp/skyline-test-open.log}"
+if [[ "${SKYLINE_TEST_OPEN_FAIL:-}" == 1 ]]; then
+  exit 1
+fi
+if [[ -n "${SKYLINE_TEST_HEALTH_PATH:-}" && -n "${SKYLINE_TEST_HEALTH_BODY:-}" ]]; then
+  mkdir -p "$(dirname "$SKYLINE_TEST_HEALTH_PATH")"
+  printf '%s\n' "$SKYLINE_TEST_HEALTH_BODY" > "$SKYLINE_TEST_HEALTH_PATH"
+fi
 exit 0
 EOF
 
@@ -863,5 +905,9 @@ grep -q 'strict=1 deep=1' "$CASE/codesign.log" || fail "other cert verify was no
 assert_no_leftovers
 assert_user_data "other cert"
 pass "other signing certificate is refused"
+
+if [[ -x "$ROOT/scripts/test-share-variant.sh" ]]; then
+  /bin/bash "$ROOT/scripts/test-share-variant.sh"
+fi
 
 echo "ALL PASS"

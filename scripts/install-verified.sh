@@ -21,7 +21,8 @@
 # Test hooks, unset in normal use: SKYLINE_INSTALL_DEST, SKYLINE_LOCK_DIR, SKYLINE_DITTO,
 # SKYLINE_CODESIGN, SKYLINE_ZIPINFO, SKYLINE_BRCTL, SKYLINE_STAT, SKYLINE_SHASUM, SKYLINE_OSASCRIPT,
 # SKYLINE_PGREP, SKYLINE_PKILL, SKYLINE_OPEN, SKYLINE_DOWNLOAD_TIMEOUT, SKYLINE_POLL_INTERVAL,
-# SKYLINE_QUIT_TIMEOUT, SKYLINE_QUIT_POLLS, SKYLINE_QUIT_POLL_INTERVAL.
+# SKYLINE_QUIT_TIMEOUT, SKYLINE_QUIT_POLLS, SKYLINE_QUIT_POLL_INTERVAL, SKYLINE_PS,
+# SKYLINE_START_PROBE, SKYLINE_PROBE_TIMEOUT, SKYLINE_HEALTH_TIMEOUT, SKYLINE_PLISTBUDDY.
 set -euo pipefail
 
 APP_NAME="Skyline"
@@ -37,6 +38,19 @@ CERT_SHA1_NEO="54F905943CCCFD406F9E8CE0089B192DCA6B7F30"
 ALLOWED_CERT_SHA1S="$CERT_SHA1_M1 $CERT_SHA1_NEO"
 DEST="${SKYLINE_INSTALL_DEST:-/Applications/$APP_NAME.app}"
 DEFAULT_ZIP="$HOME/Library/Mobile Documents/com~apple~CloudDocs/$APP_NAME/$APP_NAME.zip"
+# Share builds are a baked copy of this file (scripts/bake-share-installer.sh). The default
+# id keeps today's quit, lock, sidecar, and backup behavior. The share id never matches
+# a process by name.
+SHARE_BUNDLE_ID="com.briangage.Skyline.share"
+IS_SHARE=0
+if [[ "$BUNDLE_ID" == "$SHARE_BUNDLE_ID" ]]; then
+  IS_SHARE=1
+fi
+if [[ "$IS_SHARE" == 1 ]]; then
+  LOCK_BASENAME="skyline-share-install.lock"
+else
+  LOCK_BASENAME="skyline-install.lock"
+fi
 
 DITTO="${SKYLINE_DITTO:-/usr/bin/ditto}"
 CODESIGN="${SKYLINE_CODESIGN:-/usr/bin/codesign}"
@@ -58,7 +72,10 @@ else
 fi
 
 VERIFY_ONLY=0
+PREFLIGHT=0
+NO_RELAUNCH=0
 NEWER_THAN=""
+EXPECT_BUILD=""
 TMP=""
 MATCHED_REQUIREMENT=""
 STAGE_PARENT=""
@@ -66,18 +83,61 @@ BACKUP=""
 MOVED_ASIDE=0
 LOCK=""
 LOCK_HELD=0
+SWAP_AT=""
 
-if [[ "${1:-}" == "--verify-only" ]]; then VERIFY_ONLY=1; shift; fi
-if [[ "${1:-}" == "--newer-than" ]]; then NEWER_THAN="${2:-}"; shift 2; fi
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --verify-only) VERIFY_ONLY=1; shift ;;
+    --preflight) PREFLIGHT=1; shift ;;
+    --no-relaunch) NO_RELAUNCH=1; shift ;;
+    --newer-than) NEWER_THAN="${2:-}"; shift 2 ;;
+    --expect-build) EXPECT_BUILD="${2:-}"; shift 2 ;;
+    *) break ;;
+  esac
+done
 SRC="${1:-$DEFAULT_ZIP}"
 [[ -e "$SRC" ]] || { echo "Not found: $SRC (is iCloud Drive synced?)" >&2; exit 1; }
+
+plist_get() {
+  local key="$1" file="$2" value=""
+  if [[ ! -f "$file" ]]; then
+    return 0
+  fi
+  if [[ -n "${SKYLINE_PLISTBUDDY:-}" ]]; then
+    value="$("$SKYLINE_PLISTBUDDY" -c "Print :$key" "$file" 2>/dev/null || true)"
+  elif [[ -x /usr/libexec/PlistBuddy ]]; then
+    value="$(/usr/libexec/PlistBuddy -c "Print :$key" "$file" 2>/dev/null || true)"
+  else
+    value="$(python3 - "$key" "$file" <<'PY' 2>/dev/null || true
+import plistlib, sys
+key, path = sys.argv[1], sys.argv[2]
+with open(path, "rb") as handle:
+    data = plistlib.load(handle)
+val = data.get(key, "")
+if isinstance(val, bytes):
+    val = val.decode()
+print(val)
+PY
+)"
+  fi
+  printf '%s' "$value" | tr -d '[:space:]'
+}
+
+# Share only, and before any lock, quit, stage, or rename. A Brian-id app at DEST is left untouched.
+if [[ "$IS_SHARE" == 1 && "$VERIFY_ONLY" -eq 0 && -d "$DEST" ]]; then
+  existing_id="$(plist_get CFBundleIdentifier "$DEST/Contents/Info.plist")"
+  if [[ "$existing_id" != "$BUNDLE_ID" ]]; then
+    echo "REFUSING: $DEST is not $BUNDLE_ID; nothing changed." >&2
+    exit 1
+  fi
+fi
 
 # Atomic mkdir lock. macOS has no flock. The directory itself is the lock; the pid file is for
 # stale recovery after a crash. A second live run exits before it creates a temp dir or a stage.
 acquire_lock() {
-  LOCK="${SKYLINE_LOCK_DIR:-${TMPDIR:-/tmp}/skyline-install.lock}"
+  LOCK="${SKYLINE_LOCK_DIR:-${TMPDIR:-/tmp}/$LOCK_BASENAME}"
   case "$LOCK" in
-    */skyline-install.lock) ;;
+    */skyline-install.lock|*/skyline-share-install.lock) ;;
     *) echo "Refusing to lock $LOCK; nothing changed." >&2; exit 4 ;;
   esac
   local attempt=0
@@ -120,7 +180,7 @@ release_lock() {
 # Stale-lock recovery can theoretically hand the directory to a newer run. Re-read the pid before
 # quitting the app or swapping it out, and leave this run's files for the trap if we no longer own it.
 assert_lock_held() {
-  [[ "$VERIFY_ONLY" -eq 1 ]] && return 0
+  [[ "$VERIFY_ONLY" -eq 1 || "$PREFLIGHT" -eq 1 ]] && return 0
   local pid=""
   pid="$(cat "$LOCK/pid" 2>/dev/null || true)"
   if [[ "$pid" != "$$" ]]; then
@@ -260,7 +320,141 @@ verify_signed_bundle() {
   return 1
 }
 
+share_exe() {
+  printf '%s\n' "$DEST/Contents/MacOS/$APP_NAME"
+}
+
+# Exact executable path. Never matches by process name.
+share_pids() {
+  local ps_cmd="${SKYLINE_PS:-ps}" want line pid comm
+  want="$(share_exe)"
+  "$ps_cmd" -axo pid=,comm= 2>/dev/null | while IFS= read -r line; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -n "$line" ]] || continue
+    pid="${line%% *}"
+    comm="${line#"$pid"}"
+    comm="${comm#"${comm%%[![:space:]]*}"}"
+    if [[ "$comm" == "$want" ]]; then
+      printf '%s\n' "$pid"
+    fi
+  done
+}
+
+quit_share_by_path() {
+  local pids timeout polls interval opid ticks limit i pid
+  pids="$(share_pids || true)"
+  [[ -n "$pids" ]] || return 0
+  timeout="${SKYLINE_QUIT_TIMEOUT:-10}"
+  polls="${SKYLINE_QUIT_POLLS:-20}"
+  interval="${SKYLINE_QUIT_POLL_INTERVAL:-0.25}"
+  "$OSASCRIPT" -e "with timeout of ${timeout} seconds" \
+      -e "tell application id \"$BUNDLE_ID\" to quit" \
+      -e "end timeout" >/dev/null 2>&1 &
+  opid=$!
+  ticks=0
+  limit=$((timeout * 10))
+  while kill -0 "$opid" 2>/dev/null; do
+    if (( ticks >= limit )); then
+      break
+    fi
+    sleep 0.1
+    ticks=$((ticks + 1))
+  done
+  if kill -0 "$opid" 2>/dev/null; then
+    kill -TERM "$opid" 2>/dev/null || true
+    sleep 0.2
+  fi
+  if kill -0 "$opid" 2>/dev/null; then
+    kill -KILL "$opid" 2>/dev/null || true
+  fi
+  i=0
+  while (( i < polls )); do
+    pids="$(share_pids || true)"
+    [[ -z "$pids" ]] && return 0
+    sleep "$interval"
+    i=$((i + 1))
+  done
+  for pid in $pids; do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+}
+
+record_bad_build() {
+  local build="${1:-}" dir
+  [[ "$IS_SHARE" == 1 && -n "$build" ]] || return 0
+  dir="$HOME/Library/Caches/$BUNDLE_ID"
+  mkdir -p "$dir"
+  printf '%s\n' "$build" > "$dir/update-bad-build"
+}
+
+probe_share_stage() {
+  local stage="$1" bin pid ticks limit timeout
+  bin="$stage/Contents/MacOS/$APP_NAME"
+  timeout="${SKYLINE_PROBE_TIMEOUT:-20}"
+  if [[ -n "${SKYLINE_START_PROBE:-}" ]]; then
+    "$SKYLINE_START_PROBE" "$bin" >/dev/null 2>&1 &
+  else
+    env -i PATH="/usr/bin:/bin:/usr/sbin:/sbin" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" \
+      "$bin" -SkylineStartProbe >/dev/null 2>&1 &
+  fi
+  pid=$!
+  ticks=0
+  limit=$((timeout * 10))
+  while kill -0 "$pid" 2>/dev/null; do
+    if (( ticks >= limit )); then
+      kill -TERM "$pid" 2>/dev/null || true
+      sleep 0.2
+      kill -KILL "$pid" 2>/dev/null || true
+      return 1
+    fi
+    sleep 0.1
+    ticks=$((ticks + 1))
+  done
+  wait "$pid"
+}
+
+wait_for_health() {
+  local want="$1" swapped="$2" timeout start now marker build written
+  marker="$HOME/Library/Caches/$BUNDLE_ID/update-health"
+  timeout="${SKYLINE_HEALTH_TIMEOUT:-90}"
+  start="$(date +%s)"
+  while true; do
+    if [[ -f "$marker" ]]; then
+      build="$(awk -F= '/^build=/{print $2; exit}' "$marker" | tr -d '[:space:]')"
+      written="$(awk -F= '/^writtenAt=/{print $2; exit}' "$marker" | tr -d '[:space:]')"
+      if [[ "$build" == "$want" ]] && awk -v w="$written" -v s="$swapped" 'BEGIN{exit !(w+0 >= s+0)}'; then
+        return 0
+      fi
+    fi
+    now="$(date +%s)"
+    if (( now - start >= timeout )); then
+      return 1
+    fi
+    sleep "${SKYLINE_POLL_INTERVAL:-1}"
+  done
+}
+
+share_rollback() {
+  local why="$1"
+  echo "Install failed ($why); previous version restored." >&2
+  quit_share_by_path || true
+  if [[ -n "$BACKUP" && -e "$BACKUP" ]]; then
+    rm -rf "$DEST"
+    mv "$BACKUP" "$DEST"
+    BACKUP=""
+  fi
+  MOVED_ASIDE=0
+  record_bad_build "${EXPECT_BUILD:-}"
+  if [[ "$NO_RELAUNCH" != 1 && -d "$DEST" ]]; then
+    "$OPEN_CMD" "$DEST" || true
+  fi
+}
+
 quit_running_skyline() {
+  if [[ "$IS_SHARE" == 1 ]]; then
+    quit_share_by_path
+    return 0
+  fi
   "$PGREP" -x "$APP_NAME" >/dev/null 2>&1 || return 0
   local timeout="${SKYLINE_QUIT_TIMEOUT:-10}"
   local polls="${SKYLINE_QUIT_POLLS:-20}"
@@ -296,7 +490,7 @@ quit_running_skyline() {
   "$PKILL" -x "$APP_NAME" 2>/dev/null || true
 }
 
-if [[ "$VERIFY_ONLY" -eq 0 ]]; then
+if [[ "$VERIFY_ONLY" -eq 0 && "$PREFLIGHT" -eq 0 ]]; then
   acquire_lock
 fi
 
@@ -309,6 +503,9 @@ case "$SRC" in
     SIDECAR="$(sidecar_path "$SRC")"
     if [[ -n "$SIDECAR" ]]; then
       wait_until_ready "$SIDECAR" 0
+    elif [[ "$IS_SHARE" == 1 ]]; then
+      echo "REFUSING: Skyline.sha256 is missing; nothing changed." >&2
+      exit 1
     else
       echo "No Skyline.sha256 next to the zip; skipping the SHA-256 check (signature still verified)."
     fi
@@ -351,17 +548,35 @@ if ! verify_signed_bundle "$NEW"; then
   exit 1
 fi
 echo "Signature OK: $MATCHED_REQUIREMENT"
+if [[ -n "$EXPECT_BUILD" ]]; then
+  INNER_BUILD="$(plist_get CFBundleVersion "$NEW/Contents/Info.plist")"
+  if [[ "$INNER_BUILD" != "$EXPECT_BUILD" ]]; then
+    echo "REFUSING: inner build ${INNER_BUILD:-missing} does not match expected $EXPECT_BUILD; nothing changed." >&2
+    exit 1
+  fi
+fi
 assert_lock_held
 [[ $VERIFY_ONLY -eq 1 ]] && exit 0
 if [[ -n "$NEWER_THAN" ]]; then
-  NEW_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$NEW/Contents/Info.plist" 2>/dev/null || echo 0)"
+  NEW_BUILD="$(${SKYLINE_PLISTBUDDY:-/usr/libexec/PlistBuddy} -c 'Print :CFBundleVersion' "$NEW/Contents/Info.plist" 2>/dev/null || echo 0)"
   if ! [[ "$NEW_BUILD" =~ ^[0-9]+$ ]] || (( NEW_BUILD <= NEWER_THAN )); then
     echo "Not newer: build $NEW_BUILD vs installed $NEWER_THAN; nothing changed." >&2
     exit 3
   fi
 fi
+if [[ "$PREFLIGHT" -eq 1 ]]; then
+  echo "Preflight OK"
+  exit 0
+fi
 
-quit_running_skyline
+if [[ "$IS_SHARE" == 1 && "$NO_RELAUNCH" == 1 ]]; then
+  if [[ -n "$(share_pids || true)" ]]; then
+    echo "REFUSING: Skyline is running again; nothing changed." >&2
+    exit 1
+  fi
+else
+  quit_running_skyline
+fi
 
 # Stage next to the destination (same volume, so the swap is two renames), verify the staged copy,
 # then swap. The directory name is unique to this run. The old app is kept until the new one is in
@@ -380,10 +595,19 @@ fi
 if [[ -x /usr/bin/xattr ]]; then
   /usr/bin/xattr -dr com.apple.quarantine "$STAGE" 2>/dev/null || true
 fi
+if [[ "$IS_SHARE" == 1 ]]; then
+  if ! probe_share_stage "$STAGE"; then
+    record_bad_build "${EXPECT_BUILD:-}"
+    echo "REFUSING: start probe failed; nothing changed." >&2
+    exit 1
+  fi
+  rm -f "$HOME/Library/Caches/$BUNDLE_ID/update-health" 2>/dev/null || true
+fi
 assert_lock_held
 # Ignore HUP/INT/TERM across the two renames. A signal while bash is waiting on `mv`
 # runs the exit trap before the next line; if MOVED_ASIDE is still 0 the old app is
 # left only in the hidden backup. `mv` inherits the ignore, so the rename finishes.
+SWAP_AT="$(date +%s)"
 trap '' HUP INT TERM
 if [[ -e "$DEST" ]]; then
   BACKUP="$stage_root/.$APP_NAME.app.previous.$$.$RANDOM"
@@ -402,9 +626,34 @@ if ! mv "$STAGE" "$DEST"; then
 fi
 MOVED_ASIDE=0
 trap - HUP INT TERM
-if [[ -n "$BACKUP" && -e "$BACKUP" ]]; then
-  rm -rf "$BACKUP"
-  BACKUP=""
+if [[ "$IS_SHARE" == 1 ]]; then
+  if ! "$CODESIGN" --verify --strict "$DEST"; then
+    share_rollback "post-swap signature check failed"
+    exit 1
+  fi
+  INSTALLED_BUILD="$(plist_get CFBundleVersion "$DEST/Contents/Info.plist")"
+  if [[ "$NO_RELAUNCH" == 1 ]]; then
+    echo "Installed $DEST (signature verified; backup kept until the next healthy launch)"
+    exit 0
+  fi
+  if ! "$OPEN_CMD" "$DEST"; then
+    share_rollback "open failed"
+    exit 1
+  fi
+  if ! wait_for_health "$INSTALLED_BUILD" "$SWAP_AT"; then
+    share_rollback "health marker missing"
+    exit 1
+  fi
+  if [[ -n "$BACKUP" && -e "$BACKUP" ]]; then
+    rm -rf "$BACKUP"
+    BACKUP=""
+  fi
+  echo "Installed $DEST (signature verified)"
+else
+  if [[ -n "$BACKUP" && -e "$BACKUP" ]]; then
+    rm -rf "$BACKUP"
+    BACKUP=""
+  fi
+  "$OPEN_CMD" "$DEST" || true
+  echo "Installed $DEST (signature verified)"
 fi
-"$OPEN_CMD" "$DEST" || true
-echo "Installed $DEST (signature verified)"

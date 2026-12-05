@@ -1,0 +1,15 @@
+Skyline — personal copy
+
+1. Brian shares the Skyline-Releases folder view-only. Accept it and confirm it appears as iCloud Drive/Skyline-Releases (that exact name, at the top level of iCloud Drive). If it lands somewhere else, rename or move it so that is the name and the place.
+
+2. First install: double-click Install Skyline.command. On macOS 15 and later the Control-click → Open bypass is gone. If macOS says it can't verify the file or blocks it: open System Settings → Privacy & Security, scroll to the message about Install Skyline.command, click Open Anyway, then confirm. If no block appears, it simply runs. The installer verifies Brian's local signing certificate and installs to /Applications, or to ~/Applications if you aren't an administrator.
+
+3. First launch: allow Location for "My Location", or the app starts on New York and you can add cities. Accuracy learning starts empty. Cities stay on this Mac.
+
+4. Updates are automatic: a check at launch and every few hours, installed when Skyline isn't on screen, or when you quit. Keep the Skyline-Releases folder in place. Settings has a toggle. Skyline → Update Skyline… is the manual fallback.
+
+5. If Skyline won't open or has disappeared, run Install Skyline.command again, then tell Brian. An update that starts but crashes before the first healthy launch is recovered the same way after Brian publishes a fix: run Install Skyline.command again.
+
+6. Radar playback may use several hundred MB, roughly 500–900 MB at high zoom. Closing the radar or the window drops that memory. There is no cap on zoom or playback.
+
+7. This is a personal, non-commercial copy. Open-Meteo and RainViewer terms still apply.

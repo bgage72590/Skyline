@@ -7,7 +7,9 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
     public static let version = 1
     public static let fileName = "widget-snapshot.json"
     /// Under the real home directory (the widget's sandbox has a read-only exception for exactly this).
-    public static let relativeDirectory = "Library/Application Support/com.briangage.Skyline/Widget"
+    public static var relativeDirectory: String {
+        SkylineIdentity.widgetRelativeDirectory(identity: SkylineIdentity.bundleID)
+    }
 
     public struct Hour: Codable, Equatable, Sendable {
         public var time: Date

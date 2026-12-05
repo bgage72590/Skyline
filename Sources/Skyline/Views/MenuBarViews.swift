@@ -218,7 +218,14 @@ struct MenuBarContentView: View {
                         // SettingsLink is inert in the ⌃⌥W HotkeyPanel, so Settings opens the AppKit way (QA #3).
                         // Each item also closes the ⌃⌥W hotkey panel (QA build-41 F1).
                         Button("Settings…") { GlobalHotkey.closePanel(); AppExit.openSettings() }
-                        Button(updates.downloadingTitle ?? "Check for Updates…") { GlobalHotkey.closePanel(); Updater.checkForUpdates() }
+                        Button(updates.downloadingTitle ?? "Check for Updates…") {
+                            GlobalHotkey.closePanel()
+                            #if SKYLINE_SHARE
+                            ShareManualUpdate.check()
+                            #else
+                            Updater.checkForUpdates()
+                            #endif
+                        }
                             .disabled(updates.isPending)
                         Divider()
                         Button("Quit Skyline") { GlobalHotkey.closePanel(); AppExit.perform(.menuBarQuit) }
@@ -245,6 +252,8 @@ struct MenuBarContentView: View {
         .background(DropdownWindowConfigurator(cornerRadius: DropdownShape.radius,
                                                 onBecomeKey: { Task { await store.dropdownOpened() } }))
         .task { await store.dropdownOpened() }
+        .onAppear { store.menuExtraOpen = true }
+        .onDisappear { store.menuExtraOpen = false }
     }
 
     static let amber = Color(red: 1.0, green: 0.76, blue: 0.24)

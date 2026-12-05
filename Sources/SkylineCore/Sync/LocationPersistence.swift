@@ -3,7 +3,7 @@ import Foundation
 /// Item 1 (saved cities wiped by new builds): where sync may run and with which files, the explicit
 /// delete log, the launch reconcile and the one-time recovery. Pure or file-only, so it's testable here.
 public enum LocationPersistence {
-    public static let bundleID = "com.briangage.Skyline"
+    public static var bundleID: String { SkylineIdentity.bundleID }
 
     /// Local cities first (their order), then any city from the last-synced state this process lacks,
     /// unless this Mac recorded deleting it (a delete just before a quit or crash stays deleted).
@@ -30,11 +30,15 @@ public struct SyncEnvironment: Equatable, Sendable {
     public var isOverride: Bool { defaultsSuite != nil }
 
     public static let overrideArgument = "-SkylineSyncFile"
-    public static let overrideSuite = "com.briangage.Skyline.synctest"
+    /// Default-build QA suite. The share identity ignores `-SkylineSyncFile` entirely.
+    public static var overrideSuite: String { SkylineIdentity.overrideSuite(for: SkylineIdentity.defaultBundleID) }
 
     public static func resolve(bundleIdentifier: String?, arguments: [String], home: URL,
                                iCloudAvailable: Bool) -> SyncEnvironment? {
-        if let i = arguments.firstIndex(of: overrideArgument), arguments.indices.contains(i + 1) {
+        let identity = bundleIdentifier ?? ""
+        // The share app must not be pointed at Brian's sync.json / accuracy.json.
+        if identity != SkylineIdentity.shareBundleID,
+           let i = arguments.firstIndex(of: overrideArgument), arguments.indices.contains(i + 1) {
             // QA hook: everything next to the override file, nothing shared with the real app.
             let file = URL(fileURLWithPath: arguments[i + 1])
             let dir = file.deletingLastPathComponent()
@@ -42,8 +46,15 @@ public struct SyncEnvironment: Equatable, Sendable {
             return SyncEnvironment(fileURL: file, stateURL: dir.appendingPathComponent("sync-state.json"),
                                    deletionsURL: dir.appendingPathComponent("deletions.json"), defaultsSuite: overrideSuite)
         }
-        guard bundleIdentifier == LocationPersistence.bundleID else { return nil }
-        let support = home.appendingPathComponent("Library/Application Support/\(LocationPersistence.bundleID)", isDirectory: true)
+        if identity == SkylineIdentity.shareBundleID {
+            let support = home.appendingPathComponent(
+                "Library/Application Support/\(SkylineIdentity.shareBundleID)", isDirectory: true)
+            return SyncEnvironment(fileURL: nil, stateURL: support.appendingPathComponent("sync-state.json"),
+                                   deletionsURL: support.appendingPathComponent("deletions.json"), defaultsSuite: nil)
+        }
+        guard identity == SkylineIdentity.defaultBundleID else { return nil }
+        let support = home.appendingPathComponent(
+            "Library/Application Support/\(SkylineIdentity.defaultBundleID)", isDirectory: true)
         let icloud = home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs/Skyline/sync.json")
         return SyncEnvironment(fileURL: iCloudAvailable ? icloud : nil, stateURL: support.appendingPathComponent("sync-state.json"),
                                deletionsURL: support.appendingPathComponent("deletions.json"), defaultsSuite: nil)

@@ -86,6 +86,8 @@ final class WeatherStore {
     var focusedAlertID: String?
     /// True while the user drags a chart or radar scrubber (the living background pauses).
     var isScrubbing = false
+    /// Menu-bar dropdown (or hotkey panel content) is on screen. Read by the share auto-update gate.
+    var menuExtraOpen = false
     /// Bumped to ask the detail area to take keyboard focus (⌘⇧F); views move @FocusState on change.
     var focusContentRequest = 0
 

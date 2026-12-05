@@ -61,8 +61,8 @@ final class RadarImageCache {
 
     private init() {
         let config = URLSessionConfiguration.default
-        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("com.briangage.Skyline/radar-tiles", isDirectory: true)
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            .map { SkylineIdentity.radarTilesDirectory(identity: SkylineIdentity.bundleID, base: $0) }
         // Encoded PNGs: the disk cache does the real work; RAM only for the last few bursts (L8 / E1).
         urlCache = URLCache(memoryCapacity: 4 << 20, diskCapacity: 300 << 20, directory: dir)
         config.urlCache = urlCache

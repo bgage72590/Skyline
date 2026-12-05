@@ -48,7 +48,7 @@ public actor ForecastHistory {
     public static func defaultDirectory() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        return base.appendingPathComponent("com.briangage.Skyline", isDirectory: true)
+        return SkylineIdentity.forecastHistoryDirectory(identity: SkylineIdentity.bundleID, base: base)
     }
 
     /// The snapshot to compare against now (nil until the location has ~9 h of history).

@@ -13,6 +13,24 @@
 
 # SHA-256 of the zip that was just published, written beside it under a temporary name first so a
 # syncing Mac never reads a half-written hash. Accepts the "hash" or "hash  filename" forms.
+plist_print() {
+  local key="$1" file="$2"
+  if [[ -n "${SKYLINE_PLISTBUDDY:-}" ]]; then
+    "$SKYLINE_PLISTBUDDY" -c "Print :$key" "$file" 2>/dev/null || true
+  elif [[ -x /usr/libexec/PlistBuddy ]]; then
+    /usr/libexec/PlistBuddy -c "Print :$key" "$file" 2>/dev/null || true
+  else
+    python3 - "$key" "$file" <<'PY' 2>/dev/null || true
+import plistlib, sys
+key, path = sys.argv[1], sys.argv[2]
+with open(path, "rb") as handle:
+    data = plistlib.load(handle)
+val = data.get(key, "")
+print(val if not isinstance(val, bytes) else val.decode())
+PY
+  fi
+}
+
 write_sha256_file() {
   local zip="$1" dest="$2" sum=""
   if [[ -x /usr/bin/shasum ]]; then
@@ -34,9 +52,15 @@ main() {
   ROOT="$(cd "$(dirname "$0")/.." && pwd)"
   APP="${1:-$ROOT/build/Skyline.app}"
   DIR="$HOME/Library/Mobile Documents/com~apple~CloudDocs/Skyline"
-  [[ -d "$HOME/Library/Mobile Documents/com~apple~CloudDocs" ]] || { echo "    iCloud Drive not found; skipping"; exit 0; }
   [[ -d "$APP" ]] || { echo "No app at $APP" >&2; exit 1; }
-  BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Contents/Info.plist")"
+  local APP_ID
+  APP_ID="$(plist_print CFBundleIdentifier "$APP/Contents/Info.plist" | tr -d '[:space:]')"
+  if [[ "$APP_ID" != "com.briangage.Skyline" ]]; then
+    echo "REFUSING: $APP is '${APP_ID:-unknown}', not com.briangage.Skyline; nothing written." >&2
+    exit 1
+  fi
+  [[ -d "$HOME/Library/Mobile Documents/com~apple~CloudDocs" ]] || { echo "    iCloud Drive not found; skipping"; exit 0; }
+  BUILD="$(plist_print CFBundleVersion "$APP/Contents/Info.plist" | tr -d '[:space:]')"
   COMMIT="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
   DIRTY="$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null | grep -q . && echo ' (uncommitted changes)' || true)"
   mkdir -p "$DIR"

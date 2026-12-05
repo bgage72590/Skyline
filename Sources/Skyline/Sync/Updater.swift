@@ -265,14 +265,19 @@ enum Updater {
     }
 
     private static var markerURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Caches/com.briangage.Skyline/update-in-progress")
+        SkylineIdentity.updateMarkerURL(identity: SkylineIdentity.bundleID,
+                                        home: FileManager.default.homeDirectoryForCurrentUser)
     }
 
-    /// Same path install-verified.sh locks (`${TMPDIR:-/tmp}/skyline-install.lock`).
+    /// Same path install-verified.sh locks. The share build uses its own lock name.
     private static var installLockURL: URL {
         let base = ProcessInfo.processInfo.environment["TMPDIR"] ?? "/tmp"
-        return URL(fileURLWithPath: base, isDirectory: true).appendingPathComponent("skyline-install.lock")
+        #if SKYLINE_SHARE
+        let name = "skyline-share-install.lock"
+        #else
+        let name = "skyline-install.lock"
+        #endif
+        return URL(fileURLWithPath: base, isDirectory: true).appendingPathComponent(name)
     }
 
     private static func writeMarker(pid: Int32) {
