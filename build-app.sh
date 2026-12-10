@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Build Skyline.app, sign with the local signing identity, install to /Applications, relaunch, and
-# publish to iCloud Drive/Skyline (scripts/publish-icloud.sh: Skyline.zip, Skyline.sha256,
-# Install Skyline.command, VERSION.txt, Skyline.version). Other Macs double-click Install Skyline.command (first time: right-click ›
-# Open), which refuses anything not signed by an allowed Skyline Local Signing certificate (M1 Max or MacBook Neo).
-#
-#   ./build-app.sh              # build + install + launch + zip to iCloud
-#   ./build-app.sh --no-launch  # install but don't launch
-#   ./build-app.sh --no-install # just build build/Skyline.app (and zip)
-#   ./build-app.sh --no-zip     # skip the iCloud zip
-#   ./build-app.sh --native     # skip the universal (arm64 + x86_64) attempt
+# Build Skyline.app and sign it with the Neo "Skyline Local Signing" leaf only.
+# A plain run builds, signs, and installs locally. It does not write a feed.
+#   ./build-app.sh                 # build + sign + install locally (no zip)
+#   ./build-app.sh --publish       # after that install, publish iCloud Drive/Skyline
+#   ./build-app.sh --shared --publish
+#                                  # after the share build, publish Skyline-Releases
+#   ./build-app.sh --no-launch     # install but don't launch
+#   ./build-app.sh --no-install    # build only (no install, no zip)
+#   ./build-app.sh --no-zip        # install locally, do not zip
+#   ./build-app.sh --native        # skip the universal (arm64 + x86_64) attempt
+# --publish --no-install is refused for the default build: publish runs only after a
+# successful local install. The share build has no local install, so it publishes
+# after a successful build. --publish refuses a dirty tree and SKYLINE_BUILD_NUMBER.
 set -euo pipefail
 
 APP_NAME="Skyline"
@@ -19,55 +22,47 @@ APP="$BUILD_DIR/$APP_NAME.app"
 ICLOUD_DIR="$HOME/Library/Mobile Documents/com~apple~CloudDocs/$APP_NAME"
 INSTALL_DIR="/Applications"
 
-# Leaf hashes trusted by scripts/install-verified.sh. Keep these identical to CERT_SHA1_M1 / CERT_SHA1_NEO.
-# The release Mac is the Neo; the M1 Max cert is retired but still accepted for already-signed builds.
+# The Neo leaf is the only signing identity. The M1 Max hash is refused even when that
+# certificate is the one named "Skyline Local Signing" in the login keychain.
+# Keep these identical to CERT_SHA1_M1 / CERT_SHA1_NEO in scripts/install-verified.sh.
 CERT_SHA1_M1="7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6"
 CERT_SHA1_NEO="54F905943CCCFD406F9E8CE0089B192DCA6B7F30"
 SIGN_NAME="Skyline Local Signing"
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
+CODESIGN="${SKYLINE_CODESIGN:-codesign}"
+PLISTBUDDY="${SKYLINE_PLISTBUDDY:-/usr/libexec/PlistBuddy}"
 
 sha1_lower() { printf '%s' "$1" | tr 'A-F' 'a-f'; }
 
-# Print one allowed candidate (Neo first when both are present, otherwise whichever allowed hash
-# was given), preserving that candidate's spelling. Returns 1 when none of the arguments is allowed.
-select_allowed_identity() {
-  local candidate lower neo_hit="" m1_hit=""
-  local neo_l m1_l
+# Neo leaf only, for both variants. An M1 leaf is never selected, even if it is the only
+# "Skyline Local Signing" certificate in the keychain. Preserves the candidate's spelling.
+select_neo_identity() {
+  local candidate lower neo_l neo_hit=""
   neo_l="$(sha1_lower "$CERT_SHA1_NEO")"
-  m1_l="$(sha1_lower "$CERT_SHA1_M1")"
   for candidate in "$@"; do
     [[ -n "$candidate" ]] || continue
     lower="$(sha1_lower "$candidate")"
     if [[ "$lower" == "$neo_l" ]]; then
       neo_hit="$candidate"
-    elif [[ "$lower" == "$m1_l" ]]; then
-      m1_hit="$candidate"
     fi
   done
   if [[ -n "$neo_hit" ]]; then
     printf '%s\n' "$neo_hit"
     return 0
   fi
-  if [[ -n "$m1_hit" ]]; then
-    printf '%s\n' "$m1_hit"
-    return 0
-  fi
   return 1
 }
 
-# Share builds accept the Neo leaf only. The retired M1 leaf is not a share identity.
-select_shared_identity() {
-  local candidate lower neo_l
-  neo_l="$(sha1_lower "$CERT_SHA1_NEO")"
-  for candidate in "$@"; do
-    [[ -n "$candidate" ]] || continue
-    lower="$(sha1_lower "$candidate")"
-    if [[ "$lower" == "$neo_l" ]]; then
-      printf '%s\n' "$candidate"
-      return 0
-    fi
-  done
-  return 1
+select_allowed_identity() { select_neo_identity "$@"; }
+select_shared_identity() { select_neo_identity "$@"; }
+
+refuse_m1_leaf() {
+  local leaf="${1:-}"
+  [[ -n "$leaf" ]] || return 0
+  if [[ "$(sha1_lower "$leaf")" == "$(sha1_lower "$CERT_SHA1_M1")" ]]; then
+    echo "ERROR: refusing the retired M1 Max leaf $CERT_SHA1_M1." >&2
+    exit 1
+  fi
 }
 
 # Both architectures, on every binary passed. SKYLINE_LIPO stubs the check in tests.
@@ -85,8 +80,9 @@ die_no_signing_identity() {
   local found="${1:-}"
   echo "ERROR: no allowed \"$SIGN_NAME\" certificate is available." >&2
   echo "    Allowed leaf SHA-1:" >&2
-  echo "      $CERT_SHA1_M1  (M1 Max, retired)" >&2
   echo "      $CERT_SHA1_NEO  (MacBook Neo)" >&2
+  echo "    Refused leaf SHA-1:" >&2
+  echo "      $CERT_SHA1_M1  (M1 Max, retired, not trusted)" >&2
   if [[ -n "$found" ]]; then
     echo "    Candidates:" >&2
     printf '      %s\n' $found >&2
@@ -124,42 +120,61 @@ if [[ "${1:-}" == "--check-universal" ]]; then
   exit 1
 fi
 
-INSTALL=1; LAUNCH=1; ZIP=1; UNIVERSAL=1; SHARED=0; PUBLISH=0; PRINT_BUILD=0
+INSTALL=1; LAUNCH=1; ZIP=0; UNIVERSAL=1; SHARED=0; PUBLISH=0; PRINT_BUILD=0; NO_ZIP=0
 for arg in "$@"; do
   case "$arg" in
     --no-install) INSTALL=0; LAUNCH=0 ;;
     --no-launch)  LAUNCH=0 ;;
-    --no-zip)     ZIP=0 ;;
+    --no-zip)     NO_ZIP=1; ZIP=0 ;;
     --native)     UNIVERSAL=0 ;;
     --shared)     SHARED=1 ;;
     --publish)    PUBLISH=1 ;;
     --print-build-number) PRINT_BUILD=1 ;;
-    -h|--help)    sed -n '2,9p' "$0"; exit 0 ;;
+    -h|--help)    sed -n '2,14p' "$0"; exit 0 ;;
     *) echo "Unknown option: $arg" >&2; exit 2 ;;
   esac
 done
 
+# Default --publish --no-install would skip the install that publish waits on. Refuse it.
+# Checked before --shared forces install off: a share build publishes after the build.
+if [[ $PUBLISH -eq 1 && $SHARED -eq 0 && $INSTALL -eq 0 ]]; then
+  echo "ERROR: --publish --no-install is refused for the default build. Publish runs after a successful local install. Omit --no-install, or omit --publish to build only." >&2
+  exit 2
+fi
+if [[ $PUBLISH -eq 1 && $NO_ZIP -eq 1 ]]; then
+  echo "ERROR: --publish cannot be combined with --no-zip." >&2
+  exit 2
+fi
+if [[ $PUBLISH -eq 1 ]]; then
+  ZIP=1
+fi
 if [[ -n "${SKYLINE_BUILD_NUMBER:-}" ]]; then
   if ! [[ "$SKYLINE_BUILD_NUMBER" =~ ^[0-9]+$ ]]; then
     echo "ERROR: SKYLINE_BUILD_NUMBER must be a decimal integer." >&2
     exit 2
   fi
-  if [[ $SHARED -eq 0 ]]; then
-    echo "ERROR: SKYLINE_BUILD_NUMBER is only valid with --shared." >&2
+  # A build-number override must not be able to reach a feed. Default builds also
+  # install, so they need --no-install as well as --no-zip.
+  if [[ $PUBLISH -eq 1 || $ZIP -eq 1 ]]; then
+    echo "ERROR: SKYLINE_BUILD_NUMBER cannot be combined with --publish or a zip." >&2
     exit 2
   fi
-  if [[ $PUBLISH -eq 1 ]]; then
-    echo "ERROR: SKYLINE_BUILD_NUMBER cannot be combined with --publish." >&2
+  if [[ $SHARED -eq 0 && $INSTALL -eq 1 ]]; then
+    echo "ERROR: SKYLINE_BUILD_NUMBER on a default build requires --no-install and --no-zip." >&2
     exit 2
   fi
 fi
-if [[ $PUBLISH -eq 1 && $SHARED -eq 0 ]]; then
-  echo "ERROR: --publish is only valid with --shared." >&2
-  exit 2
-fi
-if [[ $SHARED -eq 1 && $PUBLISH -eq 1 && $ZIP -eq 0 ]]; then
-  echo "ERROR: --shared --publish cannot be combined with --no-zip." >&2
-  exit 2
+if [[ $PUBLISH -eq 1 ]]; then
+  # SKYLINE_GIT_STATUS_CMD is a test hook (unset in normal use) that prints porcelain status.
+  if [[ -n "${SKYLINE_GIT_STATUS_CMD:-}" ]]; then
+    dirty_pub="$("$SKYLINE_GIT_STATUS_CMD" 2>/dev/null || true)"
+  else
+    dirty_pub="$(git -C "$ROOT" status --porcelain 2>/dev/null || true)"
+  fi
+  if [[ -n "$dirty_pub" ]]; then
+    echo "ERROR: --publish refuses a dirty tree." >&2
+    exit 2
+  fi
 fi
 if [[ $SHARED -eq 1 && $UNIVERSAL -eq 0 ]]; then
   echo "ERROR: --shared requires a universal binary." >&2
@@ -190,6 +205,11 @@ else
   CODESIGN_LOG=/tmp/skyline-codesign.log
 fi
 
+# SKYLINE_TEST_APP is a test hook (unset in normal use): skip swift build and assembly.
+if [[ -n "${SKYLINE_TEST_APP:-}" ]]; then
+  [[ -d "$SKYLINE_TEST_APP" ]] || { echo "ERROR: SKYLINE_TEST_APP is not a directory." >&2; exit 1; }
+  APP="$SKYLINE_TEST_APP"
+else
 cd "$ROOT"
 echo "==> Building $APP_NAME (release)"
 BIN_DIR=""
@@ -229,10 +249,9 @@ printf 'APPL????' > "$APP/Contents/PkgInfo"
 # Note (QA N2): install-verified.sh refuses zip symlink entries. This app has none today; a future
 # .framework bundle would need an allowlist under Contents/Frameworks/ in that script.
 if [[ $SHARED -eq 1 ]]; then
-  "$ROOT/scripts/bake-share-installer.sh" "$ROOT/scripts/install-verified.sh" "$APP/Contents/Resources/install-verified.sh"
+  "$ROOT/scripts/bake-installer.sh" share "$ROOT/scripts/install-verified.sh" "$APP/Contents/Resources/install-verified.sh"
 else
-  cp "$ROOT/scripts/install-verified.sh" "$APP/Contents/Resources/install-verified.sh"
-  chmod +x "$APP/Contents/Resources/install-verified.sh"
+  "$ROOT/scripts/bake-installer.sh" main "$ROOT/scripts/install-verified.sh" "$APP/Contents/Resources/install-verified.sh"
 fi
 # VERSION.txt inside the app too (QA, build 94: /Applications/Skyline.app had none), so the installed
 # copy says which build and commit it is. Same three lines as the iCloud copy ("published", not a
@@ -318,6 +337,7 @@ if [[ -f "$ROOT/Resources/AppIcon.png" ]]; then
   iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
   rm -rf "$ICONSET"
 fi
+fi
 
 # Stable signing identity. Ad-hoc signatures (`codesign -s -`) change with every build, so macOS's
 # privacy database (TCC) treats each rebuild as a new app and asks for Location access again.
@@ -327,8 +347,9 @@ fi
 # Do not mint a certificate here: a new leaf would not be in install-verified.sh's allow-list.
 signing_identity_candidates() {
   # `security` exits non-zero when the name is absent. Keep going so the caller can
-  # report that neither allowed leaf is in the keychain.
-  security find-certificate -c "$SIGN_NAME" -a -Z "$KEYCHAIN" 2>/dev/null \
+  # report that the Neo leaf is not in the keychain. An M1 leaf in that keychain is refused.
+  local sec="${SKYLINE_SECURITY:-security}"
+  "$sec" find-certificate -c "$SIGN_NAME" -a -Z "$KEYCHAIN" 2>/dev/null \
     | awk '/SHA-1 hash:/ {print $3}' || true
 }
 
@@ -340,16 +361,14 @@ if [[ $SHARED -eq 1 ]]; then
 fi
 
 echo "==> Signing"
+APPEX="$APP/Contents/PlugIns/SkylineWidget.appex"
 candidates="$(signing_identity_candidates)"
 SIGN_ID=""
 if [[ -n "$candidates" ]]; then
   # shellcheck disable=SC2086
-  if [[ $SHARED -eq 1 ]]; then
-    SIGN_ID="$(select_shared_identity $candidates)" || SIGN_ID=""
-  else
-    SIGN_ID="$(select_allowed_identity $candidates)" || SIGN_ID=""
-  fi
+  SIGN_ID="$(select_neo_identity $candidates)" || SIGN_ID=""
 fi
+refuse_m1_leaf "$SIGN_ID"
 if [[ -z "$SIGN_ID" ]]; then
   if [[ $SHARED -eq 1 ]]; then
     echo "ERROR: share builds accept only the Neo leaf $CERT_SHA1_NEO." >&2
@@ -360,32 +379,28 @@ fi
 echo "    identity: $SIGN_NAME ($SIGN_ID)"
 # Inside-out, no --deep: the widget is signed first with its own sandbox entitlements, then the app.
 sign_all() {
-  codesign --force --sign "$1" --identifier "$BUNDLE_ID.Widget" --options runtime \
+  "$CODESIGN" --force --sign "$1" --identifier "$BUNDLE_ID.Widget" --options runtime \
       --entitlements "$WIDGET_ENT" "$APPEX" &&
   # Hardened runtime (L27): blocks code injection / unsigned libraries. Location is declared in the
   # entitlements, as the hardened runtime requires.
-  codesign --force --sign "$1" --identifier "$BUNDLE_ID" --options runtime \
+  "$CODESIGN" --force --sign "$1" --identifier "$BUNDLE_ID" --options runtime \
       --entitlements "$ROOT/Resources/Skyline.entitlements" "$APP"
 }
 if ! sign_all "$SIGN_ID" 2>"$CODESIGN_LOG"; then
-  if [[ $SHARED -eq 1 ]]; then
-    echo "ERROR: share signing failed ($(tail -1 "$CODESIGN_LOG" 2>/dev/null || true))." >&2
-    exit 1
-  fi
-  echo "    WARNING: signing with \"$SIGN_NAME\" failed ($(tail -1 "$CODESIGN_LOG")); using ad-hoc." >&2
-  sign_all -
+  echo "ERROR: signing with \"$SIGN_NAME\" failed ($(tail -1 "$CODESIGN_LOG" 2>/dev/null || true))." >&2
+  exit 1
 fi
-codesign --verify --strict --deep "$APP"
+"$CODESIGN" --verify --strict --deep "$APP"
 # Capture first. `codesign | awk ... exit` under pipefail is SIGPIPE (exit 141) and skips the rest of the build.
 codesign_identifier() {
   local out
-  out="$(codesign -dv "$1" 2>&1 || true)"
+  out="$("$CODESIGN" -dv "$1" 2>&1 || true)"
   awk -F= '/^Identifier=/{print $2; exit}' <<< "$out"
 }
 app_id="$(codesign_identifier "$APP")"
 widget_id="$(codesign_identifier "$APPEX")"
-plist_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")"
-wplist_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APPEX/Contents/Info.plist")"
+plist_id="$("$PLISTBUDDY" -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")"
+wplist_id="$("$PLISTBUDDY" -c 'Print :CFBundleIdentifier' "$APPEX/Contents/Info.plist")"
 if [[ "$app_id" != "$BUNDLE_ID" || "$plist_id" != "$BUNDLE_ID" ]]; then
   echo "ERROR: app identifier $app_id / $plist_id is not $BUNDLE_ID" >&2
   exit 1
@@ -400,7 +415,7 @@ if [[ $SHARED -eq 1 ]]; then
 fi
 # The widget must start, find nothing it may not read, and stay sandboxed.
 "$APPEX/Contents/MacOS/SkylineWidget" --selftest || { echo "    ERROR: widget self-test failed" >&2; exit 1; }
-codesign -d -r- "$APP" 2>&1 | sed -n 's/^designated => /    designated requirement: /p'
+"$CODESIGN" -d -r- "$APP" 2>&1 | sed -n 's/^designated => /    designated requirement: /p'
 
 if [[ $ZIP -eq 1 ]]; then
   if [[ $SHARED -eq 1 ]]; then
@@ -415,21 +430,41 @@ if [[ $ZIP -eq 1 ]]; then
   fi
 fi
 
-if [[ $INSTALL -eq 1 ]]; then
-  echo "==> Installing to $INSTALL_DIR"
-  if pgrep -x "$APP_NAME" >/dev/null; then
-    osascript -e "tell application id \"$BUNDLE_ID\" to quit" >/dev/null 2>&1 || true
-    for _ in {1..20}; do pgrep -x "$APP_NAME" >/dev/null || break; sleep 0.25; done
-    pkill -x "$APP_NAME" 2>/dev/null || true
+# Local install takes the installer's lock, quits by exact executable path, and replaces DEST
+# under that lock. Helpers are sourced; the sourced file returns before it installs anything.
+install_local() {
+  # shellcheck source=scripts/install-verified.sh
+  source "$ROOT/scripts/install-verified.sh"
+  DEST="${SKYLINE_INSTALL_DEST:-$INSTALL_DIR/$APP_NAME.app}"
+  LOCK_BASENAME="skyline-install.lock"
+  acquire_lock
+  trap 'release_lock' EXIT
+  if [[ -n "${SKYLINE_TEST_INSTALL_GATE:-}" ]]; then
+    local i=0
+    while [[ ! -f "$SKYLINE_TEST_INSTALL_GATE" ]]; do
+      i=$((i + 1))
+      if (( i > 600 )); then
+        echo "ERROR: install gate timed out." >&2
+        exit 1
+      fi
+      sleep 0.05
+    done
   fi
-  rm -rf "$INSTALL_DIR/$APP_NAME.app"
-  ditto "$APP" "$INSTALL_DIR/$APP_NAME.app"
+  quit_by_path
+  rm -rf "$DEST"
+  "${SKYLINE_DITTO:-ditto}" "$APP" "$DEST"
   # Register the widget with the system (it shows in the widget gallery after this).
-  pluginkit -a "$INSTALL_DIR/$APP_NAME.app/Contents/PlugIns/SkylineWidget.appex" 2>/dev/null || true
+  "${SKYLINE_PLUGINKIT:-pluginkit}" -a "$DEST/Contents/PlugIns/SkylineWidget.appex" 2>/dev/null || true
   if [[ $LAUNCH -eq 1 ]]; then
     echo "==> Launching"
-    open "$INSTALL_DIR/$APP_NAME.app"
+    "${SKYLINE_OPEN:-open}" "$DEST"
   fi
+  release_lock
+}
+
+if [[ $INSTALL -eq 1 ]]; then
+  echo "==> Installing to ${SKYLINE_INSTALL_DEST:-$INSTALL_DIR/$APP_NAME.app}"
+  install_local
 fi
 
 echo "Done."

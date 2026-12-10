@@ -4,6 +4,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BASH_BIN="${SKYLINE_TEST_BASH:-/bin/bash}"
 INSTALLER="$ROOT/scripts/install-verified.sh"
 # shellcheck disable=SC1091
 source "$ROOT/scripts/publish-icloud.sh"
@@ -60,8 +61,13 @@ if [[ "${1:-}" == "-x" && "${2:-}" == "-k" ]]; then
     exit 1
   fi
   python3 - "$3" "$4" <<'PY'
-import sys, zipfile
-zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])
+import os, sys, zipfile
+archive = zipfile.ZipFile(sys.argv[1])
+archive.extractall(sys.argv[2])
+for info in archive.infolist():
+    mode = (info.external_attr >> 16) & 0o777
+    if mode:
+        os.chmod(os.path.join(sys.argv[2], info.filename), mode)
 PY
   exit 0
 fi
@@ -93,8 +99,7 @@ cat > "$FAKE/codesign" <<'EOF'
 # Stand-in for codesign. A --verify invocation must be --strict --deep and the requirement must be
 # exactly: identifier "com.briangage.Skyline" and certificate leaf = H"<40 hex>".
 # It passes only when that leaf matches SKYLINE_TEST_SIGNING_SHA1 (any hex case).
-# Unset SKYLINE_TEST_SIGNING_SHA1 means the bundle was signed by the retired M1 leaf, so existing
-# cases keep passing only if the installer still offers that hash.
+# Unset SKYLINE_TEST_SIGNING_SHA1 means the bundle was signed by the Neo leaf.
 # SKYLINE_TEST_CODESIGN_REJECT_STAGE=1 rejects a staged copy (.app.new.) after the requirement is logged.
 verify=0
 strict=0
@@ -114,6 +119,37 @@ for arg in "$@"; do
   prev="$arg"
 done
 
+display=0
+for arg in "$@"; do
+  case "$arg" in
+    -dv|-d) display=1 ;;
+  esac
+done
+if [[ "$display" == 1 && "$verify" != 1 ]]; then
+  target=""
+  for arg in "$@"; do
+    case "$arg" in
+      -*) ;;
+      *) target="$arg" ;;
+    esac
+  done
+  id=""
+  if [[ -n "$target" && -f "$target/Contents/Info.plist" ]]; then
+    id="$(python3 - "$target/Contents/Info.plist" <<'PY' 2>/dev/null || true
+import plistlib, sys
+try:
+    with open(sys.argv[1], "rb") as handle:
+        data = plistlib.load(handle)
+except Exception:
+    sys.exit(0)
+print(data.get("CFBundleIdentifier", ""))
+PY
+)"
+  fi
+  echo "Identifier=$id" >&2
+  exit 0
+fi
+
 if [[ "$verify" != 1 ]]; then
   exit 0
 fi
@@ -130,7 +166,12 @@ if [[ "${SKYLINE_TEST_CODESIGN_REJECT_STAGE:-}" == 1 ]]; then
   done
 fi
 
-# Share post-swap check is `codesign --verify --strict` with no -R and no --deep.
+# build-app.sh checks `codesign --verify --strict --deep` with no requirement.
+if [[ "$verify" == 1 && "$strict" == 1 && "$deep" == 1 && -z "$req" ]]; then
+  exit 0
+fi
+
+# Post-swap check is `codesign --verify --strict` with no -R and no --deep.
 if [[ "$verify" == 1 && "$strict" == 1 && "$deep" != 1 && -z "$req" ]]; then
   if [[ "${SKYLINE_TEST_POSTSWAP_FAIL:-}" == 1 ]]; then
     echo "post-swap verify failed" >&2
@@ -149,7 +190,7 @@ if ! printf '%s\n' "$req" | grep -Eq '^identifier "com\.briangage\.Skyline(\.sha
 fi
 
 leaf="$(printf '%s\n' "$req" | sed -n 's/.*certificate leaf = H"\([0-9A-Fa-f]\{40\}\)".*/\1/p')"
-want="${SKYLINE_TEST_SIGNING_SHA1:-7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6}"
+want="${SKYLINE_TEST_SIGNING_SHA1:-54F905943CCCFD406F9E8CE0089B192DCA6B7F30}"
 leaf_l="$(printf '%s' "$leaf" | tr 'A-F' 'a-f')"
 want_l="$(printf '%s' "$want" | tr 'A-F' 'a-f')"
 if [[ "$leaf_l" != "$want_l" ]]; then
@@ -233,8 +274,36 @@ trap '' TERM
 exec sleep 60
 EOF
 
+cat > "$FAKE/ps" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "${SKYLINE_TEST_PS_LOG:-/tmp/skyline-test-ps.log}"
+if [[ -n "${SKYLINE_TEST_PS_LINES:-}" ]]; then
+  printf '%s\n' "$SKYLINE_TEST_PS_LINES"
+elif [[ -n "${SKYLINE_TEST_PS_PID:-}" && -n "${SKYLINE_TEST_PS_COMM:-}" ]]; then
+  printf '%s %s\n' "$SKYLINE_TEST_PS_PID" "$SKYLINE_TEST_PS_COMM"
+fi
+exit 0
+EOF
+
+cat > "$FAKE/probe-ok" <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+cat > "$FAKE/probe-fail" <<'EOF'
+#!/bin/bash
+exit 1
+EOF
+cat > "$FAKE/probe-sleep" <<'EOF'
+#!/bin/bash
+if [[ -n "${SKYLINE_TEST_PROBE_PIDFILE:-}" ]]; then
+  echo $$ > "$SKYLINE_TEST_PROBE_PIDFILE"
+fi
+sleep 30
+EOF
+
 cat > "$FAKE/pgrep" <<'EOF'
 #!/bin/bash
+printf 'pgrep %s\n' "$*" >> "${SKYLINE_TEST_PGREP_LOG:-/tmp/skyline-test-pgrep.log}"
 if [[ "${SKYLINE_TEST_APP_RUNNING:-0}" == 1 ]]; then
   if [[ -n "${SKYLINE_TEST_APP_DEAD:-}" && -f "$SKYLINE_TEST_APP_DEAD" ]]; then
     exit 1
@@ -282,7 +351,7 @@ if [[ "${SKYLINE_TEST_MV_PAUSE:-}" == aside && "${2:-}" == *".app.previous."* ]]
 fi
 exec /bin/mv "$@"
 EOF
-chmod +x "$FAKE/ditto" "$FAKE/codesign" "$FAKE/brctl" "$FAKE/stat" "$FAKE/osascript" "$FAKE/pgrep" "$FAKE/pkill" "$FAKE/open" "$FAKE/mv"
+chmod +x "$FAKE/ditto" "$FAKE/codesign" "$FAKE/brctl" "$FAKE/stat" "$FAKE/osascript" "$FAKE/pgrep" "$FAKE/pkill" "$FAKE/open" "$FAKE/mv" "$FAKE/ps" "$FAKE/probe-ok" "$FAKE/probe-fail" "$FAKE/probe-sleep"
 
 export SKYLINE_DITTO="$FAKE/ditto"
 export SKYLINE_CODESIGN="$FAKE/codesign"
@@ -291,7 +360,9 @@ export SKYLINE_STAT="$FAKE/stat"
 export SKYLINE_OSASCRIPT="$FAKE/osascript"
 export SKYLINE_PGREP="$FAKE/pgrep"
 export SKYLINE_PKILL="$FAKE/pkill"
+export SKYLINE_PS="$FAKE/ps"
 export SKYLINE_OPEN="$FAKE/open"
+export SKYLINE_START_PROBE="$FAKE/probe-ok"
 
 reset_hooks() {
   unset SKYLINE_TEST_STAGE_GATE SKYLINE_TEST_DITTO_FAIL_STAGE SKYLINE_TEST_DITTO_FAIL_EXTRACT
@@ -303,6 +374,10 @@ reset_hooks() {
   export SKYLINE_QUIT_TIMEOUT=2
   export SKYLINE_QUIT_POLLS=4
   export SKYLINE_QUIT_POLL_INTERVAL=0.1
+  export SKYLINE_HEALTH_TIMEOUT=3
+  export SKYLINE_PROBE_TIMEOUT=2
+  export SKYLINE_START_PROBE="$FAKE/probe-ok"
+  unset SKYLINE_TEST_PS_LINES SKYLINE_TEST_PS_PID SKYLINE_TEST_PS_COMM SKYLINE_TEST_PROBE_PIDFILE || true
 }
 
 new_case() {
@@ -321,9 +396,16 @@ new_case() {
   export SKYLINE_INSTALL_DEST="$DEST"
   export SKYLINE_TEST_OPEN_LOG="$CASE/open.log"
   export SKYLINE_TEST_PKILL_LOG="$CASE/pkill.log"
+  export SKYLINE_TEST_PGREP_LOG="$CASE/pgrep.log"
+  export SKYLINE_TEST_PS_LOG="$CASE/ps.log"
   export SKYLINE_TEST_APP_DEAD="$CASE/app.dead"
   export SKYLINE_TEST_CODESIGN_LOG="$CASE/codesign.log"
+  export SKYLINE_TEST_HEALTH_PATH="$HOME/Library/Caches/com.briangage.Skyline/update-health"
+  export SKYLINE_TEST_HEALTH_BODY=$'build=1\nwrittenAt=9999999999'
   : > "$CASE/open.log"
+  : > "$CASE/pkill.log"
+  : > "$CASE/pgrep.log"
+  : > "$CASE/ps.log"
   : > "$CASE/codesign.log"
   printf 'cities-canary\n' > "$HOME/Library/Preferences/com.briangage.Skyline.plist"
   printf 'support-canary\n' > "$HOME/Library/Application Support/com.briangage.Skyline/sync-state.json"
@@ -348,13 +430,22 @@ assert_user_data() {
 
 seed_old() {
   mkdir -p "$DEST/Contents"
+  python3 - "$DEST/Contents/Info.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], "wb") as handle:
+    plistlib.dump({"CFBundleIdentifier": "com.briangage.Skyline", "CFBundleVersion": "1"}, handle)
+PY
   printf 'OLD\n' > "$DEST/OLD-MARKER"
 }
 
 make_bundle() {
   local app="$1" with_widget="${2:-1}"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/PlugIns/SkylineWidget.appex/Contents/MacOS"
-  printf 'app-plist\n' > "$app/Contents/Info.plist"
+  python3 - "$app/Contents/Info.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], "wb") as handle:
+    plistlib.dump({"CFBundleIdentifier": "com.briangage.Skyline", "CFBundleVersion": "1"}, handle)
+PY
   printf 'fake-binary\n' > "$app/Contents/MacOS/Skyline"
   if [[ "$with_widget" == 1 ]]; then
     printf 'widget-plist\n' > "$app/Contents/PlugIns/SkylineWidget.appex/Contents/Info.plist"
@@ -411,14 +502,14 @@ assert_installed() {
 run_sync() {
   local outfile="$1"; shift
   set +e
-  /bin/bash "$INSTALLER" "$@" >"$outfile" 2>&1
+  "$BASH_BIN" "$INSTALLER" "$@" >"$outfile" 2>&1
   RC=$?
   set -e
 }
 
 launch() {
   local outfile="$1"; shift
-  /bin/bash "$INSTALLER" "$@" >"$outfile" 2>&1 &
+  "$BASH_BIN" "$INSTALLER" "$@" >"$outfile" 2>&1 &
   LAUNCH_PID=$!
   PIDS="$PIDS $LAUNCH_PID"
 }
@@ -726,22 +817,37 @@ assert_installed "$CASE/first.txt"
 assert_user_data "concurrent"
 pass "concurrent install: one succeeds, the other refuses"
 
-# --- osascript quit times out and pkill runs ---
+# --- quit is by exact executable path; a different Skyline path is left running ---
 new_case quit
 prepare_zip 1
 write_good_sha
-export SKYLINE_TEST_APP_RUNNING=1
 export SKYLINE_QUIT_TIMEOUT=1
 export SKYLINE_QUIT_POLLS=2
 export SKYLINE_QUIT_POLL_INTERVAL=0.1
 export SKYLINE_TEST_OSASCRIPT_PID="$CASE/osascript.pid"
 seed_old
+sleep 60 &
+other=$!
+sleep 60 &
+mine=$!
+PIDS="$PIDS $other $mine"
+export SKYLINE_TEST_PS_LINES="$(printf '%s /Applications/OtherSkyline.app/Contents/MacOS/Skyline\n%s %s\n' "$other" "$mine" "$DEST/Contents/MacOS/Skyline")"
 start=$(date +%s)
 run_sync "$CASE/out.txt" "$ZIPDIR/Skyline.zip"
 end=$(date +%s)
-[[ "$RC" == 0 ]] || { cat "$CASE/out.txt" >&2; fail "quit timeout rc=$RC"; }
-grep -q "pkill" "$CASE/pkill.log" || fail "pkill was not used"
+[[ "$RC" == 0 ]] || { cat "$CASE/out.txt" >&2; fail "quit-by-path rc=$RC"; }
 (( end - start < 15 )) || fail "quit path took $((end - start))s"
+kill -0 "$other" 2>/dev/null || fail "a different Skyline path was killed"
+if kill -0 "$mine" 2>/dev/null; then
+  kill -TERM "$mine" 2>/dev/null || true
+  fail "the destination executable was still running"
+fi
+grep -q -- '-ww' "$CASE/ps.log" || fail "quit did not ask ps for a wide path"
+grep -q 'pid=,comm=' "$CASE/ps.log" || fail "quit did not ask ps for pid and comm"
+[[ ! -s "$CASE/pgrep.log" && ! -s "$CASE/pkill.log" ]] || fail "quit invoked pgrep or pkill"
+if grep -q -- '-x Skyline' "$CASE/ps.log" "$CASE/pgrep.log" "$CASE/pkill.log" "$CASE/open.log"; then
+  fail "quit logged a name match"
+fi
 [[ -s "$CASE/osascript.pid" ]] || fail "osascript never started"
 osa=$(cat "$CASE/osascript.pid")
 if kill -0 "$osa" 2>/dev/null; then
@@ -749,7 +855,7 @@ if kill -0 "$osa" 2>/dev/null; then
   fail "osascript was still running after the quit timeout"
 fi
 assert_installed "$CASE/out.txt"
-pass "osascript timeout falls back to pkill"
+pass "quit signals only the destination executable"
 
 # --- HUP/TERM after the aside rename, before the new app is moved into place ---
 signal_during_swap() {
@@ -761,7 +867,7 @@ signal_during_swap() {
   export SKYLINE_TEST_MV_PAUSE=aside
   export SKYLINE_TEST_MV_READY="$CASE/mv.ready"
   export SKYLINE_TEST_MV_PAUSE_SECS=1
-  PATH="$FAKE:$PATH" /bin/bash "$INSTALLER" "$ZIPDIR/Skyline.zip" >"$CASE/out.txt" 2>&1 &
+  PATH="$FAKE:$PATH" "$BASH_BIN" "$INSTALLER" "$ZIPDIR/Skyline.zip" >"$CASE/out.txt" 2>&1 &
   p=$!
   PIDS="$PIDS $p"
   i=0
@@ -798,7 +904,7 @@ write_good_sha
 seed_old
 export SKYLINE_TEST_MV_FAIL_SWAP=1
 set +e
-PATH="$FAKE:$PATH" /bin/bash "$INSTALLER" "$ZIPDIR/Skyline.zip" >"$CASE/out.txt" 2>&1
+PATH="$FAKE:$PATH" "$BASH_BIN" "$INSTALLER" "$ZIPDIR/Skyline.zip" >"$CASE/out.txt" 2>&1
 RC=$?
 set -e
 [[ "$RC" == 1 ]] || { cat "$CASE/out.txt" >&2; fail "failed swap rc=$RC"; }
@@ -818,6 +924,10 @@ for h in 7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6 54F905943CCCFD406F9E8CE0089B19
 done
 grep -q 'CERT_SHA1_M1=' "$INSTALLER" || fail "missing CERT_SHA1_M1"
 grep -q 'CERT_SHA1_NEO=' "$INSTALLER" || fail "missing CERT_SHA1_NEO"
+grep -q 'ALLOWED_CERT_SHA1S="$CERT_SHA1_NEO"' "$INSTALLER" || fail "allow-list is not Neo only"
+if grep -q 'ALLOWED_CERT_SHA1S=.*CERT_SHA1_M1' "$INSTALLER"; then
+  fail "M1 leaf is still an allow-list entry"
+fi
 if grep -q '^CERT_SHA1=' "$INSTALLER"; then
   fail "single CERT_SHA1 pin is still assigned"
 fi
@@ -825,13 +935,20 @@ grep -F 'identifier \"$BUNDLE_ID\" and certificate leaf = H\"$hash\"' "$INSTALLE
   || fail "installer no longer builds a per-leaf requirement"
 pass "signing pins match in the installer, build-app.sh, README, and the iCloud command"
 
-# --- build-app.sh selects whichever allowed leaf is present ---
+# --- build-app.sh signs only the Neo leaf and refuses the M1 leaf ---
 print_id() {
-  /bin/bash "$ROOT/build-app.sh" --print-signing-identity "$@"
+  "$BASH_BIN" "$ROOT/build-app.sh" --print-signing-identity "$@"
 }
 lower() { printf '%s' "$1" | tr 'A-F' 'a-f'; }
-got="$(print_id "7E4D9F1DC62E5FC81F7D9C2B3F882A9EB15A28D6")"
-[[ "$(lower "$got")" == "7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6" ]] || fail "M1-only identity: $got"
+set +e
+print_id "7E4D9F1DC62E5FC81F7D9C2B3F882A9EB15A28D6" >"$BASE/id-m1.txt" 2>&1
+id_rc=$?
+set -e
+[[ "$id_rc" != 0 ]] || fail "M1-only identity was accepted"
+grep -q "54F905943CCCFD406F9E8CE0089B192DCA6B7F30" "$BASE/id-m1.txt" || fail "M1 refusal omitted the Neo hash"
+grep -q "7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6" "$BASE/id-m1.txt" || fail "M1 refusal omitted the M1 hash"
+grep -qi "refusing" "$BASE/id-m1.txt" || fail "M1 refusal was not explicit"
+grep -qi "not trusted" "$BASE/id-m1.txt" || fail "M1 refusal did not say the leaf is not trusted"
 got="$(print_id "54f905943cccfd406f9e8ce0089b192dca6b7f30")"
 [[ "$(lower "$got")" == "54f905943cccfd406f9e8ce0089b192dca6b7f30" ]] || fail "Neo-only identity: $got"
 got="$(print_id "7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6" "54F905943CCCFD406F9E8CE0089B192DCA6B7F30")"
@@ -852,23 +969,28 @@ id_rc=$?
 set -e
 [[ "$id_rc" != 0 ]] || fail "missing identity was accepted"
 grep -qi "refusing" "$BASE/id-empty.txt" || fail "empty identity refusal was not explicit"
-pass "build-app.sh selects whichever allowed signing hash is present"
+pass "build-app.sh signs the Neo leaf and refuses the M1 leaf"
 
-# --- a bundle signed by the retired M1 leaf is accepted ---
+# --- a bundle signed by the retired M1 leaf is refused; the destination is unchanged ---
 new_case oldcert
 prepare_zip 1
 write_good_sha
 export SKYLINE_TEST_SIGNING_SHA1="7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6"
 seed_old
+before="$(hash_file "$DEST/Contents/Info.plist"; hash_file "$DEST/OLD-MARKER")"
 run_sync "$CASE/out.txt" "$ZIPDIR/Skyline.zip"
-[[ "$RC" == 0 ]] || { cat "$CASE/out.txt" >&2; fail "old cert rc=$RC"; }
-grep -q 'Signature OK:' "$CASE/out.txt" || fail "old cert missing Signature OK"
-grep -q '7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6' "$CASE/out.txt" || fail "old cert Signature OK omitted the M1 hash"
-grep -q 'identifier "com.briangage.Skyline"' "$CASE/out.txt" || fail "old cert Signature OK omitted the bundle id"
-grep -q 'strict=1 deep=1' "$CASE/codesign.log" || fail "old cert verify was not strict and deep"
-grep -q '7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6' "$CASE/codesign.log" || fail "old cert was not offered to codesign"
-assert_installed "$CASE/out.txt"
-pass "old M1 signing certificate is accepted"
+[[ "$RC" == 1 ]] || { cat "$CASE/out.txt" >&2; fail "old cert rc=$RC"; }
+grep -q "REFUSING TO INSTALL" "$CASE/out.txt" || fail "old cert missing refusal"
+grep -q '54F905943CCCFD406F9E8CE0089B192DCA6B7F30' "$CASE/codesign.log" || fail "old cert did not try the Neo leaf"
+if grep -q '7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6' "$CASE/codesign.log"; then
+  fail "old cert offered the M1 leaf to codesign"
+fi
+after="$(hash_file "$DEST/Contents/Info.plist"; hash_file "$DEST/OLD-MARKER")"
+[[ "$before" == "$after" ]] || fail "old cert changed the destination"
+[[ ! -s "$CASE/open.log" && ! -s "$CASE/ps.log" && ! -s "$CASE/pgrep.log" && ! -s "$CASE/pkill.log" ]] || fail "old cert hooked a quit or an open"
+assert_no_leftovers
+assert_user_data "old cert"
+pass "retired M1 signing certificate is refused"
 
 # --- a bundle signed by the Neo leaf is accepted ---
 new_case neocert
@@ -897,7 +1019,9 @@ run_sync "$CASE/out.txt" "$ZIPDIR/Skyline.zip"
 grep -q "REFUSING TO INSTALL" "$CASE/out.txt" || fail "other cert missing refusal"
 grep -q "not signed by the expected certificate" "$CASE/out.txt" || fail "other cert message changed"
 grep -q "allowed leaf SHA-1" "$CASE/out.txt" || fail "other cert did not name the allow-list"
-grep -q '7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6' "$CASE/codesign.log" || fail "other cert did not try the M1 leaf"
+if grep -q '7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6' "$CASE/codesign.log"; then
+  fail "other cert tried the retired M1 leaf"
+fi
 grep -qi '54F905943CCCFD406F9E8CE0089B192DCA6B7F30' "$CASE/codesign.log" || fail "other cert did not try the Neo leaf"
 if grep -qi '0123456789abcdef0123456789abcdef01234567' "$CASE/codesign.log"; then
   fail "other cert was treated as allowed"
@@ -910,8 +1034,266 @@ assert_no_leftovers
 assert_user_data "other cert"
 pass "other signing certificate is refused"
 
+# --- sourcing the installer has no side effects (D1-L1) ---
+new_case source-guard
+seed_old
+before="$(hash_file "$DEST/Contents/Info.plist"; hash_file "$DEST/OLD-MARKER")"
+(
+  # shellcheck source=install-verified.sh
+  source "$INSTALLER"
+  type app_pids >/dev/null
+  type acquire_lock >/dev/null
+  type quit_by_path >/dev/null
+  type probe_stage >/dev/null
+  echo ok > "$CASE/sourced"
+)
+[[ -f "$CASE/sourced" ]] || fail "sourcing returned from the caller"
+[[ ! -d "$TMPDIR/skyline-install.lock" ]] || fail "sourcing took the install lock"
+[[ ! -s "$CASE/open.log" ]] || fail "sourcing opened the app"
+after="$(hash_file "$DEST/Contents/Info.plist"; hash_file "$DEST/OLD-MARKER")"
+[[ "$before" == "$after" ]] || fail "sourcing changed DEST"
+set +e
+(
+  # shellcheck source=install-verified.sh
+  source "$INSTALLER"
+  echo ok > "$CASE/sourced-lock"
+  DEST="$CASE/nowhere.app"
+  LOCK_BASENAME="skyline-install.lock"
+  acquire_lock
+  [[ -d "$TMPDIR/skyline-install.lock" ]] || exit 9
+  release_lock
+  [[ ! -d "$TMPDIR/skyline-install.lock" ]] || exit 8
+)
+lock_rc=$?
+set -e
+[[ -f "$CASE/sourced-lock" ]] || fail "lock check never ran"
+[[ "$lock_rc" == 0 ]] || fail "sourced helpers could not take and release the lock (rc=$lock_rc)"
+pass "sourcing the installer does not install"
+
+# --- --no-relaunch is unsupported and touches nothing ---
+new_case no-relaunch
+prepare_zip 1
+write_good_sha
+seed_old
+before="$(hash_file "$DEST/Contents/Info.plist"; hash_file "$DEST/OLD-MARKER")"
+run_sync "$CASE/out.txt" --no-relaunch "$ZIPDIR/Skyline.zip"
+[[ "$RC" == 2 ]] || { cat "$CASE/out.txt" >&2; fail "no-relaunch rc=$RC"; }
+grep -q 'unsupported' "$CASE/out.txt" || fail "no-relaunch message"
+after="$(hash_file "$DEST/Contents/Info.plist"; hash_file "$DEST/OLD-MARKER")"
+[[ "$before" == "$after" ]] || fail "no-relaunch changed DEST"
+[[ ! -s "$CASE/open.log" && ! -s "$CASE/ps.log" && ! -s "$CASE/pgrep.log" && ! -s "$CASE/pkill.log" ]] || fail "no-relaunch hooked"
+[[ ! -d "$TMPDIR/skyline-install.lock" ]] || fail "no-relaunch took the lock"
+pass "--no-relaunch exits 2 before any install step"
+
+# --- a failed probe records a bad build and leaves DEST unchanged ---
+new_case probe-fail
+prepare_zip 1
+write_good_sha
+seed_old
+before="$(hash_file "$DEST/Contents/Info.plist"; hash_file "$DEST/OLD-MARKER")"
+export SKYLINE_START_PROBE="$FAKE/probe-fail"
+run_sync "$CASE/out.txt" --expect-build 1 "$ZIPDIR/Skyline.zip"
+[[ "$RC" == 1 ]] || { cat "$CASE/out.txt" >&2; fail "probe fail rc=$RC"; }
+grep -q 'start probe failed' "$CASE/out.txt" || fail "probe fail message"
+after="$(hash_file "$DEST/Contents/Info.plist"; hash_file "$DEST/OLD-MARKER")"
+[[ "$before" == "$after" ]] || fail "probe fail changed DEST"
+[[ "$(cat "$HOME/Library/Caches/com.briangage.Skyline/update-bad-build" 2>/dev/null || true)" == "1" ]] || fail "probe fail bad build"
+[[ ! -s "$CASE/open.log" ]] || fail "probe fail opened"
+pass "probe failure leaves the destination unchanged"
+
+# --- a hanging probe is killed by its own pid; a decoy sleep survives ---
+new_case probe-hang
+prepare_zip 1
+write_good_sha
+seed_old
+export SKYLINE_START_PROBE="$FAKE/probe-sleep"
+export SKYLINE_PROBE_TIMEOUT=1
+export SKYLINE_TEST_PROBE_PIDFILE="$CASE/probe.pid"
+sleep 60 &
+decoy=$!
+PIDS="$PIDS $decoy"
+run_sync "$CASE/out.txt" --expect-build 1 "$ZIPDIR/Skyline.zip"
+[[ "$RC" == 1 ]] || { cat "$CASE/out.txt" >&2; fail "probe hang rc=$RC"; }
+[[ -s "$CASE/probe.pid" ]] || fail "probe never started"
+probe_pid="$(cat "$CASE/probe.pid")"
+if kill -0 "$probe_pid" 2>/dev/null; then
+  kill -KILL "$probe_pid" 2>/dev/null || true
+  fail "hanging probe was still running"
+fi
+kill -0 "$decoy" 2>/dev/null || fail "probe timeout killed a decoy"
+kill -TERM "$decoy" 2>/dev/null || true
+[[ -f "$DEST/OLD-MARKER" ]] || fail "probe hang changed DEST"
+pass "probe timeout kills only its own child"
+
+# --- with the probe hook unset, the staged binary is invoked with a scrubbed environment ---
+new_case probe-env
+rm -rf "$CASE/src"
+mkdir -p "$CASE/src/Skyline.app/Contents/MacOS" "$CASE/src/Skyline.app/Contents/PlugIns/SkylineWidget.appex/Contents/MacOS"
+python3 - "$CASE/src/Skyline.app/Contents/Info.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], "wb") as handle:
+    plistlib.dump({"CFBundleIdentifier": "com.briangage.Skyline", "CFBundleVersion": "1"}, handle)
+PY
+printf 'w\n' > "$CASE/src/Skyline.app/Contents/PlugIns/SkylineWidget.appex/Contents/Info.plist"
+printf 'w\n' > "$CASE/src/Skyline.app/Contents/PlugIns/SkylineWidget.appex/Contents/MacOS/SkylineWidget"
+cat > "$CASE/src/Skyline.app/Contents/MacOS/Skyline" <<EOF
+#!/bin/bash
+printf '%s\\n' "\$@" > "$CASE/probe-args"
+env | sort > "$CASE/probe-env"
+exit 0
+EOF
+chmod +x "$CASE/src/Skyline.app/Contents/MacOS/Skyline"
+make_zip "$CASE/src/Skyline.app" "$ZIPDIR/Skyline.zip"
+write_good_sha
+seed_old
+unset SKYLINE_START_PROBE
+export DYLD_INSERT_LIBRARIES="/tmp/should-not-leak"
+run_sync "$CASE/out.txt" "$ZIPDIR/Skyline.zip"
+[[ "$RC" == 0 ]] || { cat "$CASE/out.txt" >&2; fail "probe env rc=$RC"; }
+[[ "$(cat "$CASE/probe-args")" == "-SkylineStartProbe" ]] || { cat "$CASE/probe-args" >&2; fail "probe args"; }
+grep -q '^PATH=/usr/bin:/bin:/usr/sbin:/sbin$' "$CASE/probe-env" || { cat "$CASE/probe-env" >&2; fail "probe PATH"; }
+grep -q "^HOME=$HOME$" "$CASE/probe-env" || fail "probe HOME"
+grep -q "^TMPDIR=$TMPDIR$" "$CASE/probe-env" || fail "probe TMPDIR"
+if grep -q '^DYLD_' "$CASE/probe-env"; then
+  fail "probe environment kept DYLD_"
+fi
+pass "start probe runs with the frozen environment"
+
+# --- open failure rolls the destination back ---
+new_case open-fail
+prepare_zip 1
+write_good_sha
+seed_old
+before="$(hash_file "$DEST/Contents/Info.plist"; hash_file "$DEST/OLD-MARKER")"
+export SKYLINE_TEST_OPEN_FAIL=1
+run_sync "$CASE/out.txt" --expect-build 1 "$ZIPDIR/Skyline.zip"
+[[ "$RC" == 1 ]] || { cat "$CASE/out.txt" >&2; fail "open fail rc=$RC"; }
+grep -q 'previous version restored' "$CASE/out.txt" || fail "open fail did not roll back"
+after="$(hash_file "$DEST/Contents/Info.plist"; hash_file "$DEST/OLD-MARKER")"
+[[ "$before" == "$after" ]] || fail "open fail left a different app"
+pass "open failure restores the previous app"
+
+# --- a missing, stale, or wrong health marker rolls back; a good one removes the backup ---
+new_case health-missing
+prepare_zip 1
+write_good_sha
+seed_old
+unset SKYLINE_TEST_HEALTH_PATH
+run_sync "$CASE/out.txt" --expect-build 1 "$ZIPDIR/Skyline.zip"
+[[ "$RC" == 1 ]] || { cat "$CASE/out.txt" >&2; fail "missing health rc=$RC"; }
+[[ -f "$DEST/OLD-MARKER" ]] || fail "missing health did not restore"
+[[ "$(cat "$HOME/Library/Caches/com.briangage.Skyline/update-bad-build" 2>/dev/null || true)" == "1" ]] || fail "missing health bad build"
+pass "missing health marker rolls back"
+
+new_case health-stale
+prepare_zip 1
+write_good_sha
+seed_old
+export SKYLINE_TEST_HEALTH_BODY=$'build=1\nwrittenAt=1'
+run_sync "$CASE/out.txt" --expect-build 1 "$ZIPDIR/Skyline.zip"
+[[ "$RC" == 1 ]] || { cat "$CASE/out.txt" >&2; fail "stale health rc=$RC"; }
+[[ -f "$DEST/OLD-MARKER" ]] || fail "stale health did not restore"
+pass "stale health marker rolls back"
+
+new_case health-wrong
+prepare_zip 1
+write_good_sha
+seed_old
+export SKYLINE_TEST_HEALTH_BODY=$'build=9\nwrittenAt=9999999999'
+run_sync "$CASE/out.txt" --expect-build 1 "$ZIPDIR/Skyline.zip"
+[[ "$RC" == 1 ]] || { cat "$CASE/out.txt" >&2; fail "wrong health rc=$RC"; }
+[[ -f "$DEST/OLD-MARKER" ]] || fail "wrong health did not restore"
+pass "health marker for a different build rolls back"
+
+# --- auto path refuses a missing sidecar; a share-id or QA-id zip is refused ---
+new_case autosha
+prepare_zip 1
+seed_old
+before="$(hash_file "$DEST/OLD-MARKER")"
+run_sync "$CASE/out.txt" --expect-build 1 "$ZIPDIR/Skyline.zip"
+[[ "$RC" == 1 ]] || { cat "$CASE/out.txt" >&2; fail "auto sidecar rc=$RC"; }
+grep -q 'Skyline.sha256 is missing' "$CASE/out.txt" || fail "auto sidecar message"
+[[ "$(hash_file "$DEST/OLD-MARKER")" == "$before" ]] || fail "auto sidecar changed DEST"
+[[ ! -s "$CASE/open.log" ]] || fail "auto sidecar opened"
+pass "auto path refuses a missing sidecar"
+
+new_case cross-share-zip
+rm -rf "$CASE/src"
+mkdir -p "$CASE/src/Skyline.app/Contents/MacOS" "$CASE/src/Skyline.app/Contents/PlugIns/SkylineWidget.appex/Contents/MacOS"
+python3 - "$CASE/src/Skyline.app/Contents/Info.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], "wb") as handle:
+    plistlib.dump({"CFBundleIdentifier": "com.briangage.Skyline.share", "CFBundleVersion": "1"}, handle)
+PY
+printf 'w\n' > "$CASE/src/Skyline.app/Contents/PlugIns/SkylineWidget.appex/Contents/Info.plist"
+printf 'w\n' > "$CASE/src/Skyline.app/Contents/PlugIns/SkylineWidget.appex/Contents/MacOS/SkylineWidget"
+printf 'b\n' > "$CASE/src/Skyline.app/Contents/MacOS/Skyline"
+make_zip "$CASE/src/Skyline.app" "$ZIPDIR/Skyline.zip"
+write_good_sha
+seed_old
+run_sync "$CASE/out.txt" "$ZIPDIR/Skyline.zip"
+[[ "$RC" == 1 ]] || { cat "$CASE/out.txt" >&2; fail "share zip on main rc=$RC"; }
+[[ -f "$DEST/OLD-MARKER" ]] || fail "share zip replaced the main app"
+pass "main installer refuses a share-id zip"
+
+new_case cross-qa
+rm -rf "$CASE/src"
+mkdir -p "$CASE/src/Skyline.app/Contents/MacOS" "$CASE/src/Skyline.app/Contents/PlugIns/SkylineWidget.appex/Contents/MacOS"
+python3 - "$CASE/src/Skyline.app/Contents/Info.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], "wb") as handle:
+    plistlib.dump({"CFBundleIdentifier": "com.briangage.Skyline.qa", "CFBundleVersion": "1"}, handle)
+PY
+printf 'w\n' > "$CASE/src/Skyline.app/Contents/PlugIns/SkylineWidget.appex/Contents/Info.plist"
+printf 'w\n' > "$CASE/src/Skyline.app/Contents/PlugIns/SkylineWidget.appex/Contents/MacOS/SkylineWidget"
+printf 'b\n' > "$CASE/src/Skyline.app/Contents/MacOS/Skyline"
+make_zip "$CASE/src/Skyline.app" "$ZIPDIR/Skyline.zip"
+write_good_sha
+seed_old
+run_sync "$CASE/out.txt" "$ZIPDIR/Skyline.zip"
+[[ "$RC" == 1 ]] || fail "QA zip rc=$RC"
+[[ -f "$DEST/OLD-MARKER" ]] || fail "QA zip replaced the app"
+pass "main installer refuses a QA bundle id"
+
+new_case cross-dest
+prepare_zip 1
+write_good_sha
+mkdir -p "$DEST/Contents"
+python3 - "$DEST/Contents/Info.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], "wb") as handle:
+    plistlib.dump({"CFBundleIdentifier": "com.briangage.Skyline.share", "CFBundleVersion": "1"}, handle)
+PY
+printf 'OLD\n' > "$DEST/OLD-MARKER"
+before="$(hash_file "$DEST/Contents/Info.plist"; hash_file "$DEST/OLD-MARKER")"
+run_sync "$CASE/out.txt" "$ZIPDIR/Skyline.zip"
+[[ "$RC" == 1 ]] || { cat "$CASE/out.txt" >&2; fail "cross dest rc=$RC"; }
+grep -q 'is not com.briangage.Skyline' "$CASE/out.txt" || fail "cross dest message"
+after="$(hash_file "$DEST/Contents/Info.plist"; hash_file "$DEST/OLD-MARKER")"
+[[ "$before" == "$after" ]] || fail "cross dest changed DEST"
+[[ ! -s "$CASE/open.log" && ! -s "$CASE/ps.log" ]] || fail "cross dest quit or opened"
+pass "main installer refuses a destination with another bundle id"
+
+# --- a symlink entry in the zip is refused ---
+new_case symlink-zip
+python3 - "$ZIPDIR/Skyline.zip" <<'PY'
+import os, stat, zipfile, sys
+info = zipfile.ZipInfo("Skyline.app/Contents/MacOS/Skyline")
+info.create_system = 3
+info.external_attr = (stat.S_IFLNK | 0o777) << 16
+with zipfile.ZipFile(sys.argv[1], "w") as archive:
+    archive.writestr(info, "target")
+PY
+write_good_sha
+seed_old
+run_sync "$CASE/out.txt" "$ZIPDIR/Skyline.zip"
+[[ "$RC" == 1 ]] || { cat "$CASE/out.txt" >&2; fail "symlink zip rc=$RC"; }
+grep -q 'symlink' "$CASE/out.txt" || fail "symlink message"
+[[ -f "$DEST/OLD-MARKER" ]] || fail "symlink zip replaced the app"
+pass "symlink zip entry is refused"
+
 if [[ -x "$ROOT/scripts/test-share-variant.sh" ]]; then
-  /bin/bash "$ROOT/scripts/test-share-variant.sh"
+  "$BASH_BIN" "$ROOT/scripts/test-share-variant.sh"
 fi
 
 echo "ALL PASS"
