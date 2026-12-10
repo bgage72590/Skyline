@@ -158,9 +158,11 @@ struct ShareVariantTests {
         #expect(strict.refusal(.init(updateInFlight: true)) == .inFlight)
         #expect(strict.refusal(.init(markerPresent: true)) == .inFlight)
         #expect(strict.refusal(.init(lockPresent: true)) == .inFlight)
-        #expect(strict.refusal(.init(windowVisible: true, atQuit: true, userInitiatedQuit: true)) == nil)
-        #expect(strict.refusal(.init(atQuit: true, userInitiatedQuit: false)) == .windowVisible)
+        #expect(strict.refusal(.init(windowVisible: true, atQuit: true, userInitiatedQuit: true)) == .windowVisible)
+        #expect(strict.refusal(.init(atQuit: true, userInitiatedQuit: false)) == nil)
         #expect(strict.refusal(.init(radarPlaying: true, atQuit: true, userInitiatedQuit: true)) == .radarPlaying)
+        #expect(TerminationPolicy.effects(userInitiatedQuit: true) == [.writeHealthMarker])
+        #expect(TerminationPolicy.effects(userInitiatedQuit: false) == [.writeHealthMarker])
         #expect(QuitPolicy.isUserInitiatedTermination(.menuBarQuit))
         #expect(QuitPolicy.isUserInitiatedTermination(.quitCompletely))
         #expect(!QuitPolicy.isUserInitiatedTermination(.commandQ))
@@ -194,13 +196,13 @@ struct ShareVariantTests {
         let items = [
             LaunchSweep.Item(name: ".Skyline.app.new.1", ageSeconds: 90_000),
             LaunchSweep.Item(name: ".Skyline.app.new.2", ageSeconds: 10),
-            LaunchSweep.Item(name: ".Skyline.app.previous.1", ageSeconds: 90_000)
+            LaunchSweep.Item(name: ".Skyline.app.previous.1", ageSeconds: 90_000, bundleVersion: 11)
         ]
-        #expect(LaunchSweep.namesToRemove(items: items, destinationExists: true, healthMatchesRunningBuild: false)
+        #expect(LaunchSweep.namesToRemove(items: items, destinationExists: true, markerBuild: nil, runningBuild: 12)
             == [".Skyline.app.new.1"])
-        #expect(LaunchSweep.namesToRemove(items: items, destinationExists: false, healthMatchesRunningBuild: true)
+        #expect(LaunchSweep.namesToRemove(items: items, destinationExists: false, markerBuild: 12, runningBuild: 12)
             == [".Skyline.app.new.1"])
-        #expect(LaunchSweep.namesToRemove(items: items, destinationExists: true, healthMatchesRunningBuild: true)
+        #expect(LaunchSweep.namesToRemove(items: items, destinationExists: true, markerBuild: 12, runningBuild: 12)
             == [".Skyline.app.new.1", ".Skyline.app.previous.1"])
     }
 
@@ -217,12 +219,12 @@ struct ShareVariantTests {
         #expect(made.environment.keys.sorted() == ["HOME", "PATH", "SKYLINE_INSTALL_DEST", "TMPDIR"])
         #expect(made.environment["PATH"] == ShareInstallCommand.fixedPATH)
         #expect(made.environment["SKYLINE_INSTALL_DEST"] == "/Applications/Skyline.app")
-        let atQuit = ShareInstallCommand.make(
-            kind: .atQuit, installer: "/i", zip: "/z", expectBuild: 2, newerThan: 1,
-            dest: "/d", home: "/h", tmpdir: "/t", resultLog: "/l/skyline-share-update-q.txt")
-        #expect(atQuit.installerArguments.contains("--no-relaunch"))
-        #expect(atQuit.shell.contains("rm -f"))
-        #expect(!atQuit.shell.contains("mv -f"))
+        let automatic = ShareInstallCommand.make(
+            kind: .automatic, installer: "/i", zip: "/z", expectBuild: 2, newerThan: 1,
+            dest: "/d", home: "/h", tmpdir: "/t", resultLog: "/l/skyline-share-autoupdate-q.txt")
+        #expect(!automatic.installerArguments.contains("--no-relaunch"))
+        #expect(automatic.shell.contains("rm -f"))
+        #expect(!automatic.shell.contains("mv -f"))
         let manual = ShareInstallCommand.make(
             kind: .manual, installer: "/i", zip: "/z", expectBuild: 2, newerThan: 1,
             dest: "/d", home: "/h", tmpdir: "/t", resultLog: "/l/skyline-share-update-m.txt")
@@ -230,21 +232,19 @@ struct ShareVariantTests {
         #expect(ShareInstallCommand.isShareFailureLogName("skyline-share-update-m.txt"))
         #expect(!ShareInstallCommand.isShareFailureLogName("skyline-update-m.txt"))
         #expect(!ShareInstallCommand.isShareFailureLogName("skyline-share-update-m.txt.partial"))
-        #expect(UpdateScript.isFailureLogName("skyline-update-m.txt"))
-        #expect(!UpdateScript.isFailureLogName("skyline-share-update-m.txt"))
-        let pinned = UpdateScript.command(installer: "/A/install-verified.sh", newerThan: 117,
-                                          zip: "/I/Skyline.zip", resultLog: "/L/skyline-update-one.txt")
-        #expect(pinned.contains("open -a Skyline"))
+        #expect(!ShareInstallCommand.isShareFailureLogName("skyline-share-autoupdate-m.txt"))
+        #expect(InstallCommand.shownToUser("skyline-update-m.txt", identity: SkylineIdentity.defaultBundleID))
+        #expect(!InstallCommand.shownToUser("skyline-share-update-m.txt", identity: SkylineIdentity.defaultBundleID))
         #expect(ShareInstallCommand.lockName == "skyline-share-install.lock")
         #expect(ShareInstallCommand.logPrefix == "skyline-share-update-")
-        for kind in [ShareInstallCommand.Kind.automatic, .manual, .atQuit, .preflight] {
+        for kind in [ShareInstallCommand.Kind.automatic, .manual, .preflight] {
             let shell = ShareInstallCommand.make(
                 kind: kind, installer: "/i", zip: "/z", expectBuild: 2, newerThan: 1,
                 dest: "/d", home: "/h", tmpdir: "/t", resultLog: "/l/skyline-share-update-x.txt").shell
             #expect(!shell.contains("open "))
             #expect(!shell.contains("open -a"))
+            #expect(!shell.contains("--no-relaunch"))
         }
-        #expect(atQuit.installerArguments.contains("--no-relaunch"))
         #expect(!manual.installerArguments.contains("--no-relaunch"))
         #expect(!made.installerArguments.contains("--no-relaunch"))
     }
@@ -257,13 +257,13 @@ struct ShareVariantTests {
         let calls = lines.indices.filter { lines[$0].contains("showUpdateResultIfNeeded()") }
         #expect(calls.count == 1)
         let idx = try #require(calls.first)
-        #expect(lines[idx - 1].trimmingCharacters(in: .whitespaces) == "#if !SKYLINE_SHARE")
-        #expect(lines[idx + 1].trimmingCharacters(in: .whitespaces) == "#endif")
-        #expect(app.contains("ShareManualUpdate.showResultIfNeeded()"))
-        #expect(UpdateScript.isFailureLogName("skyline-update-1.txt"))
-        #expect(!UpdateScript.isFailureLogName("skyline-share-update-1.txt"))
-        #expect(ShareInstallCommand.isShareFailureLogName("skyline-share-update-1.txt"))
-        #expect(!ShareInstallCommand.isShareFailureLogName("skyline-update-1.txt"))
+        #expect(!lines[idx - 1].contains("#if"))
+        #expect(InstallCommand.shownToUser("skyline-update-1.txt", identity: SkylineIdentity.defaultBundleID))
+        #expect(!InstallCommand.shownToUser("skyline-share-update-1.txt", identity: SkylineIdentity.defaultBundleID))
+        #expect(!InstallCommand.shownToUser("skyline-autoupdate-1.txt", identity: SkylineIdentity.defaultBundleID))
+        #expect(InstallCommand.shownToUser("skyline-share-update-1.txt", identity: SkylineIdentity.shareBundleID))
+        #expect(!InstallCommand.shownToUser("skyline-share-autoupdate-1.txt", identity: SkylineIdentity.shareBundleID))
+        #expect(!InstallCommand.shownToUser("skyline-update-1.txt", identity: SkylineIdentity.shareBundleID))
     }
 
     @Test func attributionCopyIsPinned() throws {

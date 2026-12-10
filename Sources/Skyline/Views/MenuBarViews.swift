@@ -220,11 +220,7 @@ struct MenuBarContentView: View {
                         Button("Settings…") { GlobalHotkey.closePanel(); AppExit.openSettings() }
                         Button(updates.downloadingTitle ?? "Check for Updates…") {
                             GlobalHotkey.closePanel()
-                            #if SKYLINE_SHARE
-                            ShareManualUpdate.check()
-                            #else
-                            Updater.checkForUpdates()
-                            #endif
+                            UpdateAlerts.check()
                         }
                             .disabled(updates.isPending)
                         Divider()

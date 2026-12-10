@@ -93,6 +93,8 @@ struct SettingsView: View {
 
             #if SKYLINE_SHARE
             ShareSyncSection()
+            #elseif SKYLINE_QA_IDENTITY
+            QASyncSection()
             #else
             SyncSection()
             #endif
@@ -286,19 +288,39 @@ enum LoginItem {
 
 /// Settings › Privacy & energy (L23): what Skyline keeps, a reset, and how much it's doing.
 /// Polish 1 and 2: where cities and settings sync, and updating from the build Mac's iCloud zip.
+struct AutomaticUpdateRow: View {
+    @State private var automatic = AutoUpdater.isEnabled
+    private let updates = UpdateActivity.shared
+
+    var body: some View {
+        Toggle("Install updates automatically", isOn: $automatic)
+            .onChange(of: automatic) { _, on in AutoUpdater.setEnabled(on) }
+        Text(AutoUpdater.statusLine)
+            .font(.caption).foregroundStyle(.secondary)
+        Button(updates.downloadingTitle ?? "Update Skyline…") { UpdateAlerts.check() }
+            .disabled(updates.isPending)
+    }
+}
+
 #if SKYLINE_SHARE
 struct ShareSyncSection: View {
-    @State private var automatic = ShareAutoUpdate.isEnabled
-
     var body: some View {
         Section("This Mac") {
             Text("Cities stay on this Mac. Updates come from iCloud Drive/Skyline-Releases, a releases-only folder. Nothing here reads or writes the Skyline sync or accuracy files.")
                 .font(.callout).foregroundStyle(.secondary)
-            Toggle("Install updates automatically", isOn: $automatic)
-                .onChange(of: automatic) { _, on in ShareAutoUpdate.setEnabled(on) }
-            Text(ShareAutoUpdate.statusLine)
-                .font(.caption).foregroundStyle(.secondary)
-            Button("Update Skyline…") { ShareManualUpdate.check() }
+            AutomaticUpdateRow()
+        }
+    }
+}
+#endif
+
+#if SKYLINE_QA_IDENTITY
+struct QASyncSection: View {
+    var body: some View {
+        Section("This Mac") {
+            Text("Cities stay on this Mac. Updates come from \(ReleaseFeed.qaReleasesDirectoryName()). This copy does not sync.")
+                .font(.callout).foregroundStyle(.secondary)
+            AutomaticUpdateRow()
         }
     }
 }
@@ -315,6 +337,7 @@ struct SyncSection: View {
             Section("Sync & updates") {
                 Text("iCloud Drive is off on this Mac; cities stay on this Mac.")
                     .font(.callout).foregroundStyle(.secondary)
+                AutomaticUpdateRow()
             }
         }
     }
@@ -323,7 +346,6 @@ struct SyncSection: View {
 struct SyncSectionBody: View {
     var store: WeatherStore
     var sync: SyncCoordinator
-    private let updates = UpdateActivity.shared
 
     var body: some View {
         Section("Sync & updates") {
@@ -345,18 +367,8 @@ struct SyncSectionBody: View {
                 Button("Sync Now") { sync.pushNow() }
                     .disabled(sync.fileURL == nil)
             }
-            HStack {
-                Text("Build \(Updater.installedBuild)").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button(updates.downloadingTitle ?? "Update Skyline…") {
-                    #if SKYLINE_SHARE
-                    ShareManualUpdate.check()
-                    #else
-                    Updater.checkForUpdates()
-                    #endif
-                }
-                    .disabled(updates.isPending)
-            }
+            Text("Build \(Updater.installedBuild)").font(.caption).foregroundStyle(.secondary)
+            AutomaticUpdateRow()
         }
     }
 }

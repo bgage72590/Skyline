@@ -24,6 +24,14 @@ jobs:
       - name: swift test
         shell: bash
         run: swift test 2>&1 | tee test.log
+      - name: Default variant
+        shell: bash
+        run: |
+          swift build 2>&1 | tee default-build.log
+          if grep -E ': warning:' default-build.log; then
+            echo "default variant build has warnings" >&2
+            exit 1
+          fi
       - name: Share variant
         shell: bash
         run: |
@@ -32,6 +40,33 @@ jobs:
             echo "share variant build has warnings" >&2
             exit 1
           fi
+      - name: QA variant
+        shell: bash
+        run: |
+          swift build -Xswiftc -DSKYLINE_QA_IDENTITY 2>&1 | tee qa-build.log
+          if grep -E ': warning:' qa-build.log; then
+            echo "QA variant build has warnings" >&2
+            exit 1
+          fi
+      - name: Release feed strings
+        shell: bash
+        run: |
+          check() {
+            local variant="$1" flag="$2" scratch="$3"
+            local args=(-c release --product SkylineCore --scratch-path "$scratch")
+            if [[ -n "$flag" ]]; then
+              args+=(-Xswiftc "$flag")
+            fi
+            swift build "${args[@]}"
+            local bin
+            bin="$(swift build "${args[@]}" --show-bin-path)"
+            local lib
+            lib="$(echo "$bin"/libSkylineCore.*)"
+            scripts/check-feed-resolvers.sh --binary "$lib" --variant "$variant"
+          }
+          check default "" "$RUNNER_TEMP/rel-default"
+          check share -DSKYLINE_SHARE "$RUNNER_TEMP/rel-share"
+          check qa -DSKYLINE_QA_IDENTITY "$RUNNER_TEMP/rel-qa"
       - name: Summary
         if: always()
         run: grep -E "Executed [0-9]+ tests" test.log | tail -1 >> "$GITHUB_STEP_SUMMARY" || true

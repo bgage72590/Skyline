@@ -13,6 +13,7 @@ public enum AutoUpdateReason: String, Equatable, Sendable, Error, CaseIterable {
     case scrubbing = "scrubbing"
     case windowVisible = "window_visible"
     case dropdownOpen = "dropdown_open"
+    case quietPeriod = "quiet_period"
     case inFlight = "in_flight"
     case preflightFailed = "preflight_failed"
     case notNewer = "not_newer"
@@ -51,8 +52,10 @@ public enum AutoUpdateDestination {
         }
     }
 
-    public static func resolve(_ input: Input) -> Result<String, AutoUpdateReason> {
-        guard input.bundleIdentifier == SkylineIdentity.shareBundleID else {
+    /// `bakedID` is this binary's identity. The default keeps the share table used by existing tests;
+    /// the app passes `SkylineIdentity.bundleID`.
+    public static func resolve(_ input: Input, bakedID: String = SkylineIdentity.shareBundleID) -> Result<String, AutoUpdateReason> {
+        guard input.bundleIdentifier == bakedID else {
             return .failure(.notShareIdentity)
         }
         guard input.isApp || input.path.hasSuffix(".app") else { return .failure(.notApp) }
@@ -166,10 +169,19 @@ public struct AutoUpdateGate: Equatable, Sendable {
         public var lockPresent: Bool
         public var atQuit: Bool
         public var userInitiatedQuit: Bool
+        public var settingsVisible: Bool
+        public var alertOrSheetVisible: Bool
+        /// Seconds since the last window, dropdown, or Settings close, or a later app activation.
+        /// Nil means that quiet mark has not been set.
+        public var secondsSinceQuietMark: TimeInterval?
+        /// The user clicked Update. Window, dropdown, and the quiet period do not apply.
+        public var manualConsent: Bool
 
         public init(radarPlaying: Bool = false, scrubbing: Bool = false, windowVisible: Bool = false,
                     dropdownOpen: Bool = false, updateInFlight: Bool = false, markerPresent: Bool = false,
-                    lockPresent: Bool = false, atQuit: Bool = false, userInitiatedQuit: Bool = false) {
+                    lockPresent: Bool = false, atQuit: Bool = false, userInitiatedQuit: Bool = false,
+                    settingsVisible: Bool = false, alertOrSheetVisible: Bool = false,
+                    secondsSinceQuietMark: TimeInterval? = nil, manualConsent: Bool = false) {
             self.radarPlaying = radarPlaying
             self.scrubbing = scrubbing
             self.windowVisible = windowVisible
@@ -179,8 +191,14 @@ public struct AutoUpdateGate: Equatable, Sendable {
             self.lockPresent = lockPresent
             self.atQuit = atQuit
             self.userInitiatedQuit = userInitiatedQuit
+            self.settingsVisible = settingsVisible
+            self.alertOrSheetVisible = alertOrSheetVisible
+            self.secondsSinceQuietMark = secondsSinceQuietMark
+            self.manualConsent = manualConsent
         }
     }
+
+    public static let quietPeriod: TimeInterval = 120
 
     public var policy: Policy
 
@@ -188,19 +206,31 @@ public struct AutoUpdateGate: Equatable, Sendable {
 
     public func allows(_ state: State) -> Bool { refusal(state) == nil }
 
-    public func refusal(_ state: State) -> AutoUpdateReason? {
-        if state.radarPlaying { return .radarPlaying }
-        if state.scrubbing { return .scrubbing }
-        if state.dropdownOpen { return .dropdownOpen }
-        if state.updateInFlight || state.markerPresent || state.lockPresent { return .inFlight }
-        if state.atQuit {
-            return state.userInitiatedQuit ? nil : .windowVisible
+    public func refusal(_ state: State) -> AutoUpdateReason? { refusals(state).first }
+
+    /// Every reason the gate is refusing. A quiet-period retry is allowed only when each one is a
+    /// visible window, the dropdown, or the 120 s quiet period.
+    public func refusals(_ state: State) -> [AutoUpdateReason] {
+        var reasons: [AutoUpdateReason] = []
+        if state.radarPlaying { reasons.append(.radarPlaying) }
+        if state.scrubbing { reasons.append(.scrubbing) }
+        if state.dropdownOpen && !state.manualConsent { reasons.append(.dropdownOpen) }
+        if state.updateInFlight || state.markerPresent || state.lockPresent { reasons.append(.inFlight) }
+        // At-quit installs are gone: `atQuit` does not bypass a visible window.
+        if policy == .noVisibleWindow && !state.manualConsent {
+            if state.windowVisible || state.settingsVisible || state.alertOrSheetVisible {
+                reasons.append(.windowVisible)
+            }
+            if let elapsed = state.secondsSinceQuietMark, elapsed < Self.quietPeriod {
+                reasons.append(.quietPeriod)
+            }
         }
-        switch policy {
-        case .noVisibleWindow:
-            return state.windowVisible ? .windowVisible : nil
-        case .radarOnly:
-            return nil
+        return reasons
+    }
+
+    public static func defersUntilIdle(_ reasons: [AutoUpdateReason]) -> Bool {
+        !reasons.isEmpty && reasons.allSatisfy {
+            $0 == .windowVisible || $0 == .dropdownOpen || $0 == .quietPeriod
         }
     }
 }
@@ -248,6 +278,8 @@ public enum ReleaseSet {
 
 public enum AutoUpdateSchedule {
     public static let interval: TimeInterval = 4 * 60 * 60
+    /// Wake and activate checks. The 4 h loop uses `interval`. A quiet-period re-check does not.
+    public static let foregroundMinimum: TimeInterval = 30 * 60
     public static let healthDelay: TimeInterval = 20
     public static let installerHealthWait: TimeInterval = 90
     public static let downloadTimeout: TimeInterval = 120
@@ -259,6 +291,25 @@ public enum AutoUpdateSchedule {
         guard enabled else { return false }
         guard let lastCheck else { return true }
         return now.timeIntervalSince(lastCheck) >= interval
+    }
+
+    public static func shouldCheckOnForeground(lastCheck: Date?, now: Date, enabled: Bool) -> Bool {
+        guard enabled else { return false }
+        guard let lastCheck else { return true }
+        return now.timeIntervalSince(lastCheck) >= foregroundMinimum
+    }
+
+    /// How many of `events` actually run a check when each accepted event becomes the last check.
+    public static func foregroundCheckCount(lastCheck: Date?, events: [Date], enabled: Bool = true) -> Int {
+        var last = lastCheck
+        var count = 0
+        for now in events {
+            if shouldCheckOnForeground(lastCheck: last, now: now, enabled: enabled) {
+                count += 1
+                last = now
+            }
+        }
+        return count
     }
 }
 
@@ -310,38 +361,45 @@ public enum LaunchSweep {
     public struct Item: Equatable, Sendable {
         public var name: String
         public var ageSeconds: TimeInterval
-        public init(name: String, ageSeconds: TimeInterval) {
+        /// CFBundleVersion of a `.previous.` backup. Nil means the sweep cannot prove it is older.
+        public var bundleVersion: Int?
+        public init(name: String, ageSeconds: TimeInterval, bundleVersion: Int? = nil) {
             self.name = name
             self.ageSeconds = ageSeconds
+            self.bundleVersion = bundleVersion
         }
     }
 
     public static let staleStageAge: TimeInterval = 24 * 60 * 60
 
-    public static func namesToRemove(items: [Item], destinationExists: Bool, healthMatchesRunningBuild: Bool) -> [String] {
+    /// A backup is removed only when the health marker names the running build, that build is
+    /// strictly newer than the backup, and DEST still exists.
+    public static func namesToRemove(items: [Item], destinationExists: Bool, markerBuild: Int?,
+                                     runningBuild: Int) -> [String] {
         var out: [String] = []
         for item in items where item.name.contains(".Skyline.app.new.") && item.ageSeconds >= staleStageAge {
             out.append(item.name)
         }
-        if destinationExists && healthMatchesRunningBuild {
+        let healthy = destinationExists && markerBuild == runningBuild
+        if healthy {
             for item in items where item.name.contains(".Skyline.app.previous.") {
-                out.append(item.name)
+                if let version = item.bundleVersion, runningBuild > version {
+                    out.append(item.name)
+                }
             }
         }
         return out
     }
 }
 
-/// The command the share app uses to spawn its baked installer. The default `UpdateScript.command` is separate.
-public enum ShareInstallCommand {
-    public static let logPrefix = "skyline-share-update-"
-    public static let lockName = "skyline-share-install.lock"
+/// Installer invocation for every identity. Automatic logs are deleted and never shown.
+/// Manual failures keep a log the identity's `showUpdateResultIfNeeded` can read.
+public enum InstallCommand {
     public static let fixedPATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 
     public enum Kind: Equatable, Sendable {
         case preflight
         case automatic
-        case atQuit
         case manual
     }
 
@@ -350,6 +408,24 @@ public enum ShareInstallCommand {
         public var environment: [String: String]
         public var shell: String
         public var opensByName: Bool
+    }
+
+    public static func autoLogPrefix(identity: String) -> String {
+        if identity == SkylineIdentity.shareBundleID { return "skyline-share-autoupdate-" }
+        if identity == SkylineIdentity.qaBundleID { return "skyline-qa-autoupdate-" }
+        return "skyline-autoupdate-"
+    }
+
+    public static func manualLogPrefix(identity: String) -> String {
+        if identity == SkylineIdentity.shareBundleID { return "skyline-share-update-" }
+        if identity == SkylineIdentity.qaBundleID { return "skyline-qa-update-" }
+        return "skyline-update-"
+    }
+
+    public static func lockName(identity: String) -> String {
+        if identity == SkylineIdentity.shareBundleID { return "skyline-share-install.lock" }
+        if identity == SkylineIdentity.qaBundleID { return "skyline-qa-install.lock" }
+        return "skyline-install.lock"
     }
 
     public static func environment(home: String, tmpdir: String, dest: String) -> [String: String] {
@@ -369,16 +445,13 @@ public enum ShareInstallCommand {
             args += ["--preflight", "--expect-build", String(expectBuild), "--newer-than", String(newerThan), zip]
         case .automatic, .manual:
             args += ["--expect-build", String(expectBuild), "--newer-than", String(newerThan), zip]
-        case .atQuit:
-            args += ["--no-relaunch", "--expect-build", String(expectBuild), "--newer-than", String(newerThan), zip]
         }
         let env = environment(home: home, tmpdir: tmpdir, dest: dest)
         let quotedLog = shellQuote(resultLog)
         let quotedPartial = shellQuote(resultLog + ".partial")
         let joined = args.map(shellQuote).joined(separator: " ")
-        let deleteOnFailure = kind == .automatic || kind == .atQuit
         let failure: String
-        if deleteOnFailure {
+        if kind == .automatic {
             failure = "rm -f \(quotedPartial) \(quotedLog)"
         } else {
             failure = "mv -f \(quotedPartial) \(quotedLog)"
@@ -398,9 +471,213 @@ public enum ShareInstallCommand {
         "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    public static func isShareFailureLogName(_ name: String) -> Bool {
+    public static func manualLogFileName(token: String, identity: String) -> String {
+        manualLogPrefix(identity: identity) + token + ".txt"
+    }
+
+    public static func isManualFailureLog(_ name: String, identity: String) -> Bool {
         if name.hasSuffix(".partial") { return false }
-        return name.hasPrefix(logPrefix) && name.hasSuffix(".txt")
+        if identity == SkylineIdentity.defaultBundleID && name == "skyline-update-result.txt" { return true }
+        let prefix = manualLogPrefix(identity: identity)
+        return name.hasPrefix(prefix) && name.hasSuffix(".txt")
+    }
+
+    public static func isAutoLog(_ name: String, identity: String) -> Bool {
+        if name.hasSuffix(".partial") { return false }
+        let prefix = autoLogPrefix(identity: identity)
+        return name.hasPrefix(prefix) && name.hasSuffix(".txt")
+    }
+
+    /// True only for a manual failure log. Automatic logs are never shown.
+    public static func shownToUser(_ name: String, identity: String) -> Bool {
+        isManualFailureLog(name, identity: identity)
+    }
+}
+
+/// Share-identity view of `InstallCommand`. Manual logs stay `skyline-share-update-`.
+public enum ShareInstallCommand {
+    public static let logPrefix = InstallCommand.manualLogPrefix(identity: SkylineIdentity.shareBundleID)
+    public static let lockName = InstallCommand.lockName(identity: SkylineIdentity.shareBundleID)
+    public static let fixedPATH = InstallCommand.fixedPATH
+    public typealias Kind = InstallCommand.Kind
+    public typealias Invocation = InstallCommand.Invocation
+
+    public static func environment(home: String, tmpdir: String, dest: String) -> [String: String] {
+        InstallCommand.environment(home: home, tmpdir: tmpdir, dest: dest)
+    }
+
+    public static func make(kind: Kind, installer: String, zip: String, expectBuild: Int, newerThan: Int,
+                            dest: String, home: String, tmpdir: String, resultLog: String) -> Invocation {
+        InstallCommand.make(kind: kind, installer: installer, zip: zip, expectBuild: expectBuild,
+                            newerThan: newerThan, dest: dest, home: home, tmpdir: tmpdir, resultLog: resultLog)
+    }
+
+    public static func shellQuote(_ s: String) -> String { InstallCommand.shellQuote(s) }
+
+    public static func isShareFailureLogName(_ name: String) -> Bool {
+        InstallCommand.isManualFailureLog(name, identity: SkylineIdentity.shareBundleID)
+    }
+}
+
+public enum UpdateDecision {
+    public enum Outcome: Equatable, Sendable {
+        case current(Int)
+        case notCurrent
+        case refused(AutoUpdateReason)
+        case ready(Int)
+    }
+
+    public struct Input: Equatable, Sendable {
+        public var versionReady: Bool
+        public var sidecarReady: Bool
+        public var zipReady: Bool
+        public var version: Int?
+        public var running: Int
+        public var badBuild: Int?
+        public var sidecarSHA: String?
+        public var zipSHA: String?
+
+        public init(versionReady: Bool, sidecarReady: Bool, zipReady: Bool, version: Int?, running: Int,
+                    badBuild: Int?, sidecarSHA: String?, zipSHA: String?) {
+            self.versionReady = versionReady
+            self.sidecarReady = sidecarReady
+            self.zipReady = zipReady
+            self.version = version
+            self.running = running
+            self.badBuild = badBuild
+            self.sidecarSHA = sidecarSHA
+            self.zipSHA = zipSHA
+        }
+    }
+
+    /// Version and sidecar must be ready before a decision. A zip must be ready before preflight.
+    public static func decide(_ input: Input) -> Outcome {
+        if !input.versionReady || !input.sidecarReady { return .notCurrent }
+        guard let version = input.version else { return .refused(.inconsistentFolder) }
+        if version <= input.running { return .current(input.running) }
+        if let bad = input.badBuild, version <= bad { return .refused(.badBuild) }
+        if !input.zipReady { return .notCurrent }
+        guard let sidecar = input.sidecarSHA, let zipSHA = input.zipSHA else {
+            return .refused(.inconsistentFolder)
+        }
+        if let reason = ReleaseSet.refusal(version: version, running: input.running, badBuild: input.badBuild,
+                                           sidecarSHA: sidecar, zipSHA: zipSHA) {
+            if reason == .notNewer { return .current(input.running) }
+            return .refused(reason)
+        }
+        return .ready(version)
+    }
+}
+
+public enum ManualUpdateCopy {
+    public static let syncing = "Try again in a few minutes once iCloud finishes syncing."
+    public static let couldNotVerify = "Nothing changed. Get the latest Install Skyline.command from the releases folder and run it, or try again later."
+
+    public static func notNewer(build: Int) -> String {
+        "This Mac already has the latest build (\(build))."
+    }
+
+    public static func badBuild(build: Int) -> String {
+        "Build \(build) failed its check on this Mac and won't be reinstalled automatically. Install a newer build when one is published, or use Install Skyline.command from the releases folder to reinstall by hand."
+    }
+
+    public static func body(reason: AutoUpdateReason, build: Int) -> String {
+        switch reason {
+        case .notCurrent, .timedOut:
+            return syncing
+        case .notNewer:
+            return notNewer(build: build)
+        case .badBuild:
+            return badBuild(build: build)
+        case .inconsistentFolder, .probeFailed, .preflightFailed:
+            return couldNotVerify
+        case .radarPlaying, .scrubbing:
+            return "Pause the radar, then try Update Skyline… again."
+        case .inFlight:
+            return "Wait for the update already running on this Mac to finish, then try again."
+        case .disabled:
+            return "Turn automatic updates on in Settings, or use Install Skyline.command from the releases folder."
+        case .windowVisible, .dropdownOpen, .quietPeriod:
+            return "Close Skyline's windows and try again in a couple of minutes, or use Install Skyline.command from the releases folder."
+        case .destNotAllowed, .notShareIdentity, .notApp, .symlink, .parentNotWritable, .translocated,
+             .readOnly, .releasesDirRefused, .ok:
+            return couldNotVerify
+        }
+    }
+}
+
+/// In-memory quiet-period retries. The count is not written to disk and resets on the local day.
+public enum AutoUpdateRetry {
+    public static let delay: TimeInterval = 5 * 60
+    public static let dailyCap = 12
+
+    public struct Budget: Equatable, Sendable {
+        public var count: Int
+        public var day: Date?
+        public init(count: Int = 0, day: Date? = nil) {
+            self.count = count
+            self.day = day
+        }
+    }
+
+    public enum Decision: Equatable, Sendable {
+        case retry(after: TimeInterval)
+        case none
+    }
+
+    public static func decide(reasons: [AutoUpdateReason], budget: Budget, now: Date,
+                              calendar: Calendar = .current) -> (Decision, Budget) {
+        guard AutoUpdateGate.defersUntilIdle(reasons) else { return (.none, budget) }
+        let start = calendar.startOfDay(for: now)
+        var count = budget.day == start ? budget.count : 0
+        guard count < dailyCap else { return (.none, Budget(count: count, day: start)) }
+        count += 1
+        return (.retry(after: delay), Budget(count: count, day: start))
+    }
+}
+
+public enum UpdateHealthWrite {
+    public enum Trigger: Equatable, Sendable {
+        case delay
+        case orderlyQuit
+    }
+
+    /// Armed at launch. The 20 s delay and an orderly quit both write; the first one wins.
+    /// A quit at 5 s is before the delay and still writes.
+    public static func shouldWrite(armed: Bool, alreadyWrote: Bool, elapsed: TimeInterval, trigger: Trigger) -> Bool {
+        guard armed, !alreadyWrote else { return false }
+        switch trigger {
+        case .orderlyQuit: return true
+        case .delay: return elapsed >= AutoUpdateSchedule.healthDelay
+        }
+    }
+}
+
+public enum TerminationPolicy {
+    public enum Effect: Equatable, Sendable {
+        case writeHealthMarker
+        case spawnInstaller
+    }
+
+    /// Orderly termination writes the health marker. It does not spawn an installer.
+    public static func effects(userInitiatedQuit: Bool) -> [Effect] {
+        _ = userInitiatedQuit
+        return [.writeHealthMarker]
+    }
+}
+
+public enum StartProbe {
+    /// 0 iff the running bundle id is the id this binary was baked with.
+    public static func exitCode(bundleIdentifier: String?, bakedID: String) -> Int32 {
+        guard let bundleIdentifier, bundleIdentifier == bakedID else { return 1 }
+        return 0
+    }
+}
+
+/// QA does not sync accuracy.json. Share stays off because its sync file URL is nil.
+public enum AccuracySyncSwitch {
+    public static func enabled(identity: String) -> Bool {
+        identity != SkylineIdentity.qaBundleID
     }
 }
 

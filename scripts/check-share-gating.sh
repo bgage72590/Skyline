@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Proves share-only auto-update code stays behind SKYLINE_SHARE, and that the default
+# Proves share-only feed override code stays behind SKYLINE_SHARE, and that the default
 # build's pinned files did not drift. C5: the Neo strings check must NOT look for
 # "Skyline-Releases" (that literal lives in ReleaseFeed, which the default binary contains).
-# The check is the literals that exist only inside #if SKYLINE_SHARE:
-#   updates.automatic.v1  SkylineReleasesDir  SkylineAutoUpdate  SkylineStartProbe
+# SkylineReleasesDir stays inside #if SKYLINE_SHARE (the QA flag shares that gate).
+# updates.automatic.v1, SkylineAutoUpdate, and SkylineStartProbe may appear in every variant
+# and must still exist.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -12,8 +13,9 @@ fail() { echo "FAIL gating: $*" >&2; exit 1; }
 python3 - <<'PY'
 import pathlib, sys
 root = pathlib.Path("Sources")
-needles = ["updates.automatic.v1", "SkylineReleasesDir", "SkylineAutoUpdate", "SkylineStartProbe"]
-found = {n: [] for n in needles}
+share_only = ["SkylineReleasesDir"]
+both = ["updates.automatic.v1", "SkylineAutoUpdate", "SkylineStartProbe"]
+found = {n: [] for n in share_only}
 for path in root.rglob("*.swift"):
     depth = 0
     share = False
@@ -30,27 +32,24 @@ for path in root.rglob("*.swift"):
             if depth == 0:
                 share = False
         if not share:
-            for needle in needles:
+            for needle in share_only:
                 if needle in line:
                     found[needle].append(f"{path}:{i}")
+texts = {path: path.read_text(encoding="utf-8") for path in root.rglob("*.swift")}
 missing = []
-for needle in needles:
-    if found[needle]:
-        sys.stderr.write(f"ungated {needle}: {found[needle]}\n")
-        sys.exit(1)
-    present = False
-    for path in root.rglob("*.swift"):
-        if needle in path.read_text(encoding="utf-8"):
-            present = True
-            break
-    if not present:
+for needle in share_only + both:
+    if not any(needle in text for text in texts.values()):
         missing.append(needle)
 if missing:
-    sys.stderr.write(f"missing gated literals: {missing}\n")
+    sys.stderr.write(f"missing literals: {missing}\n")
     sys.exit(1)
+for needle, hits in found.items():
+    if hits:
+        sys.stderr.write(f"ungated {needle}: {hits}\n")
+        sys.exit(1)
 PY
 
-if grep -n 'NSAlert' Sources/Skyline/Sync/ShareAutoUpdate.swift Sources/SkylineCore/Support/AutoUpdate.swift; then
+if grep -n 'NSAlert' Sources/Skyline/Sync/AutoUpdater.swift Sources/SkylineCore/Support/AutoUpdate.swift; then
   fail "NSAlert in an auto-update engine file"
 fi
 
@@ -114,5 +113,7 @@ grep -q 'private var globalHotkey = false' Sources/Skyline/Views/SettingsView.sw
 if grep -n 'updates.automatic' Sources/SkylineCore/Sync/SyncDocument.swift Sources/Skyline/Stores/WeatherStore.swift; then
   fail "auto-update key leaked into synced settings or WeatherStore.Keys"
 fi
+
+"$ROOT/scripts/check-skyline-app-init.sh"
 
 echo "gating OK"

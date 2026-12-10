@@ -9,9 +9,12 @@
 #   ./build-app.sh --no-install    # build only (no install, no zip)
 #   ./build-app.sh --no-zip        # install locally, do not zip
 #   ./build-app.sh --native        # skip the universal (arm64 + x86_64) attempt
+#   ./build-app.sh --qa-identity --no-install
+#                                  # QA bundle; refuses --publish and install
 # --publish --no-install is refused for the default build: publish runs only after a
 # successful local install. The share build has no local install, so it publishes
 # after a successful build. --publish refuses a dirty tree and SKYLINE_BUILD_NUMBER.
+# --qa-identity refuses --publish and requires --no-install.
 set -euo pipefail
 
 APP_NAME="Skyline"
@@ -120,7 +123,7 @@ if [[ "${1:-}" == "--check-universal" ]]; then
   exit 1
 fi
 
-INSTALL=1; LAUNCH=1; ZIP=0; UNIVERSAL=1; SHARED=0; PUBLISH=0; PRINT_BUILD=0; NO_ZIP=0
+INSTALL=1; LAUNCH=1; ZIP=0; UNIVERSAL=1; SHARED=0; PUBLISH=0; PRINT_BUILD=0; NO_ZIP=0; QA=0
 for arg in "$@"; do
   case "$arg" in
     --no-install) INSTALL=0; LAUNCH=0 ;;
@@ -130,10 +133,26 @@ for arg in "$@"; do
     --shared)     SHARED=1 ;;
     --publish)    PUBLISH=1 ;;
     --print-build-number) PRINT_BUILD=1 ;;
-    -h|--help)    sed -n '2,14p' "$0"; exit 0 ;;
+    --qa-identity) QA=1 ;;
+    -h|--help)    sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "Unknown option: $arg" >&2; exit 2 ;;
   esac
 done
+
+# QA never publishes and never installs. Checked before the publish rules so a dirty
+# tree or --no-install does not hide this refusal.
+if [[ $QA -eq 1 && $SHARED -eq 1 ]]; then
+  echo "ERROR: --qa-identity cannot be combined with --shared." >&2
+  exit 2
+fi
+if [[ $QA -eq 1 && $PUBLISH -eq 1 ]]; then
+  echo "ERROR: --qa-identity cannot be combined with --publish." >&2
+  exit 2
+fi
+if [[ $QA -eq 1 && $INSTALL -eq 1 ]]; then
+  echo "ERROR: --qa-identity requires --no-install." >&2
+  exit 2
+fi
 
 # Default --publish --no-install would skip the install that publish waits on. Refuse it.
 # Checked before --shared forces install off: a share build publishes after the build.
@@ -188,6 +207,13 @@ if [[ $SHARED -eq 1 ]]; then
   APP="$BUILD_DIR/$APP_NAME.app"
   BUNDLE_ID="com.briangage.Skyline.share"
 fi
+if [[ $QA -eq 1 ]]; then
+  LAUNCH=0
+  ZIP=0
+  BUILD_DIR="$ROOT/build-qa"
+  APP="$BUILD_DIR/$APP_NAME.app"
+  BUNDLE_ID="com.briangage.Skyline.qa"
+fi
 if [[ $PRINT_BUILD -eq 1 ]]; then
   if [[ $SHARED -eq 1 && -n "${SKYLINE_BUILD_NUMBER:-}" ]]; then
     printf '%s\n' "$SKYLINE_BUILD_NUMBER"
@@ -200,6 +226,9 @@ fi
 if [[ $SHARED -eq 1 ]]; then
   BUILD_LOG=/tmp/skyline-share-build.log
   CODESIGN_LOG=/tmp/skyline-share-codesign.log
+elif [[ $QA -eq 1 ]]; then
+  BUILD_LOG=/tmp/skyline-qa-build.log
+  CODESIGN_LOG=/tmp/skyline-qa-codesign.log
 else
   BUILD_LOG=/tmp/skyline-build.log
   CODESIGN_LOG=/tmp/skyline-codesign.log
@@ -220,6 +249,9 @@ if [[ $SHARED -eq 1 ]]; then
   fi
   BIN_DIR="$(swift build -c release --scratch-path "$ROOT/.build-shared" -Xswiftc -DSKYLINE_SHARE --arch arm64 --arch x86_64 --show-bin-path)"
   echo "    universal binary (arm64 + x86_64)"
+elif [[ $QA -eq 1 ]]; then
+  swift build -c release --scratch-path "$ROOT/.build-qa" -Xswiftc -DSKYLINE_QA_IDENTITY >"$BUILD_LOG" 2>&1
+  BIN_DIR="$(swift build -c release --scratch-path "$ROOT/.build-qa" -Xswiftc -DSKYLINE_QA_IDENTITY --show-bin-path)"
 elif [[ $UNIVERSAL -eq 1 ]] && swift build -c release --arch arm64 --arch x86_64 >"$BUILD_LOG" 2>&1; then
   BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)"
   echo "    universal binary (arm64 + x86_64)"
@@ -240,7 +272,7 @@ else
   GIT_REV="$(git -C "$ROOT" rev-list --count HEAD 2>/dev/null || echo 1)"
 fi
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $GIT_REV" "$APP/Contents/Info.plist" >/dev/null
-if [[ $SHARED -eq 1 ]]; then
+if [[ $SHARED -eq 1 || $QA -eq 1 ]]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$APP/Contents/Info.plist" >/dev/null
 fi
 printf 'APPL????' > "$APP/Contents/PkgInfo"
@@ -248,7 +280,9 @@ printf 'APPL????' > "$APP/Contents/PkgInfo"
 # the app's own signature covers (polish 2).
 # Note (QA N2): install-verified.sh refuses zip symlink entries. This app has none today; a future
 # .framework bundle would need an allowlist under Contents/Frameworks/ in that script.
-if [[ $SHARED -eq 1 ]]; then
+if [[ $QA -eq 1 ]]; then
+  "$ROOT/scripts/bake-installer.sh" qa "$ROOT/scripts/install-verified.sh" "$APP/Contents/Resources/install-verified.sh"
+elif [[ $SHARED -eq 1 ]]; then
   "$ROOT/scripts/bake-installer.sh" share "$ROOT/scripts/install-verified.sh" "$APP/Contents/Resources/install-verified.sh"
 else
   "$ROOT/scripts/bake-installer.sh" main "$ROOT/scripts/install-verified.sh" "$APP/Contents/Resources/install-verified.sh"
@@ -272,8 +306,10 @@ cp "$BIN_DIR/SkylineWidget" "$APPEX/Contents/MacOS/SkylineWidget"
 cp "$ROOT/Resources/Widget/Info.plist" "$APPEX/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $GIT_REV" "$APPEX/Contents/Info.plist" >/dev/null 2>&1 ||
   /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $GIT_REV" "$APPEX/Contents/Info.plist" >/dev/null
-if [[ $SHARED -eq 1 ]]; then
+if [[ $SHARED -eq 1 || $QA -eq 1 ]]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID.Widget" "$APPEX/Contents/Info.plist" >/dev/null
+fi
+if [[ $SHARED -eq 1 ]]; then
   if ! check_universal "$APP/Contents/MacOS/$APP_NAME" "$APPEX/Contents/MacOS/SkylineWidget"; then
     echo "ERROR: --shared app and widget must both contain arm64 and x86_64." >&2
     exit 1
@@ -289,6 +325,9 @@ SDK="$(xcrun --show-sdk-path)"
 if [[ $SHARED -eq 1 ]]; then
   MODULE_BIN="$BIN_DIR"
   SHARE_DEFINE="-DSKYLINE_SHARE"
+elif [[ $QA -eq 1 ]]; then
+  MODULE_BIN="$BIN_DIR"
+  SHARE_DEFINE="-DSKYLINE_QA_IDENTITY"
 else
   NATIVE_BIN="$(swift build -c release --show-bin-path)"
   [[ -d "$NATIVE_BIN/Modules" ]] || swift build -c release >/dev/null
@@ -357,6 +396,10 @@ WIDGET_ENT="$ROOT/Resources/Widget/SkylineWidget.entitlements"
 if [[ $SHARED -eq 1 ]]; then
   WIDGET_ENT="$BUILD_DIR/SkylineWidget.share.entitlements"
   sed 's|/Library/Application Support/com.briangage.Skyline/Widget/|/Library/Application Support/com.briangage.Skyline.share/Widget/|' \
+    "$ROOT/Resources/Widget/SkylineWidget.entitlements" > "$WIDGET_ENT"
+elif [[ $QA -eq 1 ]]; then
+  WIDGET_ENT="$BUILD_DIR/SkylineWidget.qa.entitlements"
+  sed 's|/Library/Application Support/com.briangage.Skyline/Widget/|/Library/Application Support/com.briangage.Skyline.qa/Widget/|' \
     "$ROOT/Resources/Widget/SkylineWidget.entitlements" > "$WIDGET_ENT"
 fi
 

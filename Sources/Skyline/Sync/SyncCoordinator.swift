@@ -65,7 +65,7 @@ final class SyncCoordinator {
         self.fileURL = fileURL
         self.stateURL = stateURL
         if let data = try? Data(contentsOf: stateURL) { last = SyncDocument.decode(data) }
-        if let fileURL, let verifier = store.service.verifier {
+        if AccuracyFileSync.isEnabled, let fileURL, let verifier = store.service.verifier {
             let name = fileURL.lastPathComponent == "sync.json" ? "accuracy.json"
                 : fileURL.deletingPathExtension().lastPathComponent + "-accuracy.json"
             accuracySync = AccuracyFileSync(url: fileURL.deletingLastPathComponent().appendingPathComponent(name), verifier: verifier)

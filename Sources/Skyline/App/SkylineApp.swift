@@ -6,26 +6,18 @@ import SkylineCore
 @main
 struct SkylineApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    #if SKYLINE_SHARE
     @State private var store: WeatherStore
-    #else
-    @State private var store = WeatherStore.forApp()
-    #endif
     @State private var updates = UpdateActivity.shared
 
     init() {
-        #if SKYLINE_SHARE
         if CommandLine.arguments.contains("-SkylineStartProbe") {
-            ShareStartProbe.exit()
+            StartProbeRunner.exit()
         }
-        #endif
         // L23: start the request-rate clock at launch, not at the first request.
         _ = RequestStats.shared
-        #if SKYLINE_SHARE
         let created = WeatherStore.forApp()
         _store = State(initialValue: created)
-        ShareAutoUpdate.attach(created)
-        #endif
+        AutoUpdater.attach(created)
     }
 
     var body: some Scene {
@@ -44,11 +36,7 @@ struct SkylineApp: App {
             CommandGroup(replacing: .newItem) {}
             CommandGroup(after: .appInfo) {
                 Button(updates.downloadingTitle ?? "Update Skyline…") {
-                    #if SKYLINE_SHARE
-                    ShareManualUpdate.check()
-                    #else
-                    Updater.checkForUpdates()
-                    #endif
+                    UpdateAlerts.check()
                 }
                     .disabled(updates.isPending)
             }
@@ -241,14 +229,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             GlobalHotkey.runTestIfRequested()
             GlobalHotkey.showDropdownIfRequested()
             SearchTypeTest.runIfRequested()
-            // Brian's updater logs. The share build must not read or delete them (AU9).
-            #if !SKYLINE_SHARE
+            // Manual failure logs for this identity only. Automatic logs use another prefix (AU9, AU13).
             Updater.showUpdateResultIfNeeded()
-            #endif
-            #if SKYLINE_SHARE
-            ShareManualUpdate.showResultIfNeeded()
-            ShareAutoUpdate.startAfterLaunch()
-            #endif
+            AutoUpdater.startAfterLaunch()
             DockMenuTest.runIfRequested()
             GlobalHotkey.runDropdownCyclesIfRequested()
             SlimOpen.runIfRequested()
@@ -271,9 +254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        #if SKYLINE_SHARE
-        MainActor.assumeIsolated { ShareHealth.writeOnOrderlyTermination() }
-        #endif
+        MainActor.assumeIsolated { UpdateHealth.writeOnOrderlyTermination() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
