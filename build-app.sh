@@ -417,17 +417,11 @@ fi
 "$APPEX/Contents/MacOS/SkylineWidget" --selftest || { echo "    ERROR: widget self-test failed" >&2; exit 1; }
 "$CODESIGN" -d -r- "$APP" 2>&1 | sed -n 's/^designated => /    designated requirement: /p'
 
-if [[ $ZIP -eq 1 ]]; then
-  if [[ $SHARED -eq 1 ]]; then
-    echo "==> Publishing share release"
-    "$ROOT/scripts/publish-shared-release.sh" "$APP"
-  elif [[ -d "$HOME/Library/Mobile Documents/com~apple~CloudDocs" ]]; then
-    echo "==> Publishing to iCloud Drive"
-    # publish-icloud.sh writes Skyline.zip and Skyline.sha256 next to each other.
-    "$ROOT/scripts/publish-icloud.sh" "$APP"
-  else
-    echo "    iCloud Drive not found; skipping zip"
-  fi
+# The share copy has no local install, so it publishes as soon as the build is signed.
+# The default copy publishes only after install_local succeeds, below.
+if [[ $SHARED -eq 1 && $ZIP -eq 1 ]]; then
+  echo "==> Publishing share release"
+  "$ROOT/scripts/publish-shared-release.sh" "$APP"
 fi
 
 # Local install takes the installer's lock, quits by exact executable path, and replaces DEST
@@ -465,6 +459,17 @@ install_local() {
 if [[ $INSTALL -eq 1 ]]; then
   echo "==> Installing to ${SKYLINE_INSTALL_DEST:-$INSTALL_DIR/$APP_NAME.app}"
   install_local
+fi
+
+# A failed install exits above, so a feed never receives a build this Mac does not have.
+if [[ $SHARED -eq 0 && $ZIP -eq 1 ]]; then
+  if [[ -d "$HOME/Library/Mobile Documents/com~apple~CloudDocs" ]]; then
+    echo "==> Publishing to iCloud Drive"
+    # publish-icloud.sh writes Skyline.zip and Skyline.sha256 next to each other.
+    "$ROOT/scripts/publish-icloud.sh" "$APP"
+  else
+    echo "    iCloud Drive not found; skipping zip"
+  fi
 fi
 
 echo "Done."

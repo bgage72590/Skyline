@@ -742,6 +742,38 @@ set -e
 [[ "$(cat "$install_home/Library/Mobile Documents/com~apple~CloudDocs/Skyline/sync.json")" == "sync-canary" ]] || fail "publish touched sync"
 [[ "$(cat "$install_home/Library/Mobile Documents/com~apple~CloudDocs/Skyline-Releases/Skyline.zip")" == "rel-canary" ]] || fail "publish wrote the share feed"
 
+# publish-after-failed-install: a held skyline-install.lock fails the local install.
+# The default --publish must not have written the feed.
+fail_home="$BASE/fail-publish-home"
+fail_feed="$fail_home/Library/Mobile Documents/com~apple~CloudDocs/Skyline"
+mkdir -p "$fail_feed" "$BASE/fail-publish-tmp/skyline-install.lock"
+echo $$ > "$BASE/fail-publish-tmp/skyline-install.lock/pid"
+printf 'zip-canary\n' > "$fail_feed/Skyline.zip"
+printf 'sha-canary\n' > "$fail_feed/Skyline.sha256"
+printf 'latest-canary\n' > "$fail_feed/latest.json"
+feed_snap() {
+  local dir="$1" name
+  find "$dir" -type f | sort | while IFS= read -r name; do
+    sha_file "$name"
+    printf ' %s\n' "${name#"$dir"/}"
+  done
+}
+before_feed="$(feed_snap "$fail_feed")"
+set +e
+PATH="$BASE/bin:$PATH" HOME="$fail_home" TMPDIR="$BASE/fail-publish-tmp" \
+  SKYLINE_TEST_APP="$stub" SKYLINE_SECURITY="$BASE/bin/security-neo" \
+  SKYLINE_INSTALL_DEST="$BASE/fail-installed/Skyline.app" SKYLINE_PLUGINKIT="$BASE/bin/pluginkit" \
+  SKYLINE_GIT_STATUS_CMD="$BASE/bin/git-clean" \
+  SKYLINE_TEST_HEALTH_PATH="" SKYLINE_TEST_HEALTH_BODY="" \
+  "$BASH_BIN" "$ROOT/build-app.sh" --publish >"$BASE/build-publish-fail.out" 2>&1
+rc=$?
+set -e
+[[ "$rc" != 0 ]] || { cat "$BASE/build-publish-fail.out" >&2; fail "publish-after-failed-install rc=0"; }
+after_feed="$(feed_snap "$fail_feed")"
+[[ "$before_feed" == "$after_feed" ]] || { echo "$before_feed"; echo "$after_feed"; fail "publish-after-failed-install changed the feed"; }
+[[ ! -e "$BASE/fail-installed/Skyline.app" ]] || fail "publish-after-failed-install installed"
+pass "publish-after-failed-install"
+
 # The local install holds skyline-install.lock until a gate file appears. A second installer exits 4.
 # Quit during that install signals only the destination executable.
 gate="$BASE/install.gate"
