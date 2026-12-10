@@ -123,6 +123,77 @@ public enum ForecastBlender {
         return total > 0 ? sum / total : nil
     }
 
+    /// Direction of Σ weight·speed·(sin θ, cos θ), θ clockwise from north.
+    /// Same samples and weights as the wind-speed blend (`dedupedFamily`, then NWS).
+    /// Under 0.5 km/h, or fewer than two directional samples, returns `fallback` (best_match).
+    /// Never NaN. Result is in [0, 360).
+    static func vectorWindDirection(
+        speeds: [(model: ForecastModel, value: Double?, weight: Double)],
+        directions: [ForecastModel: Double?],
+        bestMatchIsCopy: Bool,
+        nwsSpeed: Double?,
+        nwsDirection: Double?,
+        nwsWeight: Double,
+        fallback: Double?
+    ) -> Double? {
+        struct Row {
+            var speed: Double?
+            var direction: Double?
+            var weight: Double
+        }
+        var rows: [Row] = []
+        var familyIndex: [Double: Int] = [:]
+        for var sample in speeds {
+            let direction = directions[sample.model] ?? nil
+            if sample.model == .bestMatch && bestMatchIsCopy { sample.weight = 0 }
+            if noaaFamily.contains(sample.model), sample.model != .bestMatch || bestMatchIsCopy, let speed = sample.value {
+                if let j = familyIndex[speed] {
+                    // The merged vote keeps the larger weight. A model with no direction column
+                    // (request A does not ask for one; only best_match and NWS do) must not erase
+                    // the direction already paired with this speed.
+                    if sample.weight > rows[j].weight {
+                        rows[j].weight = sample.weight
+                        if let direction { rows[j].direction = direction }
+                    }
+                    continue
+                }
+                familyIndex[speed] = rows.count
+            }
+            rows.append(Row(speed: sample.value, direction: direction, weight: sample.weight))
+        }
+        if let nwsSpeed {
+            rows.append(Row(speed: nwsSpeed, direction: nwsDirection, weight: nwsWeight))
+        }
+
+        var east = 0.0, north = 0.0, weightSum = 0.0
+        var directional = 0
+        for row in rows {
+            guard let speed = row.speed, let direction = row.direction,
+                  speed.isFinite, direction.isFinite, row.weight > 0 else { continue }
+            let radians = direction * .pi / 180
+            let eastUnit = sin(radians), northUnit = cos(radians)
+            guard eastUnit.isFinite, northUnit.isFinite else { continue }
+            east += row.weight * speed * eastUnit
+            north += row.weight * speed * northUnit
+            weightSum += row.weight
+            directional += 1
+        }
+        let kept = normalizeDegrees(fallback)
+        guard directional >= 2, weightSum > 0, east.isFinite, north.isFinite else { return kept }
+        let resultant = hypot(east, north) / weightSum
+        guard resultant.isFinite, resultant >= 0.5 else { return kept }
+        return normalizeDegrees(atan2(east, north) * 180 / .pi)
+    }
+
+    /// Compass degrees in [0, 360). Nil when the input is missing or not finite.
+    static func normalizeDegrees(_ value: Double?) -> Double? {
+        guard let value, value.isFinite else { return nil }
+        var degrees = value.truncatingRemainder(dividingBy: 360)
+        if degrees < 0 { degrees += 360 }
+        if degrees >= 360 || degrees < 1e-9 || abs(degrees - 360) < 1e-9 { return 0 }
+        return degrees
+    }
+
     // MARK: Hourly
 
     /// - Parameters:
@@ -214,6 +285,25 @@ public enum ForecastBlender {
                                                    temperature: temp, leadHours: lead, iconMinPoP: iconMinPoP),
                                          snowfall: snow, precipitation: precip, temperature: temp)
 
+            // Same speed samples and weights as wind speed. Direction comes only from best_match:
+            // request A does not ask for wind_direction, and the pair split drops every per-model
+            // direction column, so a full fixture and the merged pair must see the same column.
+            // NWS, when the hour has one, is the second sample.
+            func blendedWindDirection() -> Double? {
+                let variable = "wind_speed_10m"
+                let copy = (bestMatchCopy[variable] ?? false) && (bestMatchCopy["temperature_2m"] ?? false)
+                let speeds = models.map { m in
+                    (model: m, value: modelValue(columns[m]?[variable] ?? [], i, m, variable), weight: w(.model(m), variable))
+                }
+                let bestMatchDirection = at(columns[.bestMatch]?["wind_direction_10m"] ?? [], i)
+                var directions: [ForecastModel: Double?] = [:]
+                directions[.bestMatch] = bestMatchDirection
+                return Self.vectorWindDirection(
+                    speeds: speeds, directions: directions, bestMatchIsCopy: copy,
+                    nwsSpeed: nws?.windSpeedKmh, nwsDirection: nws?.windDirection,
+                    nwsWeight: w(.nws, variable), fallback: bestMatchDirection)
+            }
+
             result.append(HourlyForecast(
                 time: time, temperature: temp,
                 apparentTemperature: weightedMean(samples("apparent_temperature")),
@@ -222,7 +312,7 @@ public enum ForecastBlender {
                 weatherCode: code, isDay: isDay,
                 uvIndex: weightedMean(samples("uv_index")),
                 windSpeed: weightedMean(samples("wind_speed_10m", nwsValue: nws?.windSpeedKmh)),
-                windDirection: models.lazy.compactMap { at(columns[$0]?["wind_direction_10m"] ?? [], i) }.first,
+                windDirection: blendedWindDirection(),
                 humidity: weightedMean(samples("relative_humidity_2m", nwsValue: nws?.relativeHumidity)),
                 temperatureSpread: spread,
                 dewPoint: weightedMean(samples("dew_point_2m")),
@@ -329,27 +419,40 @@ public enum ForecastBlender {
 
     /// Representative code for a day from its blended daytime hours (7 AM–7 PM local): the most common
     /// precipitation code when at least 3 daytime hours are wet, else the most common dry code.
-    public static func dominantCode(_ hours: [HourlyForecast], timeZone: TimeZone) -> Int? {
+    /// `from` nil uses every daytime hour. When set (day 0), only hours at or after the start of that
+    /// hour count; if none of those fall in 7 AM–7 PM, the remaining hours of the day are used instead.
+    public static func dominantCode(_ hours: [HourlyForecast], timeZone: TimeZone, from: Date? = nil) -> Int? {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = timeZone
-        let daytime = hours.filter { (7...19).contains(cal.component(.hour, from: $0.time)) }
-        guard !daytime.isEmpty else { return nil }
+        let pool: [HourlyForecast]
+        if let from {
+            let cutoff = cal.dateInterval(of: .hour, for: from)?.start ?? from
+            let remaining = hours.filter { $0.time >= cutoff }
+            let daytime = remaining.filter { (7...19).contains(cal.component(.hour, from: $0.time)) }
+            pool = daytime.isEmpty ? remaining : daytime
+        } else {
+            pool = hours.filter { (7...19).contains(cal.component(.hour, from: $0.time)) }
+        }
+        guard !pool.isEmpty else { return nil }
         func mode(_ codes: [Int]) -> Int? {
             let counts = Dictionary(codes.map { ($0, 1) }, uniquingKeysWith: +)
             return counts.max { a, b in a.value == b.value ? a.key < b.key : a.value < b.value }?.key
         }
-        let wet = daytime.map(\.weatherCode).filter { WeatherCondition(wmoCode: $0).isPrecipitation }
+        let wet = pool.map(\.weatherCode).filter { WeatherCondition(wmoCode: $0).isPrecipitation }
         if wet.count >= 3 { return mode(wet) }
-        return mode(daytime.map(\.weatherCode).filter { !WeatherCondition(wmoCode: $0).isPrecipitation })
+        return mode(pool.map(\.weatherCode).filter { !WeatherCondition(wmoCode: $0).isPrecipitation })
     }
 
     // MARK: Daily
 
-    /// - Parameter hourly: the blended hourly forecast; for US days without an NWS daytime period it
-    ///   provides the daily icon (`dominantCode`).
+    /// - Parameter hourly: the blended hourly forecast. It supplies the daily icon when NWS wording
+    ///   names no code and the day has at least six daytime hours, and it reconciles a full local
+    ///   day's high and low with the hourly curve after that icon is chosen.
+    /// - Parameter now: when set, the local day containing `now` scores rain chance and the icon
+    ///   from the start of the current hour onward. Nil keeps the whole-day window.
     public static func blendDaily(openMeteo om: OpenMeteoResponse, nwsPeriods: [NWSPeriod],
                                   timeZone: TimeZone, weights learned: BlendWeights = .neutral,
-                                  hourly: [HourlyForecast] = []) -> [DailyForecast] {
+                                  hourly: [HourlyForecast] = [], now: Date? = nil) -> [DailyForecast] {
         let days = om.dailyTimes
         guard !days.isEmpty else { return [] }
         var calendar = Calendar(identifier: .gregorian)
@@ -375,7 +478,6 @@ public enum ForecastBlender {
                 }
             }
         }
-        let isUS = !nwsPeriods.isEmpty
         let coordinate = Coordinate(latitude: om.latitude, longitude: om.longitude)
 
         func col(_ v: String, _ m: ForecastModel) -> [Double?] { om.dailyColumn(v, model: m) ?? [] }
@@ -385,18 +487,30 @@ public enum ForecastBlender {
         // also covers midnight → 6 AM, i.e. the tail of the *previous* evening's rain (the same leak as
         // NWS night periods). Falls back to the daily maximum where hourly data doesn't cover the day.
         let hourTimes = om.hourlyTimes
-        func daytimePoP(_ m: ForecastModel, _ day: Date) -> Double? {
-            guard !ignores(m, "precipitation_probability"),
-                  let column = om.hourlyColumn("precipitation_probability", model: m) else { return nil }
-            guard let start = calendar.date(bySettingHour: 6, minute: 0, second: 0, of: day),
-                  let end = calendar.date(byAdding: .day, value: 1, to: day),
-                  let first = hourTimes.firstIndex(where: { $0 > start }), hourTimes.last.map({ $0 >= end }) == true
-            else { return nil }
+        func maxInWindow(_ column: [Double?], after start: Date, through end: Date) -> Double? {
+            guard let first = hourTimes.firstIndex(where: { $0 > start }) else { return nil }
             var best: Double?
             for k in first..<min(hourTimes.count, column.count) where hourTimes[k] <= end {
                 if let v = column[k] { best = max(best ?? v, v) }
             }
             return best
+        }
+        // Model rain chance for one day. `start` is exclusive (the value at T covers (T−1, T]).
+        func daytimePoP(_ m: ForecastModel, _ day: Date) -> Double? {
+            guard !ignores(m, "precipitation_probability"),
+                  let column = om.hourlyColumn("precipitation_probability", model: m) else { return nil }
+            guard let six = calendar.date(bySettingHour: 6, minute: 0, second: 0, of: day),
+                  let end = calendar.date(byAdding: .day, value: 1, to: day),
+                  hourTimes.last.map({ $0 >= end }) == true
+            else { return nil }
+            var start = six
+            // Day 0 only: drop hours that have already ended. An empty remainder keeps 6 AM → midnight.
+            if let now, calendar.isDate(now, inSameDayAs: day) {
+                let hourStart = calendar.dateInterval(of: .hour, for: now)?.start ?? now
+                let shifted = max(six, hourStart)
+                if hourTimes.contains(where: { $0 > shifted && $0 <= end }) { start = shifted }
+            }
+            return maxInWindow(column, after: start, through: end)
         }
         func baseDailyWeight(_ m: ForecastModel, _ dayIndex: Int, _ kind: BlendWeights.Kind) -> Double {
             let lead = Double(dayIndex) * 24 + 12
@@ -470,24 +584,48 @@ public enum ForecastBlender {
             let pop = weightedMean(pops)
             let sum = weightedMean(sums)
             let snowSum = weightedMean(snowSums).map { max(0, $0) }
-            // Icon: US days use the NWS daytime wording, else the blended daytime hours; elsewhere (and as a
-            // last resort) the model's worst-hour code. Then precipitation needs ≥ 30 % and snow needs cold.
+            // Icon before the high/low clamp, so snow/rain typing keeps the unclamped mean.
+            // NWS wording wins when it names a code. Otherwise the blended daytime hours, once the day
+            // has at least six of them; the model's worst-hour code is only the last resort.
+            // On the local day of `now`, the icon uses hours from the start of the current hour on.
             let rawCode = Int(firstValue("weather_code", i) ?? 3)
             var candidate = rawCode, dryFallback: Int?
             let nwsText = highP.flatMap { WeatherCondition.nwsCodes($0.shortForecast) }
+            let dayHours = DailyForecast(date: day, weatherCode: rawCode, high: 0, low: 0)
+                .hours(from: hourly, timeZone: timeZone)
+            let daytimeCount = dayHours.filter { (7...19).contains(calendar.component(.hour, from: $0.time)) }.count
+            var iconFrom: Date?
+            if let now, calendar.isDate(now, inSameDayAs: day) { iconFrom = now }
             if let nwsText, let c = nwsText.precipitation ?? nwsText.sky {
                 candidate = c
                 dryFallback = nwsText.sky
-            } else if isUS, highP == nil,
-                      let c = dominantCode(DailyForecast(date: day, weatherCode: rawCode, high: 0, low: 0)
-                                            .hours(from: hourly, timeZone: timeZone), timeZone: timeZone) {
+            } else if daytimeCount >= 6,
+                      let c = dominantCode(dayHours, timeZone: timeZone, from: iconFrom) {
                 candidate = c
             }
+            let iconTemperature = (high + low) / 2
             let icon = dailyIcon(code: candidate, dryFallback: dryFallback, precipitationProbability: pop,
-                                 precipitation: sum, temperature: (high + low) / 2)
+                                 precipitation: sum, temperature: iconTemperature)
             // Rain vs. snow from the blended amounts, unless the NWS forecaster already named the type.
             let code = nwsText == nil ? precipitationType(icon, snowfall: snowSum, precipitation: sum,
-                                                          temperature: (high + low) / 2) : icon
+                                                          temperature: iconTemperature) : icon
+            // A full local day (23, 24, or 25 hours) expands to the hourly curve. Partial days stay put.
+            let dayStart = calendar.startOfDay(for: day)
+            if let dayEnd = calendar.date(byAdding: .day, value: 1, to: dayStart) {
+                let expectedHours = Int((dayEnd.timeIntervalSince(dayStart) / 3600).rounded())
+                var seenHours = Set<TimeInterval>()
+                var dayTemps: [Double] = []
+                for hour in hourly where hour.time >= dayStart && hour.time < dayEnd && hour.temperature.isFinite {
+                    guard let hourStart = calendar.dateInterval(of: .hour, for: hour.time)?.start else { continue }
+                    seenHours.insert(hourStart.timeIntervalSince1970)
+                    dayTemps.append(hour.temperature)
+                }
+                if seenHours.count == expectedHours, let hourlyMax = dayTemps.max(), let hourlyMin = dayTemps.min() {
+                    high = max(high, hourlyMax)
+                    low = min(low, hourlyMin)
+                    if low > high { swap(&low, &high) }
+                }
+            }
 
             // One row per distinct NOAA-family forecast (identical columns are the same model).
             var readings: [SourceReading] = []

@@ -527,7 +527,7 @@ public actor WeatherService {
                                                  iconMinPoP: ForecastBlender.hourlyPrecipitationIconMinPoP)
         // Daily is built from the RAW hourly (lock §2); correction applies after.
         var daily = ForecastBlender.blendDaily(openMeteo: om, nwsPeriods: nws?.periods ?? [], timeZone: tz,
-                                               weights: learned, hourly: hourly)
+                                               weights: learned, hourly: hourly, now: current.time)
         // Accuracy PR 2: one apply point after blendDaily, before headline. Raw series go to measurement.
         let rawHourly = hourly
         let rawDaily = daily
