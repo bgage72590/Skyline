@@ -257,13 +257,20 @@ public struct DailyForecastIssue: Codable, Hashable, Sendable {
     public var rawHourlyMaxC: Double?
     /// Raw-blend hourly min over the local day (learning; never the corrected series).
     public var rawHourlyMinC: Double?
+    /// How the Skyline high/low on this row was produced. Absent on rows written before the
+    /// hourly-curve reconcile (review-17 #4). New builds write `reconciledToHourlyRule`.
+    public var highLowRule: Int?
+    /// Daily high/low were expanded to the hourly curve after the icon was chosen.
+    public static let reconciledToHourlyRule = 2
 
     public init(loc: String, issued: Date, localDay: Date, timeZoneIdentifier: String,
                 highs: [String: Double], lows: [String: Double],
-                rawHourlyMaxC: Double? = nil, rawHourlyMinC: Double? = nil) {
+                rawHourlyMaxC: Double? = nil, rawHourlyMinC: Double? = nil,
+                highLowRule: Int? = nil) {
         self.loc = loc; self.issued = issued; self.localDay = localDay
         self.timeZoneIdentifier = timeZoneIdentifier; self.highs = highs; self.lows = lows
         self.rawHourlyMaxC = rawHourlyMaxC; self.rawHourlyMinC = rawHourlyMinC
+        self.highLowRule = highLowRule
     }
 }
 

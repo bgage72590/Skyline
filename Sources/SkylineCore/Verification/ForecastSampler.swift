@@ -203,7 +203,8 @@ public enum ForecastSampler {
             let rawMin = dayHours.min()
             out.append(DailyForecastIssue(loc: key, issued: issued, localDay: localDay,
                                           timeZoneIdentifier: tzID, highs: highs, lows: lows,
-                                          rawHourlyMaxC: rawMax, rawHourlyMinC: rawMin))
+                                          rawHourlyMaxC: rawMax, rawHourlyMinC: rawMin,
+                                          highLowRule: DailyForecastIssue.reconciledToHourlyRule))
         }
         return out
     }
