@@ -285,20 +285,23 @@ public enum ForecastBlender {
                                                    temperature: temp, leadHours: lead, iconMinPoP: iconMinPoP),
                                          snowfall: snow, precipitation: precip, temperature: temp)
 
-            // Same samples and weights as wind speed: deduped models, then the NWS hour that starts at `time`.
+            // Same speed samples and weights as wind speed. Direction comes only from best_match:
+            // request A does not ask for wind_direction, and the pair split drops every per-model
+            // direction column, so a full fixture and the merged pair must see the same column.
+            // NWS, when the hour has one, is the second sample.
             func blendedWindDirection() -> Double? {
                 let variable = "wind_speed_10m"
                 let copy = (bestMatchCopy[variable] ?? false) && (bestMatchCopy["temperature_2m"] ?? false)
                 let speeds = models.map { m in
                     (model: m, value: modelValue(columns[m]?[variable] ?? [], i, m, variable), weight: w(.model(m), variable))
                 }
+                let bestMatchDirection = at(columns[.bestMatch]?["wind_direction_10m"] ?? [], i)
                 var directions: [ForecastModel: Double?] = [:]
-                for m in models { directions[m] = at(columns[m]?["wind_direction_10m"] ?? [], i) }
-                let fallback = models.lazy.compactMap { at(columns[$0]?["wind_direction_10m"] ?? [], i) }.first
+                directions[.bestMatch] = bestMatchDirection
                 return Self.vectorWindDirection(
                     speeds: speeds, directions: directions, bestMatchIsCopy: copy,
                     nwsSpeed: nws?.windSpeedKmh, nwsDirection: nws?.windDirection,
-                    nwsWeight: w(.nws, variable), fallback: fallback)
+                    nwsWeight: w(.nws, variable), fallback: bestMatchDirection)
             }
 
             result.append(HourlyForecast(
