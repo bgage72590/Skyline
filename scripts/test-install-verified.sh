@@ -1147,21 +1147,28 @@ make_zip "$CASE/src/Skyline.app" "$ZIPDIR/Skyline.zip"
 write_good_sha
 seed_old
 unset SKYLINE_START_PROBE
-# Only this installer process is poisoned. Exporting DYLD_* here makes later
-# harness commands (cat, the EXIT trap) abort on macOS. SIP may also strip the
-# variable from /bin/bash, so the assertion below reads the probe stub's own
-# env dump rather than depending on dyld.
+# Poison only this installer process. Do not export: a DYLD_* export aborts
+# later harness commands on macOS. These values are ones dyld tolerates
+# (nothing is loaded, and nothing is written to stderr). The probe stub's
+# own env dump is the check, not dyld's reaction.
 set +e
-env DYLD_INSERT_LIBRARIES="/tmp/should-not-leak" "$BASH_BIN" "$INSTALLER" "$ZIPDIR/Skyline.zip" >"$CASE/out.txt" 2>&1
+env \
+  DYLD_FALLBACK_LIBRARY_PATH="/nonexistent-skyline-test" \
+  DYLD_PRINT_TO_FILE="/dev/null" \
+  SKYLINE_LEAK_SENTINEL="1" \
+  "$BASH_BIN" "$INSTALLER" "$ZIPDIR/Skyline.zip" >"$CASE/out.txt" 2>&1
 RC=$?
 set -e
+[[ -z "${DYLD_FALLBACK_LIBRARY_PATH:-}${DYLD_PRINT_TO_FILE:-}${SKYLINE_LEAK_SENTINEL:-}" ]] \
+  || fail "probe poison leaked into the harness shell"
 [[ "$RC" == 0 ]] || { cat "$CASE/out.txt" >&2; fail "probe env rc=$RC"; }
 [[ "$(cat "$CASE/probe-args")" == "-SkylineStartProbe" ]] || { cat "$CASE/probe-args" >&2; fail "probe args"; }
 grep -q '^PATH=/usr/bin:/bin:/usr/sbin:/sbin$' "$CASE/probe-env" || { cat "$CASE/probe-env" >&2; fail "probe PATH"; }
 grep -q "^HOME=$HOME$" "$CASE/probe-env" || fail "probe HOME"
 grep -q "^TMPDIR=$TMPDIR$" "$CASE/probe-env" || fail "probe TMPDIR"
-if grep -q '^DYLD_' "$CASE/probe-env"; then
-  fail "probe environment kept DYLD_"
+if grep -Eq '^(DYLD_|SKYLINE_LEAK_SENTINEL=)' "$CASE/probe-env"; then
+  cat "$CASE/probe-env" >&2
+  fail "probe environment kept a poisoned variable"
 fi
 pass "start probe runs with the frozen environment"
 
