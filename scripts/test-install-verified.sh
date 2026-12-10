@@ -1147,8 +1147,14 @@ make_zip "$CASE/src/Skyline.app" "$ZIPDIR/Skyline.zip"
 write_good_sha
 seed_old
 unset SKYLINE_START_PROBE
-export DYLD_INSERT_LIBRARIES="/tmp/should-not-leak"
-run_sync "$CASE/out.txt" "$ZIPDIR/Skyline.zip"
+# Only this installer process is poisoned. Exporting DYLD_* here makes later
+# harness commands (cat, the EXIT trap) abort on macOS. SIP may also strip the
+# variable from /bin/bash, so the assertion below reads the probe stub's own
+# env dump rather than depending on dyld.
+set +e
+env DYLD_INSERT_LIBRARIES="/tmp/should-not-leak" "$BASH_BIN" "$INSTALLER" "$ZIPDIR/Skyline.zip" >"$CASE/out.txt" 2>&1
+RC=$?
+set -e
 [[ "$RC" == 0 ]] || { cat "$CASE/out.txt" >&2; fail "probe env rc=$RC"; }
 [[ "$(cat "$CASE/probe-args")" == "-SkylineStartProbe" ]] || { cat "$CASE/probe-args" >&2; fail "probe args"; }
 grep -q '^PATH=/usr/bin:/bin:/usr/sbin:/sbin$' "$CASE/probe-env" || { cat "$CASE/probe-env" >&2; fail "probe PATH"; }
