@@ -53,16 +53,24 @@ jobs:
         run: |
           check() {
             local variant="$1" flag="$2" scratch="$3"
-            local args=(-c release --product SkylineCore --scratch-path "$scratch")
+            # The app executable links SkylineCore statically. A non-dynamic library product
+            # does not emit libSkylineCore.*, so strings runs on the Skyline binary.
+            local args=(-c release --product Skyline --scratch-path "$scratch")
             if [[ -n "$flag" ]]; then
               args+=(-Xswiftc "$flag")
             fi
             swift build "${args[@]}"
-            local bin
-            bin="$(swift build "${args[@]}" --show-bin-path)"
-            local lib
-            lib="$(echo "$bin"/libSkylineCore.*)"
-            scripts/check-feed-resolvers.sh --binary "$lib" --variant "$variant"
+            local bin_dir bin
+            bin_dir="$(swift build "${args[@]}" --show-bin-path)"
+            bin="$bin_dir/Skyline"
+            if [[ ! -f "$bin" ]]; then
+              echo "FAIL: missing release executable: $bin" >&2
+              echo "show-bin-path was: $bin_dir" >&2
+              ls -la "$bin_dir" >&2 || true
+              exit 1
+            fi
+            echo "strings binary ($variant): $bin"
+            scripts/check-feed-resolvers.sh --binary "$bin" --variant "$variant"
           }
           check default "" "$RUNNER_TEMP/rel-default"
           check share -DSKYLINE_SHARE "$RUNNER_TEMP/rel-share"

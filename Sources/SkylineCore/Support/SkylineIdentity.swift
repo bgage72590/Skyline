@@ -12,7 +12,7 @@ public enum SkylineIdentity {
     public static let qaWidgetBundleID = "com.briangage.Skyline.qa.Widget"
     /// MacBook Neo leaf of "Skyline Local Signing". The only leaf the share installer accepts.
     public static let neoLeafSHA1 = "54F905943CCCFD406F9E8CE0089B192DCA6B7F30"
-    /// Retired M1 Max leaf. Brian's installer still accepts it; the share installer does not.
+    /// Retired M1 Max leaf. The main and share installers both require the Neo leaf.
     public static let m1LeafSHA1 = "7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6"
 
     #if SKYLINE_SHARE && SKYLINE_QA_IDENTITY

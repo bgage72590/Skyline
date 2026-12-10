@@ -97,32 +97,37 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$binary" ]] || exit 0
 [[ -n "$variant" ]] || { echo "Missing --variant" >&2; exit 2; }
-[[ -f "$binary" ]] || { echo "Missing binary $binary" >&2; exit 1; }
+if [[ ! -f "$binary" ]]; then
+  echo "FAIL: missing release executable: $binary" >&2
+  exit 1
+fi
 
 count() { strings -a "$binary" | grep -F -c -e "$1" || true; }
-share_n="$(count "[share-feed] resolver")"
-main_n="$(count "[main-feed] resolver")"
-qa_n="$(count "[qa-feed] resolver")"
+share_n="$(count "[share-feed]")"
+main_n="$(count "[main-feed]")"
+main_full="$(count "[main-feed] resolver")"
+qa_n="$(count "[qa-feed]")"
+main_sym="$(count "mainReleaseFeed")"
 dir_n="$(count "SkylineReleasesDir")"
 # The folder spelling. WeatherService already contains -SkylineQABackgroundTTLMinutes, and that
 # file stays byte-identical, so a bare SkylineQA search cannot pass on any variant.
 qa_folder="$(count "SkylineQA-Releases")"
-echo "strings variant=$variant share=$share_n main=$main_n qa=$qa_n SkylineReleasesDir=$dir_n SkylineQA-Releases=$qa_folder"
+echo "strings variant=$variant binary=$binary share=$share_n main=$main_n main_resolver=$main_full qa=$qa_n mainReleaseFeed=$main_sym SkylineReleasesDir=$dir_n SkylineQA-Releases=$qa_folder"
 if [[ "$qa_folder" != 0 ]]; then
   echo "FAIL: contiguous SkylineQA-Releases in $binary" >&2
   exit 1
 fi
 case "$variant" in
   default)
-    [[ "$share_n" == 0 && "$qa_n" == 0 && "$main_n" != 0 && "$dir_n" == 0 ]] || {
+    [[ "$main_full" != 0 && "$share_n" == 0 && "$qa_n" == 0 && "$dir_n" == 0 ]] || {
       echo "FAIL: default release strings" >&2; exit 1; }
     ;;
   share)
-    [[ "$main_n" == 0 && "$qa_n" == 0 && "$share_n" != 0 && "$dir_n" != 0 ]] || {
+    [[ "$share_n" != 0 && "$main_n" == 0 && "$main_sym" == 0 && "$qa_n" == 0 && "$dir_n" != 0 ]] || {
       echo "FAIL: share release strings" >&2; exit 1; }
     ;;
   qa)
-    [[ "$main_n" == 0 && "$share_n" == 0 && "$qa_n" != 0 && "$dir_n" != 0 ]] || {
+    [[ "$qa_n" != 0 && "$main_n" == 0 && "$share_n" == 0 && "$main_sym" == 0 && "$dir_n" != 0 ]] || {
       echo "FAIL: qa release strings" >&2; exit 1; }
     ;;
   *) echo "Unknown variant $variant" >&2; exit 2 ;;

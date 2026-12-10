@@ -34,6 +34,7 @@ final class UpdateActivity {
 
 /// Installed build number, and the manual-update failure log for this identity.
 /// Automatic logs use a different prefix and are never shown.
+/// New builds appear in the feed only after `./build-app.sh --publish` on the build Mac.
 @MainActor
 enum Updater {
     static var installedBuild: Int {
