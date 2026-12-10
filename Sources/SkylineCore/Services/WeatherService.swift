@@ -557,6 +557,8 @@ public actor WeatherService {
                 }
             }
         }
+        // NWS sky wording on top of the blend, after calibration and after rawHourly is captured.
+        applyNWSSkyOverride(&hourly, current: &current, nws: nws, location: location, currentOnly: false)
         let totalsOn = winterSettings.totalsEnabled
         let gateMet = WinterTotals.gate(openMeteo: om, now: issuedNow)
         if totalsOn { winterGateMemory[key] = gateMet }
@@ -601,6 +603,8 @@ public actor WeatherService {
         // reconcileCurrent sees the corrected temperature (B8 knock-on).
         current.weatherCode = Nowcast.reconcileCurrent(code: current.weatherCode, minutely: minutely, now: now(),
                                                        temperature: current.temperature)
+        // After nowcast, so a nowcast rain code stays and a nowcast-demoted cloudy code can follow NWS sky.
+        applyNWSSkyOverride(&hourly, current: &current, nws: nws, location: location, currentOnly: true)
 
         // "Why the forecast changed": compare with the outlook from ~12 h ago, then save this one.
         // history.record stores what the user saw (corrected). Only when OM is live (not fallback).
@@ -730,6 +734,20 @@ public actor WeatherService {
             report.modelSeries = []
         }
         return report
+    }
+
+    /// Sky-only NWS override. Reuses the hourly forecast already fetched. Missing, stale, gapped
+    /// and non-US data change nothing. Does not write `rawHourly` (the caller already copied it).
+    private func applyNWSSkyOverride(_ hourly: inout [HourlyForecast], current: inout CurrentConditions,
+                                     nws: NWSBundle?, location: WeatherLocation, currentOnly: Bool) {
+        guard location.isLikelyInNWSCoverage, let periods = nws?.hourly, !periods.isEmpty else { return }
+        if currentOnly {
+            if let text = NWSSkyOverride.periodCovering(periods, now: now())?.shortForecast {
+                current.weatherCode = NWSSkyOverride.skyCode(existing: current.weatherCode, nwsShortForecast: text)
+            }
+        } else {
+            ForecastBlender.applyNWSSky(hourly: &hourly, nwsHourly: periods)
+        }
     }
 
     /// Drops Open-Meteo / request-C snowfall and model curves from a last-resort saved pair.

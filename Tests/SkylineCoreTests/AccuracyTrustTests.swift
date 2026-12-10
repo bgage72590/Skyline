@@ -487,7 +487,7 @@ final class AccuracyTrustTests: XCTestCase {
         // Whole-file pin against 5c2663e. Winter stage 1+2 added request C; the Open-Meteo
         // source fallback added the NWS/MET branch. PopCalibration.apply stays; BiasCorrection stays out.
         XCTAssertEqual(removed.count, 9, serviceDiff)
-        XCTAssertEqual(added.count, 326, serviceDiff)
+        XCTAssertEqual(added.count, 344, serviceDiff)
         XCTAssertTrue(added.contains { $0.contains("PopCalibration.apply") }, serviceDiff)
         XCTAssertFalse(serviceDiff.contains("BiasCorrection"), serviceDiff)
     }
