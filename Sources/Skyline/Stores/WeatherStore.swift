@@ -96,11 +96,13 @@ final class WeatherStore {
     @ObservationIgnored private var menuExtraTimeout: Task<Void, Never>?
 
     func applyMenuExtra(_ event: MenuExtraGate.PanelEvent, now: Date = Date()) {
+        let wasOpen = menuExtraOpen
         let next = MenuExtraGate.reduce(
             .init(flag: menuExtraOpen, openedAt: menuExtraOpenedAt, hotkeyPanelOpen: false),
             event, now: now)
         menuExtraOpen = next.flag
         menuExtraOpenedAt = next.openedAt
+        if wasOpen && !menuExtraOpen { noteUpdateInteraction(now) }
         menuExtraTimeout?.cancel()
         menuExtraTimeout = nil
         guard menuExtraOpen, let openedAt = menuExtraOpenedAt else { return }
@@ -122,6 +124,7 @@ final class WeatherStore {
             case .clear:
                 menuExtraOpen = false
                 menuExtraOpenedAt = nil
+                noteUpdateInteraction()
             case .rearm:
                 let now = Date()
                 menuExtraOpenedAt = now
@@ -133,6 +136,13 @@ final class WeatherStore {
     var focusContentRequest = 0
 
     private(set) var isMainWindowVisible = false
+    /// Last time a window, the dropdown, or Settings closed, or the app was activated after launch.
+    /// The auto-update gate reads this. It is not a preference and it is not synced.
+    private(set) var updateQuietSince: Date?
+
+    func noteUpdateInteraction(_ now: Date = Date()) {
+        updateQuietSince = now
+    }
     /// False while the main window is closed (menu bar only), including at launch. ContentView then
     /// drops its content, which frees the MKMapView, radar layers and living background; it's rebuilt
     /// when the window opens. A login launch never opens it, so this stays false.
@@ -955,7 +965,9 @@ final class WeatherStore {
 
     func setMainWindowVisible(_ visible: Bool) {
         guard visible != isMainWindowVisible else { return }
+        let closing = isMainWindowVisible && !visible
         isMainWindowVisible = visible
+        if closing { noteUpdateInteraction() }
         if radar.isVisible != visible { radar.isVisible = visible }
         if visible {
             Task { await refreshDue() }

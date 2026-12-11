@@ -17,20 +17,24 @@ struct UpdateRaceTests {
     }
 
     @Test func eachUpdateRunGetsItsOwnLogFile() {
-        let a = UpdateScript.resultLogFileName(token: "one")
-        let b = UpdateScript.resultLogFileName(token: "two")
+        let a = InstallCommand.manualLogFileName(token: "one", identity: SkylineIdentity.defaultBundleID)
+        let b = InstallCommand.manualLogFileName(token: "two", identity: SkylineIdentity.defaultBundleID)
         #expect(a == "skyline-update-one.txt")
         #expect(a != b)
-        #expect(UpdateScript.isFailureLogName(a))
-        #expect(UpdateScript.isFailureLogName("skyline-update-result.txt"))
-        #expect(!UpdateScript.isFailureLogName("skyline-update-one.txt.partial"))
-        #expect(!UpdateScript.isFailureLogName("skyline-dock-test.txt"))
-        let cmd = UpdateScript.command(installer: "/A/install-verified.sh", newerThan: 117, zip: "/I/Skyline.zip",
-                                        resultLog: "/L/\(a)")
+        #expect(InstallCommand.isManualFailureLog(a, identity: SkylineIdentity.defaultBundleID))
+        #expect(InstallCommand.isManualFailureLog("skyline-update-result.txt", identity: SkylineIdentity.defaultBundleID))
+        #expect(!InstallCommand.isManualFailureLog("skyline-update-one.txt.partial", identity: SkylineIdentity.defaultBundleID))
+        #expect(!InstallCommand.isManualFailureLog("skyline-dock-test.txt", identity: SkylineIdentity.defaultBundleID))
+        #expect(!InstallCommand.isManualFailureLog("skyline-autoupdate-one.txt", identity: SkylineIdentity.defaultBundleID))
+        let cmd = InstallCommand.make(
+            kind: .manual, installer: "/A/install-verified.sh", zip: "/I/Skyline.zip",
+            expectBuild: 118, newerThan: 117, dest: "/Applications/Skyline.app",
+            home: "/Users/brian", tmpdir: "/tmp", resultLog: "/L/\(a)").shell
         #expect(cmd.contains("> '/L/skyline-update-one.txt.partial' 2>&1"))
         #expect(cmd.contains("mv -f '/L/skyline-update-one.txt.partial' '/L/skyline-update-one.txt'"))
         #expect(!cmd.contains("skyline-update-two"))
         #expect(!cmd.contains("> '/L/skyline-update-one.txt' "))
+        #expect(!cmd.contains("open -a"))
     }
 
     @Test func installVerifiedHarness() throws {

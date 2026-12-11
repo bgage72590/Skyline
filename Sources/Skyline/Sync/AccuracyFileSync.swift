@@ -23,11 +23,14 @@ actor AccuracyFileSync {
 
     private var gate = CoalescingGate()
 
+    static var isEnabled: Bool { AccuracySyncSwitch.enabled(identity: SkylineIdentity.bundleID) }
+
     /// Returns true when this Mac's accuracy history changed (the scorecards should refresh).
     /// One sync at a time (build-32 review M1): the actor is re-entrant at each `await`, so a call that
     /// arrives while one is running is folded into a single follow-up pass instead of overlapping it
     /// (overlapping passes could both mark the same unsynced pairs as synced).
     func run(force: Bool) async -> Bool {
+        guard Self.isEnabled else { return false }
         guard gate.begin(force: force) else { return false }
         var changed = await runOnce(force: force)
         while let f = gate.next() { changed = await runOnce(force: f) || changed }

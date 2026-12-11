@@ -19,16 +19,19 @@ struct CleanupLowsTests {
 
     /// QA L3: the success log never sits at the result path; only a failure moves it there.
     @Test func updaterWritesTheResultLogOnlyOnFailure() {
-        let cmd = UpdateScript.command(installer: "/A/install-verified.sh", newerThan: 79, zip: "/I/Skyline.zip",
-                                       resultLog: "/L/skyline-update-result.txt")
-        let lines = cmd.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        let made = InstallCommand.make(
+            kind: .manual, installer: "/A/install-verified.sh", zip: "/I/Skyline.zip",
+            expectBuild: 80, newerThan: 79, dest: "/Applications/Skyline.app",
+            home: "/Users/brian", tmpdir: "/tmp", resultLog: "/L/skyline-update-result.txt")
+        let lines = made.shell.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
         let ifLine = lines.first { $0.hasPrefix("if ") } ?? ""
         #expect(ifLine.contains("> '/L/skyline-update-result.txt.partial' 2>&1"))
         #expect(!ifLine.contains("> '/L/skyline-update-result.txt' "))
         let elseIdx = lines.firstIndex(of: "else")!, thenIdx = lines.firstIndex { $0.hasSuffix("then") }!
         #expect(lines[(thenIdx + 1)..<elseIdx].allSatisfy { !$0.contains("skyline-update-result.txt'") || $0.contains(".partial") })
         #expect(lines[elseIdx + 1].hasPrefix("mv -f '/L/skyline-update-result.txt.partial' '/L/skyline-update-result.txt'"))
-        #expect(lines.firstIndex { $0.hasPrefix("mv -f") }! < lines.firstIndex { $0.hasPrefix("open -a") }!)
-        #expect(UpdateScript.quote("it's") == "'it'\\''s'")
+        #expect(!made.shell.contains("open -a"))
+        #expect(!made.shell.contains("open "))
+        #expect(InstallCommand.shellQuote("it's") == "'it'\\''s'")
     }
 }

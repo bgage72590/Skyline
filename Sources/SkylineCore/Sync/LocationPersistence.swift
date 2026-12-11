@@ -36,8 +36,8 @@ public struct SyncEnvironment: Equatable, Sendable {
     public static func resolve(bundleIdentifier: String?, arguments: [String], home: URL,
                                iCloudAvailable: Bool) -> SyncEnvironment? {
         let identity = bundleIdentifier ?? ""
-        // The share app must not be pointed at Brian's sync.json / accuracy.json.
-        if identity != SkylineIdentity.shareBundleID,
+        // Share and QA must not be pointed at Brian's sync.json / accuracy.json.
+        if identity != SkylineIdentity.shareBundleID && identity != SkylineIdentity.qaBundleID,
            let i = arguments.firstIndex(of: overrideArgument), arguments.indices.contains(i + 1) {
             // QA hook: everything next to the override file, nothing shared with the real app.
             let file = URL(fileURLWithPath: arguments[i + 1])
@@ -46,9 +46,11 @@ public struct SyncEnvironment: Equatable, Sendable {
             return SyncEnvironment(fileURL: file, stateURL: dir.appendingPathComponent("sync-state.json"),
                                    deletionsURL: dir.appendingPathComponent("deletions.json"), defaultsSuite: overrideSuite)
         }
-        if identity == SkylineIdentity.shareBundleID {
+        if identity == SkylineIdentity.shareBundleID || identity == SkylineIdentity.qaBundleID {
+            // Share and QA never read or write iCloud Drive/Skyline/sync.json. QA is the same switch:
+            // its own Application Support directory, and no accuracy.json beside Brian's sync file.
             let support = home.appendingPathComponent(
-                "Library/Application Support/\(SkylineIdentity.shareBundleID)", isDirectory: true)
+                "Library/Application Support/\(identity)", isDirectory: true)
             return SyncEnvironment(fileURL: nil, stateURL: support.appendingPathComponent("sync-state.json"),
                                    deletionsURL: support.appendingPathComponent("deletions.json"), defaultsSuite: nil)
         }
