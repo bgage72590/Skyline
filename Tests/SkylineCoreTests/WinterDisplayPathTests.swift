@@ -125,8 +125,12 @@ final class WinterDisplayPathTests: XCTestCase {
         let plainRows = await plain.verifier.winter.store.dailyRows().map(\.shown).sorted { ($0 ?? -1) < ($1 ?? -1) }
         let qaRows = await qa.verifier.winter.store.dailyRows().map(\.shown).sorted { ($0 ?? -1) < ($1 ?? -1) }
         XCTAssertEqual(plainRows, qaRows)
-        let plainHistory = try Data(contentsOf: plain.directory.appendingPathComponent("forecast-history.json"))
-        let qaHistory = try Data(contentsOf: qa.directory.appendingPathComponent("forecast-history.json"))
+        let plainHistoryURL = plain.directory.appendingPathComponent("forecast-history.json")
+        let qaHistoryURL = qa.directory.appendingPathComponent("forecast-history.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: plainHistoryURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: qaHistoryURL.path))
+        let plainHistory = try Data(contentsOf: plainHistoryURL)
+        let qaHistory = try Data(contentsOf: qaHistoryURL)
         XCTAssertEqual(try canonicalJSON(plainHistory), try canonicalJSON(qaHistory))
         let names = try FileManager.default.contentsOfDirectory(atPath: qa.directory.path)
         XCTAssertFalse(names.contains("widget-snapshot.json"))
@@ -365,6 +369,32 @@ final class WinterDisplayPathTests: XCTestCase {
         let settings = WinterSettings(defaults: suite, arguments: arguments)
         let clock = TestClock(clockTime)
         let verifier = ForecastVerifier(directory: dir, client: client, now: { clock.now }, winterSettings: settings)
+        // #12a stores history only after this city's offsets are loaded. Switches stay on
+        // (their default); the load is what makes correctionsSettled true.
+        let switchKey = BiasCorrection.Switch.defaultsKey
+        let measureKey = AccuracyMeasurement.defaultsKey
+        let priorSwitch = UserDefaults.standard.object(forKey: switchKey)
+        let priorMeasure = UserDefaults.standard.object(forKey: measureKey)
+        UserDefaults.standard.removeObject(forKey: switchKey)
+        UserDefaults.standard.removeObject(forKey: measureKey)
+        defer {
+            if let priorSwitch {
+                UserDefaults.standard.set(priorSwitch, forKey: switchKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: switchKey)
+            }
+            if let priorMeasure {
+                UserDefaults.standard.set(priorMeasure, forKey: measureKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: measureKey)
+            }
+        }
+        let key = VerificationKey.key(for: nyc)
+        _ = await verifier.corrections(key, timeZoneIdentifier: nyc.timeZoneIdentifier ?? "America/New_York")
+        XCTAssertTrue(BiasCorrection.Switch.isEnabled())
+        XCTAssertTrue(AccuracyMeasurement.isEnabled())
+        let settled = await verifier.correctionsSettled(key)
+        XCTAssertTrue(settled)
         let svc = WeatherService(client: client, cache: ResponseCache(directory: nil, now: { clock.now }),
                                  verifier: verifier, history: ForecastHistory(directory: history),
                                  now: { clock.now }, winterSettings: settings)
