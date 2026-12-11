@@ -94,6 +94,47 @@ struct AutoUpdateD2Tests {
         #expect(after.day == calendar.startOfDay(for: morning))
     }
 
+    @Test func notCurrentRetriesUntilTheReadinessLimitThenWaitsForTheLoop() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var budget = AutoUpdateRetry.ReadinessBudget()
+        var now = start
+        var retries = 0
+        while retries < 20 {
+            let (decision, next) = AutoUpdateRetry.decideReadiness(reason: .notCurrent, budget: budget, now: now)
+            budget = next
+            guard case .retry(let after) = decision else { break }
+            #expect(after == AutoUpdateRetry.readinessDelay)
+            #expect(budget.started == start)
+            retries += 1
+            now = now.addingTimeInterval(after)
+        }
+        let slots = Int(AutoUpdateRetry.readinessLimit / AutoUpdateRetry.readinessDelay)
+        #expect(retries == slots)
+        #expect(now.timeIntervalSince(start) == AutoUpdateRetry.readinessLimit)
+        #expect(AutoUpdateRetry.readinessLimit >= 30 * 60)
+        #expect(AutoUpdateRetry.readinessLimit <= 60 * 60)
+        let (stopped, held) = AutoUpdateRetry.decideReadiness(reason: .notCurrent, budget: budget, now: now)
+        #expect(stopped == .none)
+        #expect(held.started == start)
+        let wake = start.addingTimeInterval(AutoUpdateSchedule.foregroundMinimum + AutoUpdateRetry.readinessLimit)
+        let (duringWake, same) = AutoUpdateRetry.decideReadiness(reason: .notCurrent, budget: held, now: wake)
+        #expect(duringWake == .none)
+        #expect(same.started == start)
+        let loop = start.addingTimeInterval(AutoUpdateSchedule.interval)
+        let (fresh, restarted) = AutoUpdateRetry.decideReadiness(reason: .notCurrent, budget: same, now: loop)
+        #expect(fresh == .retry(after: AutoUpdateRetry.readinessDelay))
+        #expect(restarted.started == loop)
+        let (_, mid) = AutoUpdateRetry.decideReadiness(reason: .notCurrent, budget: .init(), now: start)
+        let (cleared, empty) = AutoUpdateRetry.decideReadiness(reason: .notNewer, budget: mid, now: start.addingTimeInterval(600))
+        #expect(cleared == .none)
+        #expect(empty.started == nil)
+        for reason in [AutoUpdateReason.badBuild, .inconsistentFolder, .disabled, .ok] {
+            let (decision, next) = AutoUpdateRetry.decideReadiness(reason: reason, budget: mid, now: start)
+            #expect(decision == .none)
+            #expect(next.started == nil)
+        }
+    }
+
     @Test func manualCopyNamesTheHandInstallForEveryRefusal() {
         let build = 41
         #expect(ManualUpdateCopy.body(reason: .notCurrent, build: build) == ManualUpdateCopy.syncing)
