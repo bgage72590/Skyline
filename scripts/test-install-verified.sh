@@ -3,6 +3,15 @@
 # Real brctl / iCloud are not required: dataless files and the download are faked.
 set -euo pipefail
 
+# Swift Testing blocks SIGTERM in a mask this script inherits. quit_by_path signals
+# the fake app with TERM, so unblock it once and re-exec. A direct bash run is unchanged.
+if [[ -z "${SKYLINE_HARNESS_UNBLOCKED:-}" ]]; then
+  export SKYLINE_HARNESS_UNBLOCKED=1
+  exec python3 -c 'import os, signal, sys
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+os.execv("/bin/bash", ["bash", *sys.argv[1:]])' "$0" "$@"
+fi
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BASH_BIN="${SKYLINE_TEST_BASH:-/bin/bash}"
 INSTALLER="$ROOT/scripts/install-verified.sh"
