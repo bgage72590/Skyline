@@ -241,7 +241,7 @@ final class NWSSkyOverrideTests: XCTestCase {
         XCTAssertEqual(snap.hours.map(\.weatherCode),
                        report.upcomingHours(from: clock.now, count: 26).map(\.weatherCode))
 
-        let pre = try built.blend()
+        let pre = try built.blend(now: clock.now)
         XCTAssertEqual(report.hourly.count, pre.hourly.count)
         let enc = sortedEncoder()
         var overridden = pre.hourly
@@ -278,12 +278,9 @@ final class NWSSkyOverrideTests: XCTestCase {
             a: try OpenMeteoResponse.decode(OpenMeteoResponse.encode(halves.a)),
             b: try OpenMeteoResponse.decode(OpenMeteoResponse.encode(halves.b)))
         var current = try XCTUnwrap(merged.currentConditions())
-        let blended = ForecastBlender.blendHourly(openMeteo: merged, nwsHourly: [], now: current.time,
+        let blended = ForecastBlender.blendHourly(openMeteo: merged, nwsHourly: [], now: clock.now,
                                                   minutely: merged.minutelyPrecipitation())
-        if let headline = ForecastBlender.temperature(at: current.time, hourly: blended) {
-            current.apparentTemperature += headline.temperature - current.temperature
-            current.temperature = headline.temperature
-        }
+        applyIssuedHeadline(&current, at: clock.now, hourly: blended)
         current.weatherCode = Nowcast.reconcileCurrent(code: current.weatherCode,
                                                        minutely: merged.minutelyPrecipitation(),
                                                        now: clock.now, temperature: current.temperature)
@@ -323,7 +320,7 @@ final class NWSSkyOverrideTests: XCTestCase {
         let clock = TestClock(fixtureTime)
         let report = try await report(client: built.client, clock: clock, location: fairfield)
         XCTAssertEqual(report.current.weatherCode, 61)
-        let pre = try built.blend()
+        let pre = try built.blend(now: clock.now)
         for (shown, raw) in zip(report.hourly, pre.hourly) {
             XCTAssertEqual(shown.time, raw.time)
             XCTAssertEqual(shown.temperature, raw.temperature, accuracy: 1e-6, "temp \(shown.time)")
@@ -348,7 +345,9 @@ final class NWSSkyOverrideTests: XCTestCase {
         var omData: Data
         var hourlyData: Data
         var forecastData: Data
-        func blend() throws -> (om: OpenMeteoResponse, hourly: [HourlyForecast], daily: [DailyForecast],
+        /// `now` is the service clock. The blend lead follows that clock (#6). Model series still
+        /// stamps `current.time`, matching WeatherService.
+        func blend(now: Date) throws -> (om: OpenMeteoResponse, hourly: [HourlyForecast], daily: [DailyForecast],
                                 nwsHourly: [NWSPeriod], modelSeries: [ModelSeries]) {
             // The service merges the encoded A/B halves, not the raw multi-model document.
             let full = try OpenMeteoResponse.decode(omData)
@@ -360,10 +359,12 @@ final class NWSSkyOverrideTests: XCTestCase {
             let nwsHourly = try NWSPeriod.decodeList(hourlyData)
             let nwsDaily = try NWSPeriod.decodeList(forecastData)
             let tz = TimeZone(identifier: om.timezone) ?? TimeZone(secondsFromGMT: 0)!
-            let hourly = ForecastBlender.blendHourly(openMeteo: om, nwsHourly: nwsHourly, now: current.time,
+            let hourly = ForecastBlender.blendHourly(openMeteo: om, nwsHourly: nwsHourly, now: now,
                                                      minutely: om.minutelyPrecipitation())
-            let daily = ForecastBlender.blendDaily(openMeteo: om, nwsPeriods: nwsDaily, timeZone: tz, hourly: hourly)
-            let series = ForecastBlender.modelSeries(openMeteo: om, nwsHourly: nwsHourly, blended: hourly, now: current.time)
+            let daily = ForecastBlender.blendDaily(openMeteo: om, nwsPeriods: nwsDaily, timeZone: tz,
+                                                   hourly: hourly, now: now)
+            let series = ForecastBlender.modelSeries(openMeteo: om, nwsHourly: nwsHourly, blended: hourly,
+                                                     now: current.time)
             return (om, hourly, daily, nwsHourly, series)
         }
     }
@@ -449,6 +450,24 @@ final class NWSSkyOverrideTests: XCTestCase {
         _ = try NWSPeriod.decodeList(forecastData)
         let client = FixtureHTTP(om: omData, hourly: hourlyData, forecast: forecastData)
         return Built(client: client, omData: omData, hourlyData: hourlyData, forecastData: forecastData)
+    }
+
+    /// Headline temperature and the blended header, the same replacement WeatherService applies.
+    private func applyIssuedHeadline(_ current: inout CurrentConditions, at date: Date,
+                                     hourly: [HourlyForecast]) {
+        if let blended = ForecastBlender.temperature(at: date, hourly: hourly) {
+            current.apparentTemperature += blended.temperature - current.temperature
+            current.temperature = blended.temperature
+        }
+        if let header = ForecastBlender.blendedCurrent(at: date, hourly: hourly) {
+            if let windSpeed = header.windSpeed { current.windSpeed = windSpeed }
+            if let windGust = header.windGust { current.windGust = windGust }
+            if let windDirection = header.windDirection { current.windDirection = windDirection }
+            if let humidity = header.humidity { current.humidity = humidity }
+            if let dewPoint = header.dewPoint { current.dewPoint = dewPoint }
+            if let pressure = header.pressure { current.pressure = pressure }
+            if let visibility = header.visibility { current.visibility = visibility }
+        }
     }
 
     private func report(client: HTTPClient, clock: TestClock, location: WeatherLocation) async throws -> WeatherReport {

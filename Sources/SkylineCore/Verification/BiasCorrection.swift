@@ -202,6 +202,15 @@ public enum BiasCorrection {
             hourly[i].temperature += dT
             if let a = hourly[i].apparentTemperature { hourly[i].apparentTemperature = a + dT }
             if let dp = hourly[i].dewPoint { hourly[i].dewPoint = min(dp, hourly[i].temperature) }
+            // Precip type follows the corrected temperature. Dry codes, and hours whose offset
+            // is zero, are left alone (the `abs(dT)` guard above).
+            if hourly[i].condition.isPrecipitation {
+                let corrected = hourly[i].temperature
+                hourly[i].weatherCode = ForecastBlender.precipitationType(
+                    ForecastBlender.rainIfWarm(hourly[i].weatherCode, temperature: corrected),
+                    snowfall: hourly[i].snowfall, precipitation: hourly[i].precipitation,
+                    temperature: corrected)
+            }
         }
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = timeZone
@@ -219,6 +228,14 @@ public enum BiasCorrection {
             if let rmx = rawDay.max(), rawHigh >= rmx, let mx = dayHours.max(), daily[i].high < mx { daily[i].high = mx }
             if let rmn = rawDay.min(), rawLow <= rmn, let mn = dayHours.min(), daily[i].low > mn { daily[i].low = mn }
             if rawLow <= rawHigh, daily[i].low > daily[i].high { daily[i].low = daily[i].high }
+            // Snow becomes rain when the corrected daily mean is warm. Rain never becomes snow:
+            // a day has no flag for "this code came from NWS wording", and `precipitationType`
+            // would retype rain the other way. A day whose high and low did not move is left alone.
+            let tempsMoved = abs(daily[i].high - rawHigh) > 1e-12 || abs(daily[i].low - rawLow) > 1e-12
+            if tempsMoved, daily[i].condition.isPrecipitation {
+                let mid = (daily[i].high + daily[i].low) / 2
+                daily[i].weatherCode = ForecastBlender.rainIfWarm(daily[i].weatherCode, temperature: mid)
+            }
         }
         // Current conditions get the lead-0 offset (same as the first hours), so the headline moves by exactly
         // the offset even when the headline line can't interpolate; feels-like keeps its offset (B8).

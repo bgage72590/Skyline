@@ -745,6 +745,65 @@ public enum ForecastBlender {
         let apparent = a.apparentTemperature.flatMap { x in b.apparentTemperature.map { x + (($0 - x) * f) } }
         return (a.temperature + (b.temperature - a.temperature) * f, apparent)
     }
+
+    /// Header wind, humidity, dew point, pressure and visibility at `date`.
+    /// The bracket is the same as `temperature(at:hourly:)`: an exact hour, within an hour of the
+    /// first or last row, or a span of at most two hours. Those fields are linear. Wind direction
+    /// is the nearer hour's and is never interpolated; a tie keeps the earlier hour.
+    /// A nil field stays nil so the caller can keep the single-model current value.
+    public static func blendedCurrent(at date: Date, hourly: [HourlyForecast]) -> BlendedNow? {
+        func linear(_ a: Double?, _ b: Double?, _ f: Double) -> Double? {
+            guard let a, let b else { return nil }
+            return a + (b - a) * f
+        }
+        guard let next = hourly.firstIndex(where: { $0.time >= date }) else { return nil }
+        let b = hourly[next]
+        if b.time == date || next == 0 {
+            guard abs(b.time.timeIntervalSince(date)) <= 3600 else { return nil }
+            return BlendedNow(hour: b)
+        }
+        let a = hourly[next - 1]
+        let span = b.time.timeIntervalSince(a.time)
+        guard span > 0, span <= 2 * 3600 else { return nil }
+        let f = date.timeIntervalSince(a.time) / span
+        let nearer = f <= 0.5 ? a : b
+        return BlendedNow(
+            windSpeed: linear(a.windSpeed, b.windSpeed, f),
+            windGust: linear(a.windGust, b.windGust, f),
+            windDirection: nearer.windDirection,
+            humidity: linear(a.humidity, b.humidity, f),
+            dewPoint: linear(a.dewPoint, b.dewPoint, f),
+            pressure: linear(a.pressure, b.pressure, f),
+            visibility: linear(a.visibility, b.visibility, f))
+    }
+
+    /// Blended header at one instant. Nil fields mean "keep the model current".
+    public struct BlendedNow: Equatable, Sendable {
+        public var windSpeed: Double?
+        public var windGust: Double?
+        public var windDirection: Double?
+        public var humidity: Double?
+        public var dewPoint: Double?
+        public var pressure: Double?
+        public var visibility: Double?
+
+        init(hour: HourlyForecast) {
+            self.init(windSpeed: hour.windSpeed, windGust: hour.windGust, windDirection: hour.windDirection,
+                      humidity: hour.humidity, dewPoint: hour.dewPoint, pressure: hour.pressure,
+                      visibility: hour.visibility)
+        }
+
+        init(windSpeed: Double?, windGust: Double?, windDirection: Double?, humidity: Double?,
+             dewPoint: Double?, pressure: Double?, visibility: Double?) {
+            self.windSpeed = windSpeed
+            self.windGust = windGust
+            self.windDirection = windDirection
+            self.humidity = humidity
+            self.dewPoint = dewPoint
+            self.pressure = pressure
+            self.visibility = visibility
+        }
+    }
 }
 
 public enum Nowcast {

@@ -486,9 +486,10 @@ final class AccuracyTrustTests: XCTestCase {
         let removed = lines.filter { $0.hasPrefix("-") && !$0.hasPrefix("---") }
         // Whole-file pin against 5c2663e. Winter stage 1+2 added request C; the Open-Meteo
         // source fallback added the NWS/MET branch. Review-17 batch A adds `now:` on the blendDaily
-        // call (one removed line, one added line). PopCalibration.apply stays; BiasCorrection stays out.
-        XCTAssertEqual(removed.count, 10, serviceDiff)
-        XCTAssertEqual(added.count, 345, serviceDiff)
+        // call. Batch B moves the issued-clock line above the blend and fills the headline from it.
+        // PopCalibration.apply stays; BiasCorrection stays out.
+        XCTAssertEqual(removed.count, 18, serviceDiff)
+        XCTAssertEqual(added.count, 373, serviceDiff)
         XCTAssertTrue(added.contains { $0.contains("PopCalibration.apply") }, serviceDiff)
         XCTAssertFalse(serviceDiff.contains("BiasCorrection"), serviceDiff)
     }

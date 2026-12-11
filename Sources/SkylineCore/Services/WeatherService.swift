@@ -522,16 +522,17 @@ public actor WeatherService {
             }
         }
         let minutely = om.minutelyPrecipitation()
-        var hourly = ForecastBlender.blendHourly(openMeteo: om, nwsHourly: nws?.hourly ?? [], now: current.time,
+        // The blend's lead and the headline use the clock, not the Open-Meteo valid time.
+        let issuedNow = now()
+        var hourly = ForecastBlender.blendHourly(openMeteo: om, nwsHourly: nws?.hourly ?? [], now: issuedNow,
                                                  weights: learned, minutely: minutely,
                                                  iconMinPoP: ForecastBlender.hourlyPrecipitationIconMinPoP)
         // Daily is built from the RAW hourly (lock §2); correction applies after.
         var daily = ForecastBlender.blendDaily(openMeteo: om, nwsPeriods: nws?.periods ?? [], timeZone: tz,
-                                               weights: learned, hourly: hourly, now: current.time)
+                                               weights: learned, hourly: hourly, now: issuedNow)
         // Accuracy PR 2: one apply point after blendDaily, before headline. Raw series go to measurement.
         let rawHourly = hourly
         let rawDaily = daily
-        let issuedNow = now()
         var corrected = false
         if let verifier {
             // Calibration is after reconcile (inside the blend) and after the raw series is captured,
@@ -591,11 +592,22 @@ public actor WeatherService {
                                                issued: issuedNow, gate: winterGate, factory: winterSettings.factory)
         daily = winterApplied.daily
         let winterCandidates = winterApplied.candidates
-        // The headline temperature is the blend (models + NWS) at the current time, not one model's value.
-        // "Feels like" keeps its offset from the air temperature. Sees corrected hourly (B8).
-        if let blended = ForecastBlender.temperature(at: current.time, hourly: hourly) {
+        // The headline is the blend at the issued clock, not the Open-Meteo valid time.
+        // "Feels like" keeps its offset from the air temperature. Header fields that the blend
+        // actually has replace the single-model current; cloud, UV, precip amount, day flag and
+        // the code stay on the model current (the code is reconciled just below).
+        if let blended = ForecastBlender.temperature(at: issuedNow, hourly: hourly) {
             current.apparentTemperature += blended.temperature - current.temperature
             current.temperature = blended.temperature
+        }
+        if let header = ForecastBlender.blendedCurrent(at: issuedNow, hourly: hourly) {
+            if let windSpeed = header.windSpeed { current.windSpeed = windSpeed }
+            if let windGust = header.windGust { current.windGust = windGust }
+            if let windDirection = header.windDirection { current.windDirection = windDirection }
+            if let humidity = header.humidity { current.humidity = humidity }
+            if let dewPoint = header.dewPoint { current.dewPoint = dewPoint }
+            if let pressure = header.pressure { current.pressure = pressure }
+            if let visibility = header.visibility { current.visibility = visibility }
         }
         // Dew point never above the corrected headline temperature (B8). Only when corrected: PR 1 bytes unchanged.
         if corrected, let dp = current.dewPoint { current.dewPoint = min(dp, current.temperature) }
@@ -950,7 +962,7 @@ public actor WeatherService {
                                                    key: pairKey) {
                     try await self.loadOpenMeteoPairNetwork(urlA: urlA, urlB: urlB, keyA: keyA, keyB: keyB,
                                                             host: host, force: force, maxStale: maxStale,
-                                                            allowNetwork: allowNetwork,
+                                                            freshTTL: ttl, allowNetwork: allowNetwork,
                                                             lightBackground: lightBackground)
                 }
             } catch let error as HTTPError {
@@ -959,7 +971,7 @@ public actor WeatherService {
                 return try await withOpenMeteoTurn(host, priority: priority, key: pairKey) {
                     try await self.loadOpenMeteoPairNetwork(urlA: urlA, urlB: urlB, keyA: keyA, keyB: keyB,
                                                             host: host, force: force, maxStale: maxStale,
-                                                            allowNetwork: allowNetwork,
+                                                            freshTTL: ttl, allowNetwork: allowNetwork,
                                                             lightBackground: lightBackground)
                 }
             }
@@ -974,10 +986,18 @@ public actor WeatherService {
     }
 
     /// Network half of the pair fetch; caller holds the Open-Meteo turn.
+    /// `freshTTL` is the lifetime the caller already used for its fresh-cache read.
     private func loadOpenMeteoPairNetwork(urlA: URL, urlB: URL, keyA: String, keyB: String,
                                           host: String, force: Bool, maxStale: TimeInterval,
-                                          allowNetwork: Bool?,
+                                          freshTTL: TimeInterval, allowNetwork: Bool?,
                                           lightBackground: Bool = false) async throws -> OpenMeteoPairResult {
+        // Re-read after the turn is ours. A force fetch that finished while this call waited
+        // has already stored a fresh pair; use the caller's own freshness rule and do not GET again.
+        // Force itself always fetches. Back-off and the daily-limit table are unchanged below.
+        if !force, allowNetwork != true, allowNetwork != false,
+           let cached = await readCachedPair(keyA: keyA, keyB: keyB, maxAge: freshTTL) {
+            return cached
+        }
         if isDailyLimited(host: host), !mayProbeDailyLimit(host: host, force: force, allowNetwork: allowNetwork) {
             if let cached = await readCachedPair(keyA: keyA, keyB: keyB, maxAge: maxStale) {
                 return asFallbackPair(cached, cause: .dailyLimit)
