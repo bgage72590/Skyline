@@ -487,9 +487,10 @@ final class AccuracyTrustTests: XCTestCase {
         // Whole-file pin against 5c2663e. Winter stage 1+2 added request C; the Open-Meteo
         // source fallback added the NWS/MET branch. Review-17 batch A adds `now:` on the blendDaily
         // call. Batch B moves the issued-clock line above the blend and fills the headline from it.
+        // Batch C gates history.record on correctionsSettled and throttles the corrections kick.
         // PopCalibration.apply stays; BiasCorrection stays out.
-        XCTAssertEqual(removed.count, 18, serviceDiff)
-        XCTAssertEqual(added.count, 373, serviceDiff)
+        XCTAssertEqual(removed.count, 21, serviceDiff)
+        XCTAssertEqual(added.count, 384, serviceDiff)
         XCTAssertTrue(added.contains { $0.contains("PopCalibration.apply") }, serviceDiff)
         XCTAssertFalse(serviceDiff.contains("BiasCorrection"), serviceDiff)
     }

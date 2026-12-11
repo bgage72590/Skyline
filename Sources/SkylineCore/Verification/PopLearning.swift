@@ -60,47 +60,86 @@ enum PopWeightLearner {
         return Double(differ) / Double(both) > PopWeightConfig.independentBestMatchShare
     }
 
-    /// Eligible voters only. Fewer than two eligible sources omits the bucket (neutral multipliers).
+    /// Paired Brier over eligible voters only (#10).
+    ///
+    /// Each candidate is judged on its own rows (samples, days, distinct wet hours, wet days).
+    /// The candidate list is not the voter set: a source that fails those gates is left out, and
+    /// the bucket is scored only on rows where every eligible voter has a finite PoP. The same
+    /// gates are applied to that common set. Fewer than two eligible voters, or a common set that
+    /// fails, omits the bucket. The caller rate-limits an omission toward neutral; it does not snap.
     static func proposal(records: [VerifiedRecord], now: Date) -> [LeadBucket: [VerificationSource: Double]] {
         let independent = bestMatchIsIndependentVoter(records)
+        var candidates: [VerificationSource] = [.nws, .ecmwf, .icon, .gfs]
+        if independent { candidates.append(.bestMatch) }
         var out: [LeadBucket: [VerificationSource: Double]] = [:]
         for bucket in LeadBucket.allCases {
             let rows = records.filter { $0.r.bucket == bucket }
             let needSamples = bucket == .h0to6 ? PopWeightConfig.shortSamples : PopWeightConfig.longSamples
             let needDays = bucket == .h0to6 ? PopWeightConfig.shortDays : PopWeightConfig.longDays
-            var voters: [VerificationSource] = [.nws, .ecmwf, .icon, .gfs]
-            if independent { voters.append(.bestMatch) }
-            var errs: [VerificationSource: (brier: Double, n: Double)] = [:]
-            for source in voters {
-                var sumW = 0.0
-                var sumE = 0.0
-                var days = Set<Int>()
-                var wetHours = Set<Int>()
-                var wetDays = Set<Int>()
-                for rec in rows {
-                    guard let raw = pop(for: source, record: rec, bestMatchIndependent: independent),
-                          raw.isFinite, let wet = rec.o.wet else { continue }
-                    let w = ageWeight(valid: rec.r.valid, asOf: now)
-                    guard w.isFinite, w > 0 else { continue }
-                    let y = wet ? 1.0 : 0.0
-                    sumE += w * pow(clipPop(raw) / 100 - y, 2)
-                    sumW += w
-                    let day = Int(rec.r.valid.timeIntervalSince1970 / 86400)
-                    days.insert(day)
-                    if wet {
-                        wetHours.insert(Int(rec.r.valid.timeIntervalSince1970 / 3600))
-                        wetDays.insert(day)
-                    }
-                }
-                guard sumW >= needSamples, days.count >= needDays,
-                      wetHours.count >= PopWeightConfig.minWetHours,
-                      wetDays.count >= PopWeightConfig.minWetDays else { continue }
-                errs[source] = (max(sumE / sumW, PopWeightConfig.brierFloor), sumW)
+            let eligible = candidates.filter {
+                accumulate(rows, source: $0, now: now, independent: independent)
+                    .passes(samples: needSamples, days: needDays)
             }
-            guard errs.count >= 2 else { continue }
-            if let row = multipliers(errs: errs) { out[bucket] = row }
+            guard eligible.count >= 2 else { continue }
+            let common = rows.filter { rec in
+                guard rec.o.wet != nil else { return false }
+                return eligible.allSatisfy { source in
+                    guard let raw = pop(for: source, record: rec, bestMatchIndependent: independent) else {
+                        return false
+                    }
+                    return raw.isFinite
+                }
+            }
+            var errs: [VerificationSource: (brier: Double, n: Double)] = [:]
+            var commonOK = true
+            for source in eligible {
+                let scored = accumulate(common, source: source, now: now, independent: independent)
+                guard scored.passes(samples: needSamples, days: needDays), scored.sumW > 0 else {
+                    commonOK = false
+                    break
+                }
+                errs[source] = (max(scored.sumE / scored.sumW, PopWeightConfig.brierFloor), scored.sumW)
+            }
+            guard commonOK, let row = multipliers(errs: errs) else { continue }
+            out[bucket] = row
         }
         return out
+    }
+
+    /// One voter's age-weighted Brier and the bucket gates, on the rows where that voter has a finite PoP.
+    private struct RowScore {
+        var sumW = 0.0
+        var sumE = 0.0
+        var days = Set<Int>()
+        var wetHours = Set<Int>()
+        var wetDays = Set<Int>()
+
+        func passes(samples: Double, days needDays: Int) -> Bool {
+            sumW >= samples && self.days.count >= needDays
+                && wetHours.count >= PopWeightConfig.minWetHours
+                && wetDays.count >= PopWeightConfig.minWetDays
+        }
+    }
+
+    private static func accumulate(_ rows: [VerifiedRecord], source: VerificationSource, now: Date,
+                                   independent: Bool) -> RowScore {
+        var score = RowScore()
+        for rec in rows {
+            guard let raw = pop(for: source, record: rec, bestMatchIndependent: independent),
+                  raw.isFinite, let wet = rec.o.wet else { continue }
+            let w = ageWeight(valid: rec.r.valid, asOf: now)
+            guard w.isFinite, w > 0 else { continue }
+            let y = wet ? 1.0 : 0.0
+            score.sumE += w * pow(clipPop(raw) / 100 - y, 2)
+            score.sumW += w
+            let day = Int(rec.r.valid.timeIntervalSince1970 / 86400)
+            score.days.insert(day)
+            if wet {
+                score.wetHours.insert(Int(rec.r.valid.timeIntervalSince1970 / 3600))
+                score.wetDays.insert(day)
+            }
+        }
+        return score
     }
 
     /// Inverse-Brier^exponent, divided by the mean, shrunk by `n/(n+shrink)`, clamped to [0.35, 3].

@@ -88,6 +88,13 @@ public actor ForecastVerifier {
     /// Accuracy PR 2: corrections.json loaded eagerly in the background; never pulls large jsonl (B16).
     private var correctionsReady = false
     private var cachedOffsets: [String: [CorrectionTarget: Double]] = [:]
+    /// Last corrections kick per key. Actor-isolated, not written to disk.
+    /// `shouldKickCorrections` reads and records it in the same call.
+    private var lastCorrectionsKick: [String: Date] = [:]
+    /// All-zero offsets, and a correction switch or measurement switch that is off.
+    private static let correctionsKickInterval: TimeInterval = 6 * 3600
+    /// Ready, switch on, but this key's offsets never landed (the first kick was lost).
+    private static let lostCorrectionsKickRetry: TimeInterval = 10 * 60
     private var cachedStatuses: [String: [CorrectionStatus]] = [:]
     /// In-memory METAR→weights inputs (never verified.jsonl). Populated by runMeasurement.
     private var metarWeightInputs: [String: [VerifiedRecord]] = [:]
@@ -305,6 +312,7 @@ public actor ForecastVerifier {
         cachedWeightsMerged = [:]; cachedAppliedDay = [:]
         appliedTemperature = AppliedTemperatureWeightStore()
         cachedOffsets = [:]; cachedStatuses = [:]; correctionsReady = false
+        lastCorrectionsKick = [:]
         metarWeightInputs = [:]; metarWeightEligible = []
         heldOutPools = [:]
         lastNWSObs = [:]
@@ -479,6 +487,43 @@ public actor ForecastVerifier {
     public func correctionIfLoaded(_ key: String) -> [CorrectionTarget: Double]? {
         guard correctionsReady, BiasCorrection.Switch.isEnabled(), AccuracyMeasurement.isEnabled() else { return nil }
         return cachedOffsets[key]
+    }
+
+    /// Whether "Why the forecast changed" may store this report (#12a).
+    /// True when the correction switch is off, measurement is off, or this key's offsets are loaded
+    /// (an all-zero map counts: `corrections` stores it). False while the first load is still outstanding.
+    public func correctionsSettled(_ key: String) -> Bool {
+        if !BiasCorrection.Switch.isEnabled() || !AccuracyMeasurement.isEnabled() { return true }
+        return correctionsReady && cachedOffsets[key] != nil
+    }
+
+    /// Whether this report should start `corrections` (#12b, C-L1).
+    ///
+    /// Reads and records `lastCorrectionsKick` before returning, so two concurrent reports cannot both kick.
+    /// The first kick for a key always runs. After that, all-zero offsets and a switch or measurement that
+    /// is off wait 6 hours. A ready city whose offset map is still missing retries after 10 minutes.
+    /// A loaded non-zero map does not kick.
+    public func shouldKickCorrections(_ key: String, now: Date) -> Bool {
+        let spacing = correctionsKickSpacing(for: key)
+        if let last = lastCorrectionsKick[key], now.timeIntervalSince(last) < spacing {
+            return false
+        }
+        guard spacing.isFinite else { return false }
+        lastCorrectionsKick[key] = now
+        return true
+    }
+
+    private func correctionsKickSpacing(for key: String) -> TimeInterval {
+        if !BiasCorrection.Switch.isEnabled() || !AccuracyMeasurement.isEnabled() {
+            return Self.correctionsKickInterval
+        }
+        if !correctionsReady || cachedOffsets[key] == nil {
+            return Self.lostCorrectionsKickRetry
+        }
+        if cachedOffsets[key]?.values.contains(where: { abs($0) > 1e-12 }) == true {
+            return .infinity
+        }
+        return Self.correctionsKickInterval
     }
 
     /// Ensures corrections are loaded / refreshed for `key`. Safe to call off-main / detached.

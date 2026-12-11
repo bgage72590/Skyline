@@ -551,7 +551,7 @@ public actor WeatherService {
                 BiasCorrection.apply(hourly: &hourly, daily: &daily, current: &current,
                                      issued: issuedNow, timeZone: tz, offsets: offsets)
                 corrected = true
-            } else {
+            } else if await verifier.shouldKickCorrections(key, now: now()) {
                 Task.detached(priority: .utility) {
                     _ = await verifier.corrections(key, timeZoneIdentifier: om.timezone,
                                                    cityElevationM: om.elevation)
@@ -619,12 +619,20 @@ public actor WeatherService {
         applyNWSSkyOverride(&hourly, current: &current, nws: nws, location: location, currentOnly: true)
 
         // "Why the forecast changed": compare with the outlook from ~12 h ago, then save this one.
-        // history.record stores what the user saw (corrected). Only when OM is live (not fallback).
+        // history.record stores what the user saw (corrected). Only when OM is live (not fallback),
+        // and only once corrections have settled (switch off, measurement off, or offsets loaded).
         var earlier: ForecastSnapshot?
         if let history, !pair.isFallback {
             let t = now()
             earlier = await history.earlier(key, now: t)
-            await history.record(key, daily: daily, now: t)
+            let settled = if let verifier {
+                await verifier.correctionsSettled(key)
+            } else {
+                true
+            }
+            if settled {
+                await history.record(key, daily: daily, now: t)
+            }
         }
 
         // Accuracy guard (§4.5): issuance only when neither half is fallback and pair age ≤ TTL.forecast.
