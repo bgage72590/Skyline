@@ -606,10 +606,16 @@ public enum ManualUpdateCopy {
     }
 }
 
-/// In-memory quiet-period retries. The count is not written to disk and resets on the local day.
+/// In-memory retries. Nothing here is written to disk.
+/// `decide` is the quiet-period cap (resets on the local day).
+/// `decideReadiness` is the short backoff while the feed is not downloaded yet.
 public enum AutoUpdateRetry {
     public static let delay: TimeInterval = 5 * 60
     public static let dailyCap = 12
+    /// Spacing for a feed that is not ubiquitous-current yet. Independent of `delay`.
+    public static let readinessDelay: TimeInterval = 5 * 60
+    /// Stop scheduling once a retry would land past this long after the episode started.
+    public static let readinessLimit: TimeInterval = 30 * 60
 
     public struct Budget: Equatable, Sendable {
         public var count: Int
@@ -617,6 +623,15 @@ public enum AutoUpdateRetry {
         public init(count: Int = 0, day: Date? = nil) {
             self.count = count
             self.day = day
+        }
+    }
+
+    /// Anchor of the current not-current episode. Kept after the limit so a wake
+    /// check does not open another short series before the 4 h loop.
+    public struct ReadinessBudget: Equatable, Sendable {
+        public var started: Date?
+        public init(started: Date? = nil) {
+            self.started = started
         }
     }
 
@@ -633,6 +648,25 @@ public enum AutoUpdateRetry {
         guard count < dailyCap else { return (.none, Budget(count: count, day: start)) }
         count += 1
         return (.retry(after: delay), Budget(count: count, day: start))
+    }
+
+    /// `.notCurrent` retries every `readinessDelay` until `readinessLimit`.
+    /// Any other reason ends the episode. After the limit, the next series waits
+    /// until `AutoUpdateSchedule.interval` has passed since `started`.
+    public static func decideReadiness(reason: AutoUpdateReason, budget: ReadinessBudget,
+                                       now: Date) -> (Decision, ReadinessBudget) {
+        guard reason == .notCurrent else { return (.none, ReadinessBudget()) }
+        if let started = budget.started {
+            let elapsed = now.timeIntervalSince(started)
+            if elapsed + readinessDelay > readinessLimit {
+                if elapsed >= AutoUpdateSchedule.interval {
+                    return (.retry(after: readinessDelay), ReadinessBudget(started: now))
+                }
+                return (.none, budget)
+            }
+            return (.retry(after: readinessDelay), budget)
+        }
+        return (.retry(after: readinessDelay), ReadinessBudget(started: now))
     }
 }
 

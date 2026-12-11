@@ -73,6 +73,7 @@ enum AutoUpdater {
     private static var lastErrorLine: String?
     private static var launchCheckDone = false
     private static var retryBudget = AutoUpdateRetry.Budget()
+    private static var readinessBudget = AutoUpdateRetry.ReadinessBudget()
     private static var retryTask: Task<Void, Never>?
 
     static func attach(_ store: WeatherStore) { self.store = store }
@@ -111,8 +112,7 @@ enum AutoUpdater {
         } else {
             loop?.cancel()
             loop = nil
-            retryTask?.cancel()
-            retryTask = nil
+            cancelPendingRetry()
         }
     }
 
@@ -137,7 +137,7 @@ enum AutoUpdater {
     }
 
     /// Full decision path: readiness, then the gate, then preflight, then the gate again.
-    /// Quiet-period retries call this same function. They do not skip a gate.
+    /// Quiet-period retries and not-current feed retries call this same function. They do not skip a gate.
     static func runAutomatic() async {
         guard !checking else { return }
         checking = true
@@ -145,6 +145,8 @@ enum AutoUpdater {
             checking = false
             launchCheckDone = true
         }
+        // This check replaces a sleeping retry. A follow-up is armed only if still needed.
+        cancelPendingRetry()
         ReleaseFeedIO.clearStaleMarker()
         guard isEnabled else {
             logReason(.disabled, build: Updater.installedBuild)
@@ -156,9 +158,12 @@ enum AutoUpdater {
         switch prep {
         case .current:
             logReason(.notNewer, build: Updater.installedBuild)
+            readinessBudget = .init()
         case .refused(let reason):
             logReason(reason, build: Updater.installedBuild)
+            scheduleReadinessRetry(reason)
         case .ready(let version, let zip):
+            readinessBudget = .init()
             let before = gate.refusals(currentState(consent: false))
             if !before.isEmpty {
                 logReason(before[0], build: version)
@@ -183,6 +188,8 @@ enum AutoUpdater {
     }
 
     static func prepareManual() async -> UpdatePrep {
+        cancelPendingRetry()
+        readinessBudget = .init()
         ReleaseFeedIO.clearStaleMarker()
         guard destination(logFailure: true) != nil else { return .refused(.destNotAllowed) }
         return await prepare(wait: true)
@@ -191,6 +198,8 @@ enum AutoUpdater {
     /// After the user clicks Update. Window, dropdown, and the quiet period are consent.
     /// Radar, in-flight, lock, and a bad build still refuse. Returns the reason to show, or nil after spawn.
     static func commitManual(version: Int, zip: URL) async -> AutoUpdateReason? {
+        cancelPendingRetry()
+        readinessBudget = .init()
         let code = await runInstaller(kind: .preflight, zip: zip, expectBuild: version, wait: true)
         guard code == 0 else {
             logReason(.preflightFailed, build: version)
@@ -217,12 +226,31 @@ enum AutoUpdater {
         let (decision, budget) = AutoUpdateRetry.decide(reasons: reasons, budget: retryBudget, now: Date())
         retryBudget = budget
         guard case .retry(let after) = decision else { return }
+        armRetry(after: after)
+    }
+
+    /// Feed files still downloading. Same single retry slot as the idle backoff.
+    private static func scheduleReadinessRetry(_ reason: AutoUpdateReason) {
+        let (decision, budget) = AutoUpdateRetry.decideReadiness(reason: reason, budget: readinessBudget, now: Date())
+        readinessBudget = budget
+        guard case .retry(let after) = decision else { return }
+        armRetry(after: after)
+    }
+
+    /// The sleeper clears `retryTask` before running so this check can cancel a different pending retry.
+    private static func armRetry(after: TimeInterval) {
         retryTask?.cancel()
         retryTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(after))
             if Task.isCancelled { return }
+            retryTask = nil
             await runAutomatic()
         }
+    }
+
+    private static func cancelPendingRetry() {
+        retryTask?.cancel()
+        retryTask = nil
     }
 
     private static func removeStaleStages() {
