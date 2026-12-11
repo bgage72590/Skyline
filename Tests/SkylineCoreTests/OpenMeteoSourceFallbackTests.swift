@@ -171,7 +171,9 @@ final class OpenMeteoSourceFallbackTests: XCTestCase {
         XCTAssertEqual(r.forecastMode, .blend)
         XCTAssertNotEqual(r.forecastMode, .nwsOnly)
         XCTAssertFalse(r.isOfflineFallback)
-        XCTAssertEqual(r.current.temperature, seeded.current.temperature)
+        // The cached pair is not refetched, but the headline follows the clock (#6), two minutes on.
+        let headline = try XCTUnwrap(ForecastBlender.temperature(at: clock.now, hourly: r.hourly))
+        XCTAssertEqual(r.current.temperature, headline.temperature, accuracy: 1e-9)
         XCTAssertEqual(r.openMeteoDegraded, true)
         XCTAssertFalse(r.suppressesOpenMeteoModels)
         XCTAssertEqual(r.sourceNotice, SourceFallbackCopy.busy(until: retry, timeZone: r.timeZone, locale: .current))
