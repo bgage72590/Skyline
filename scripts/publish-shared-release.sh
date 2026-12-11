@@ -96,7 +96,7 @@ BAKED="$(mktemp)"
 if [[ -f "$APP/Contents/Resources/install-verified.sh" ]] && grep -q 'com.briangage.Skyline.share' "$APP/Contents/Resources/install-verified.sh"; then
   cp "$APP/Contents/Resources/install-verified.sh" "$BAKED"
 else
-  "$ROOT/scripts/bake-share-installer.sh" "$ROOT/scripts/install-verified.sh" "$BAKED"
+  "$ROOT/scripts/bake-installer.sh" share "$ROOT/scripts/install-verified.sh" "$BAKED"
 fi
 {
   echo '#!/bin/bash'

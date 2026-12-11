@@ -15,7 +15,10 @@ choose_share_install_dest() {
       fi
     fi
   done
-  if [[ -d "$apps_dir" && -w "$apps_dir" ]]; then
+  # /Applications only when that Skyline.app is absent (and the directory is writable)
+  # or the loop above already returned an app that carries the share id.
+  # A different bundle id there, including Brian's, is never reused.
+  if [[ ! -e "$apps_dir/Skyline.app" && -d "$apps_dir" && -w "$apps_dir" ]]; then
     printf '%s\n' "$apps_dir/Skyline.app"
     return 0
   fi

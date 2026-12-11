@@ -63,6 +63,10 @@ fi
 if grep -R -nE 'skyline\.mac\.weather|PLACEHOLDER' Sources Tests scripts --exclude=check-share-gating.sh; then
   fail "placeholder contact"
 fi
+# Name-based process matches are refused. The pattern is split so this file does not contain it.
+if grep -R -nE "pgrep"' -x|'"pkill"' -x' scripts "$ROOT/build-app.sh" --exclude=check-share-gating.sh; then
+  fail "name-based process match"
+fi
 
 python3 - <<'PY'
 import pathlib, sys
