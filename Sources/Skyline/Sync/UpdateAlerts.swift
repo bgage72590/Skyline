@@ -8,11 +8,16 @@ import SkylineCore
 @MainActor
 enum UpdateAlerts {
     static func check() {
+        guard !UpdateActivity.shared.isPending else { return }
+        UpdateActivity.shared.phase = .confirming
         Task { @MainActor in
+            var rearm = false
+            defer { AutoUpdater.noteManualEnded(rearmNotCurrent: rearm) }
             switch await AutoUpdater.prepareManual() {
             case .current(let build):
                 alert(title: "Skyline is up to date", body: ManualUpdateCopy.notNewer(build: build))
             case .refused(let reason):
+                rearm = AutoUpdateRetry.rearmAfterManual(reason)
                 let build = reason == .badBuild ? (ReleaseFeedIO.readBadBuild() ?? Updater.installedBuild) : Updater.installedBuild
                 alert(title: "Couldn’t update Skyline", body: ManualUpdateCopy.body(reason: reason, build: build))
             case .ready(let version, let zip):

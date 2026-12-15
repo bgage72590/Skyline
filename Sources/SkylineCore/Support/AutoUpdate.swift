@@ -27,6 +27,9 @@ public enum AutoUpdateReason: String, Equatable, Sendable, Error, CaseIterable {
     case ok = "ok"
     /// The feed folder changed or a download became current. This starts a check; it is not a failure.
     case feedChanged = "feed_changed"
+    /// A newer feed's zip or sidecar was not local, so Skyline asked iCloud to download it.
+    /// This starts a fetch; it is not a failure and it does not by itself install.
+    case downloadRequested = "download_requested"
 }
 
 /// Stdout line the auto-updater prints. The os.Logger line is the same text without the brackets.
@@ -292,6 +295,9 @@ public enum AutoUpdateSchedule {
     public static let healthDelay: TimeInterval = 20
     public static let installerHealthWait: TimeInterval = 90
     public static let downloadTimeout: TimeInterval = 120
+    /// Manual Check for Updates waits out a dataless zip instead of telling the user to try later.
+    /// The automatic check still uses `downloadTimeout` and lets the feed watch finish the rest.
+    public static let manualDownloadTimeout: TimeInterval = 15 * 60
 
     /// Absent stored value means on. The defaults key itself lives only in the share app target.
     public static func enabled(stored: Bool?) -> Bool { stored ?? true }
@@ -607,6 +613,79 @@ public enum UpdateDecision {
     }
 }
 
+/// Which feed files to ask iCloud for. The zip is requested only when `Skyline.version` is
+/// already local and names a build strictly newer than the one installed (and not a recorded
+/// bad build). A not-newer feed never downloads the zip. The install decision stays in
+/// `UpdateDecision`: a download request is not install consent, and sha256 still has to match.
+public enum FeedDownload {
+    public struct Input: Equatable, Sendable {
+        public var versionReady: Bool
+        public var version: Int?
+        public var sidecarReady: Bool
+        public var zipReady: Bool
+        public var running: Int
+        public var badBuild: Int?
+
+        public init(versionReady: Bool, version: Int?, sidecarReady: Bool, zipReady: Bool,
+                    running: Int, badBuild: Int?) {
+            self.versionReady = versionReady
+            self.version = version
+            self.sidecarReady = sidecarReady
+            self.zipReady = zipReady
+            self.running = running
+            self.badBuild = badBuild
+        }
+    }
+
+    public struct Request: Equatable, Sendable {
+        /// `Skyline.version` is not current yet, so the build number is still unknown.
+        public var versionFile: Bool
+        public var sidecar: Bool
+        public var zip: Bool
+        /// Parsed build when the version file is current. Set for a not-newer feed too, so the
+        /// caller can return `not_newer` without fetching the zip.
+        public var feedVersion: Int?
+
+        public init(versionFile: Bool = false, sidecar: Bool = false, zip: Bool = false, feedVersion: Int? = nil) {
+            self.versionFile = versionFile
+            self.sidecar = sidecar
+            self.zip = zip
+            self.feedVersion = feedVersion
+        }
+
+        public var isEmpty: Bool { !versionFile && !sidecar && !zip }
+
+        /// Stable order: version, sidecar, zip. Empty when nothing should be fetched.
+        public var fileNames: [String] {
+            var names: [String] = []
+            if versionFile { names.append(FeedWatch.versionName) }
+            if sidecar { names.append(FeedWatch.sidecarName) }
+            if zip { names.append(FeedWatch.zipName) }
+            return names
+        }
+    }
+
+    public static func request(_ input: Input) -> Request {
+        let parsed = input.versionReady ? input.version : nil
+        let updates: Bool
+        if let version = parsed, version > input.running {
+            if let bad = input.badBuild, version <= bad {
+                updates = false
+            } else {
+                updates = true
+            }
+        } else {
+            updates = false
+        }
+        // The sidecar is fetched with a newer zip, and also while the version file itself is
+        // still downloading, so the check can verify as soon as that small file arrives.
+        // A readable not-newer version does not fetch the sidecar or the zip.
+        let sidecar = !input.sidecarReady && (updates || !input.versionReady)
+        let zip = updates && !input.zipReady
+        return Request(versionFile: !input.versionReady, sidecar: sidecar, zip: zip, feedVersion: parsed)
+    }
+}
+
 public enum ManualUpdateCopy {
     public static let syncing = "Try again in a few minutes once iCloud finishes syncing."
     public static let couldNotVerify = "Nothing changed. Get the latest Install Skyline.command from the releases folder and run it, or try again later."
@@ -627,6 +706,8 @@ public enum ManualUpdateCopy {
             return notNewer(build: build)
         case .badBuild:
             return badBuild(build: build)
+        case .downloadRequested:
+            return "Downloading build \(build)…"
         case .inconsistentFolder, .probeFailed, .preflightFailed:
             return couldNotVerify
         case .radarPlaying, .scrubbing:
@@ -716,11 +797,18 @@ public enum AutoUpdateRetry {
         let delay = readinessBackoff(attempt: budget.attempts)
         return (.retry(after: delay), ReadinessBudget(started: started, attempts: budget.attempts + 1))
     }
+
+    /// A manual check cancels the sleeper so it cannot install during the dialog.
+    /// Ending on `.notCurrent` has to arm that sleeper again. Any other result leaves it
+    /// disarmed: the zip is local, the feed is not newer, or the reason is not a download wait.
+    public static func rearmAfterManual(_ reason: AutoUpdateReason?) -> Bool {
+        reason == .notCurrent
+    }
 }
 
 /// When a feed-folder signal should start a check. Callers pass a fresh stat of the three
-/// feed files. Zip eviction alone does not download: the version file is small, and the
-/// check requests the zip only when that version is newer. Progress ticks while a file is
+/// feed files. Zip eviction alone does not download: `FeedDownload` reads the version and
+/// requests the zip only when that version is newer. Progress ticks while a file is
 /// still not current are ignored so a long download cannot spin the checker.
 public enum FeedWatch {
     public static let versionName = "Skyline.version"
@@ -847,7 +935,8 @@ public enum FeedWatch {
             let nowReady = new?.ready == true
             if !wasReady && nowReady { return .shouldCheck }
             if wasReady && nowReady && contentChanged(old, new) { return .shouldCheck }
-            // The zip is fetched by the check once the version is newer. Evicting it is not a download.
+            // Evicting the zip is not itself a download. FeedDownload requests it only
+            // after the version file names a newer build.
             if name == zipName { continue }
             if let new, new.exists, !nowReady, newlyNotReady(old, new) {
                 needsMetadata = true
