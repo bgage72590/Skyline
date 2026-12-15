@@ -14,6 +14,7 @@ Tools:
 | `dailySummary` | Up to seven days, plus the best outdoor day when more than one day is asked |
 | `rainTiming` | Which of those hours meet the rain threshold, plus 15-minute amounts in the window |
 | `confidence` | The existing confidence sentence, source highs, model-high spread, and local accuracy |
+| `overnightLow` | The coldest air temperature from 6 PM through 8 AM, and the hour it is reached |
 
 `ForecastContextBuilder` sends the place, local time, units, active alert names, and which tool to call. It does not send temperatures or rain chances. A future cloud request should do the same: run the tools locally, and send the model only `ForecastPromptContext` plus the tool results. Do not upload the raw `WeatherReport`.
 
@@ -25,7 +26,7 @@ Tools:
 - `availability()` reports whether that provider can run
 - `answer` phrases one question
 
-`OnDeviceForecastAssistant` is the only implementation. A `CloudForecastAssistant` would conform to the same protocol, call `ForecastGrounding.call(name:arguments:snapshot:)` for each tool the remote model requests, and return the phrased text. `ForecastAnswerGuard` should still drop an answer that introduces a temperature, percent, or unit amount the tool text does not contain.
+`OnDeviceForecastAssistant` is the only implementation. It asks the model to phrase a tool result Skyline already computed (`ForecastAnswers`). A reply that invents a number, or that comes back as a checklist, is replaced by that result's own sentence. A `CloudForecastAssistant` would conform to the same protocol, call `ForecastGrounding.call(name:arguments:snapshot:)` for each tool the remote model requests, and return the phrased text. `ForecastAnswerGuard` still rejects a number the tool text does not contain. `55` and `55.0` match, and a whole number matches a tool value that rounds to it.
 
 ## How the app picks
 

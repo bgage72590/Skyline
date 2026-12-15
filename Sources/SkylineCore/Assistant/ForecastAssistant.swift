@@ -179,19 +179,31 @@ public enum ForecastAssistantRouter {
     }
 }
 
+public enum QuestionFocus: String, Sendable, Equatable {
+    case overnightLow
+    case jacket
+    case rain
+    case outdoor
+    case confidence
+    case hourly
+}
+
 public struct QuestionSketch: Sendable, Equatable {
     public var tool: ForecastToolName
     public var dayOffset: Int
     public var startHour: Int
     public var hours: Int
     public var dayCount: Int
+    public var focus: QuestionFocus
 
-    public init(tool: ForecastToolName, dayOffset: Int, startHour: Int, hours: Int, dayCount: Int) {
+    public init(tool: ForecastToolName, dayOffset: Int, startHour: Int, hours: Int, dayCount: Int,
+                focus: QuestionFocus = .hourly) {
         self.tool = tool
         self.dayOffset = dayOffset
         self.startHour = startHour
         self.hours = hours
         self.dayCount = dayCount
+        self.focus = focus
     }
 }
 
@@ -199,7 +211,8 @@ public struct QuestionSketch: Sendable, Equatable {
 public enum QuestionSketchParser {
     public static func sketch(_ question: String, now: Date, timeZone: TimeZone) -> QuestionSketch {
         let tokens = tokenSet(question)
-        let tool = chooseTool(tokens)
+        let focus = chooseFocus(tokens)
+        let tool = toolName(for: focus)
         let cal = ForecastGrounding.calendar(timeZone)
         let explicitDay = weekdayOffset(tokens, now: now, timeZone: timeZone)
         var dayOffset = explicitDay ?? (tokens.contains("tomorrow") ? 1 : 0)
@@ -240,21 +253,36 @@ public enum QuestionSketchParser {
             startHour = 6
             hours = 6
         }
-        return QuestionSketch(tool: tool, dayOffset: dayOffset, startHour: startHour, hours: hours, dayCount: dayCount)
+        return QuestionSketch(tool: tool, dayOffset: dayOffset, startHour: startHour, hours: hours,
+                              dayCount: dayCount, focus: focus)
     }
 
-    static func chooseTool(_ tokens: Set<String>) -> ForecastToolName {
+    static func chooseFocus(_ tokens: Set<String>) -> QuestionFocus {
         let confidence: Set<String> = ["sure", "confidence", "confident", "certain", "certainty", "accurate", "accuracy", "disagree", "disagreement"]
         if !confidence.isDisjoint(with: tokens) { return .confidence }
         let outdoor: Set<String> = ["yard", "outdoor", "outside", "garden", "mow"]
         if tokens.contains("week") || !outdoor.isDisjoint(with: tokens) || (tokens.contains("best") && tokens.contains("day")) {
-            return .dailySummary
+            return .outdoor
         }
         let rain: Set<String> = ["rain", "raining", "umbrella", "wet", "shower", "showers", "snow", "snowing", "precip", "precipitation", "drizzle", "storm", "thunderstorm"]
-        if !rain.isDisjoint(with: tokens) { return .rainTiming }
-        let jacket: Set<String> = ["jacket", "coat", "cold", "warm", "hoodie", "sweater", "layers", "layer"]
-        if !jacket.isDisjoint(with: tokens) { return .hourlyWindow }
-        return .hourlyWindow
+        if !rain.isDisjoint(with: tokens) { return .rain }
+        let clothing: Set<String> = ["jacket", "coat", "hoodie", "sweater", "layers", "layer"]
+        if !clothing.isDisjoint(with: tokens) || tokens.contains("warm") { return .jacket }
+        let lowWords: Set<String> = ["low", "lows", "coldest", "minimum"]
+        let night = !Set(["tonight", "evening", "overnight"]).isDisjoint(with: tokens)
+        if !lowWords.isDisjoint(with: tokens) || tokens.contains("overnight") { return .overnightLow }
+        if night && (tokens.contains("cold") || tokens.contains("chilly")) { return .overnightLow }
+        return .hourly
+    }
+
+    static func toolName(for focus: QuestionFocus) -> ForecastToolName {
+        switch focus {
+        case .overnightLow: .overnightLow
+        case .jacket, .hourly: .hourlyWindow
+        case .rain: .rainTiming
+        case .outdoor: .dailySummary
+        case .confidence: .confidence
+        }
     }
 
     static func weekdayOffset(_ tokens: Set<String>, now: Date, timeZone: TimeZone) -> Int? {
@@ -339,11 +367,12 @@ public enum ForecastContextBuilder {
 
     public static func instructions() -> String {
         var lines = [
-            "You answer one question about a single place's forecast.",
-            "You have no weather knowledge. Call the tool you are given, then answer in one to three short sentences.",
-            "Use only numbers and times that appear in the tool text. If it says INSUFFICIENT, say the forecast does not cover the question.",
-            "Do not add a rain chance, temperature, or time the tool did not state.",
-            "Jacket and outdoor-day judgments are already in the tool text. Quote them."
+            "You answer one question about one place's forecast.",
+            "You have no weather knowledge. Use only the tool result, then answer in one or two friendly sentences.",
+            "The first sentence answers the question that was asked.",
+            "Use only numbers and times that appear in the tool result. If it says INSUFFICIENT, say the forecast does not cover the question.",
+            "Do not add a temperature, rain chance, wind speed, or time the tool result did not state.",
+            "Write the way you would tell a friend. Do not answer with a checklist, labels, or yes/no fragments."
         ]
         for tool in ForecastToolName.allCases {
             lines.append("\(tool.rawValue): \(ForecastToolCatalog.description(for: tool))")
@@ -376,29 +405,37 @@ public enum ForecastContextBuilder {
             "Call dailySummary with dayOffset \(sketch.dayOffset), dayCount \(sketch.dayCount)."
         case .confidence:
             "Call confidence with dayOffset \(sketch.dayOffset)."
+        case .overnightLow:
+            "Call overnightLow with dayOffset \(sketch.dayOffset)."
         }
     }
 }
 
-/// Rejects an answer that states a temperature, percent, or unit amount the tool text does not contain.
+/// Rejects an answer that states a number the tool text does not contain.
+/// `55`, `55.0`, and `55°F` are the same reading. A whole number also matches a tool value that
+/// rounds to it when they are within half a unit, so a phrasing of `55.4` as `55` still stands.
+/// Values under 1 only match closely, so `0.08` is not a license to say `0`.
 public enum ForecastAnswerGuard {
     public static func measuresAreInToolText(answer: String, toolText: String) -> Bool {
-        let pattern = #"(\d+(?:\.\d+)?)(?!\d)\s*(?:°|%|mph\b|km/h|m/s\b|kn\b|mm\b|in\b|")"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
-        let ns = answer as NSString
-        let matches = regex.matches(in: answer, range: NSRange(location: 0, length: ns.length))
-        for match in matches where match.numberOfRanges > 1 {
-            let number = ns.substring(with: match.range(at: 1))
-            if !toolContains(number, toolText) { return false }
+        let allowed = numberValues(in: toolText)
+        for stated in numberValues(in: answer) {
+            if !allowed.contains(where: { equivalent($0, stated) }) { return false }
         }
         return true
     }
 
-    static func toolContains(_ number: String, _ toolText: String) -> Bool {
-        let pattern = "(?<!\\d)" + NSRegularExpression.escapedPattern(for: number) + "(?!\\d)"
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
-        let range = NSRange(toolText.startIndex..., in: toolText)
-        return regex.firstMatch(in: toolText, range: range) != nil
+    static func numberValues(in text: String) -> [Double] {
+        guard let regex = try? NSRegularExpression(pattern: #"-?\d+(?:\.\d+)?"#) else { return [] }
+        let ns = text as NSString
+        return regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).compactMap {
+            Double(ns.substring(with: $0.range))
+        }
+    }
+
+    static func equivalent(_ tool: Double, _ stated: Double) -> Bool {
+        if abs(tool - stated) < 0.051 { return true }
+        if abs(tool) < 1 || abs(stated) < 1 { return false }
+        return abs(tool - stated) < 0.51 && Int(tool.rounded()) == Int(stated.rounded())
     }
 }
 
