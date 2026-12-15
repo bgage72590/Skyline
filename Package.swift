@@ -32,7 +32,11 @@ targets.append(
     .executableTarget(
         name: "Skyline",
         dependencies: ["SkylineCore"],
-        path: "Sources/Skyline"
+        path: "Sources/Skyline",
+        // Weak-link FoundationModels (macOS 26). The share build must still launch where it is absent.
+        linkerSettings: [
+            .unsafeFlags(["-Xlinker", "-weak_framework", "-Xlinker", "FoundationModels"])
+        ]
     )
 )
 products.append(.executable(name: "Skyline", targets: ["Skyline"]))

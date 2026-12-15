@@ -21,6 +21,9 @@ struct LocationDetailView: View {
     @State private var columnWidth: CGFloat = 420
     @State private var widthBox = WidthBox()
     @FocusState private var contentFocused: Bool
+    /// Lives on this view, not in the lazy forecast stack, so a scroll doesn't drop the answer.
+    /// The view's identity includes the location, so switching cities starts a fresh question.
+    @State private var askSkyline = AskSkylineModel()
 
     static let wideOn: CGFloat = 1000
     static let wideOff: CGFloat = 960
@@ -112,7 +115,7 @@ struct LocationDetailView: View {
         return HStack(spacing: 0) {
             ZStack(alignment: .top) {
                 ForecastColumn(report: report, location: location, radarNamespace: radarNamespace,
-                               showsRadarCard: false, onOpen: open)
+                               showsRadarCard: false, onOpen: open, ask: askSkyline)
                     .opacity(detailOpen ? 0 : 1)
                     .allowsHitTesting(!detailOpen)
                     .accessibilityHidden(detailOpen)
@@ -149,7 +152,7 @@ struct LocationDetailView: View {
     /// scroll range and reset the scroll position) or change its identity.
     private func narrowLayout(_ report: WeatherReport) -> some View {
         ForecastColumn(report: report, location: location, radarNamespace: radarNamespace,
-                       showsRadarCard: true, onOpen: open)
+                       showsRadarCard: true, onOpen: open, ask: askSkyline)
             .frame(maxWidth: 760)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .opacity(store.radarExpanded ? 0 : 1)
@@ -210,6 +213,7 @@ struct ForecastColumn: View {
     var radarNamespace: Namespace.ID
     let showsRadarCard: Bool
     let onOpen: (DetailModule, Date?) -> Void
+    let ask: AskSkylineModel
     @Environment(WeatherStore.self) private var store
 
     var body: some View {
@@ -240,6 +244,7 @@ struct ForecastColumn: View {
                     if Briefing.rainDueSoon(report, now: Date()) {
                         NowcastCard(report: report, units: units)
                     }
+                    AskSkylineCard(report: report, units: units, model: ask)
                     HourlyCard(report: report, units: units) { onOpen(.conditions, nil) }
                     DailyCard(report: report, units: units) { onOpen(.conditions, $0) }
                         .id(ScrollProbe.dailyID)
