@@ -53,7 +53,7 @@ enum UpdateHealth {
         let text = UpdateHealthMarker.text(build: build, writtenAt: Date())
         try? Data(text.utf8).write(to: url, options: .atomic)
         AutoUpdater.removePreviousBackupsIfHealthy()
-        print("[autoupdate] reason=\(AutoUpdateReason.ok.rawValue) build=\(build)")
+        print(AutoUpdateLog.stdoutLine(reason: .ok, build: build))
         fflush(stdout)
     }
 }
@@ -75,6 +75,15 @@ enum AutoUpdater {
     private static var retryBudget = AutoUpdateRetry.Budget()
     private static var readinessBudget = AutoUpdateRetry.ReadinessBudget()
     private static var retryTask: Task<Void, Never>?
+    private static var feedSignals: FeedSignals?
+    private static var watchedFolder: URL?
+    private static var feedSnapshot = FeedWatchSnapshot()
+    private static var feedSeeded = false
+    private static var feedPendingCheck = false
+    private static var lastFeedCheck: Date?
+    private static var feedFollowUp: Task<Void, Never>?
+    private static var feedCheckQueued = false
+    private static var feeding = false
 
     static func attach(_ store: WeatherStore) { self.store = store }
 
@@ -113,6 +122,7 @@ enum AutoUpdater {
             loop?.cancel()
             loop = nil
             cancelPendingRetry()
+            stopFeedWatch()
         }
     }
 
@@ -121,9 +131,11 @@ enum AutoUpdater {
         removeStaleStages()
         installObservers()
         guard isEnabled else {
+            stopFeedWatch()
             logReason(.disabled, build: Updater.installedBuild)
             return
         }
+        startFeedWatch()
         guard loop == nil else { return }
         loop = Task { @MainActor in
             await Task.yield()
@@ -137,7 +149,8 @@ enum AutoUpdater {
     }
 
     /// Full decision path: readiness, then the gate, then preflight, then the gate again.
-    /// Quiet-period retries and not-current feed retries call this same function. They do not skip a gate.
+    /// Quiet-period retries, not-current feed retries, and feed-change signals call this same
+    /// function. They do not skip a gate, and none of them grants install consent.
     static func runAutomatic() async {
         guard !checking else { return }
         checking = true
@@ -312,8 +325,20 @@ enum AutoUpdater {
         }
     }
 
+    /// Wake starts the small feed files downloading and restarts the metadata query, which
+    /// otherwise stays quiet across sleep. A version that is not current yet arms the backoff
+    /// even when the 30-minute foreground gap suppresses a full check. The zip stays put until
+    /// a check sees a newer version. Completion of the download is the feed signal, not this wake.
     private static func noteWake() {
-        guard AutoUpdateSchedule.shouldCheckOnForeground(lastCheck: lastCheck, now: Date(), enabled: isEnabled) else { return }
+        if feedSignals == nil { startFeedWatch() }
+        kickVersionAndSidecarIfNeeded()
+        feedSignals?.restartQuery()
+        let now = Date()
+        let foreground = AutoUpdateSchedule.shouldCheckOnForeground(lastCheck: lastCheck, now: now, enabled: isEnabled)
+        if !foreground, versionOrSidecarMissing(), retryTask == nil, isEnabled {
+            scheduleReadinessRetry(.notCurrent)
+        }
+        guard foreground else { return }
         Task { await runAutomatic() }
     }
 
@@ -516,9 +541,149 @@ enum AutoUpdater {
 
     private static func logReason(_ reason: AutoUpdateReason, build: Int) {
         lastErrorLine = "Last update check: \(reason.rawValue)."
+        logLine(reason, build: build)
+    }
+
+    /// Trigger lines use the same text as a result, without replacing the Settings status.
+    private static func logTrigger(_ reason: AutoUpdateReason, build: Int) {
+        logLine(reason, build: build)
+    }
+
+    private static func logLine(_ reason: AutoUpdateReason, build: Int) {
         log.error("autoupdate reason=\(reason.rawValue, privacy: .public) build=\(build, privacy: .public)")
-        print("[autoupdate] reason=\(reason.rawValue) build=\(build)")
+        print(AutoUpdateLog.stdoutLine(reason: reason, build: build))
         fflush(stdout)
+    }
+
+    private static func startFeedWatch() {
+        guard feedSignals == nil, let folder = releasesFolder(logFailure: false) else { return }
+        watchedFolder = folder
+        let signals = FeedSignals(folder: folder) { noteFeedActivity() }
+        signals.start()
+        feedSignals = signals
+    }
+
+    private static func stopFeedWatch() {
+        feedSignals?.stop()
+        feedSignals = nil
+        feedFollowUp?.cancel()
+        feedFollowUp = nil
+        feedSnapshot = FeedWatchSnapshot()
+        feedSeeded = false
+        feedPendingCheck = false
+        feedCheckQueued = false
+        watchedFolder = nil
+    }
+
+    /// Metadata query and the file presenter both land here. The stat is the source of truth;
+    /// a repeat with the same snapshot does not check.
+    private static func noteFeedActivity() {
+        if feeding { return }
+        feeding = true
+        defer { feeding = false }
+        let decision = FeedWatch.decide(.init(
+            previous: feedSnapshot,
+            current: currentFeedSnapshot(),
+            seeded: feedSeeded,
+            pendingCheck: feedPendingCheck,
+            enabled: isEnabled,
+            checkInFlight: checking || feedCheckQueued,
+            lastFeedCheck: lastFeedCheck,
+            now: Date(),
+            retryArmed: retryTask != nil))
+        feedSnapshot = decision.snapshot
+        feedSeeded = decision.seeded
+        feedPendingCheck = decision.pendingCheck
+        switch decision.kind {
+        case .ignore:
+            break
+        case .requestDownload(let armRetry):
+            kickVersionAndSidecarIfNeeded()
+            if armRetry, launchCheckDone { scheduleReadinessRetry(.notCurrent) }
+        case .check:
+            beginFeedCheck()
+        case .checkLater(let at):
+            armFeedFollowUp(at: at)
+        }
+    }
+
+    private static func beginFeedCheck() {
+        let now = Date()
+        guard AutoUpdateSchedule.shouldRun(trigger: .feedChanged, lastCheck: lastCheck, now: now, enabled: isEnabled) else {
+            return
+        }
+        if checking || feedCheckQueued {
+            feedPendingCheck = true
+            armFeedFollowUp(at: now.addingTimeInterval(FeedWatch.minimumGap))
+            return
+        }
+        feedCheckQueued = true
+        lastFeedCheck = now
+        feedPendingCheck = false
+        feedFollowUp?.cancel()
+        feedFollowUp = nil
+        logTrigger(.feedChanged, build: Updater.installedBuild)
+        Task { @MainActor in
+            if checking {
+                feedPendingCheck = true
+                feedCheckQueued = false
+                armFeedFollowUp(at: Date().addingTimeInterval(FeedWatch.minimumGap))
+                return
+            }
+            await runAutomatic()
+            feedCheckQueued = false
+            if feedPendingCheck { noteFeedActivity() }
+        }
+    }
+
+    private static func armFeedFollowUp(at date: Date) {
+        feedFollowUp?.cancel()
+        let delay = max(0, date.timeIntervalSinceNow)
+        feedFollowUp = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            feedFollowUp = nil
+            noteFeedActivity()
+        }
+    }
+
+    private static func kickVersionAndSidecarIfNeeded() {
+        guard let folder = watchedFolder else { return }
+        for name in [FeedWatch.versionName, FeedWatch.sidecarName] {
+            let url = folder.appendingPathComponent(name)
+            if !ReleaseFeedIO.isReady(url) { ReleaseFeedIO.kick(url) }
+        }
+    }
+
+    private static func versionOrSidecarMissing() -> Bool {
+        guard let folder = watchedFolder else { return false }
+        for name in [FeedWatch.versionName, FeedWatch.sidecarName] {
+            if !ReleaseFeedIO.isReady(folder.appendingPathComponent(name)) { return true }
+        }
+        return false
+    }
+
+    private static func currentFeedSnapshot() -> FeedWatchSnapshot {
+        guard let folder = watchedFolder else { return FeedWatchSnapshot() }
+        return FeedWatchSnapshot(files: FeedWatch.fileNames.map { feedFileState(folder: folder, name: $0) })
+    }
+
+    private static func feedFileState(folder: URL, name: String) -> FeedFileState {
+        let url = folder.appendingPathComponent(name)
+        var base = ReleaseFeedIO.snapshot(url)
+        if !base.exists {
+            let placeholder = folder.appendingPathComponent("." + name + ".icloud")
+            if FileManager.default.fileExists(atPath: placeholder.path) {
+                base = UbiquitousSnapshot(
+                    exists: true, isRegularFile: false, size: 0, isUbiquitous: true, downloadStatus: "notDownloaded")
+            }
+        }
+        let modified = base.exists
+            ? (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            : nil
+        return FeedFileState(
+            name: name, exists: base.exists, isRegularFile: base.isRegularFile, size: base.size,
+            isUbiquitous: base.isUbiquitous, downloadStatus: base.downloadStatus, contentModifiedAt: modified)
     }
 }
 
