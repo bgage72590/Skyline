@@ -99,9 +99,31 @@ if ! git cat-file -e "${base}^{commit}" >/dev/null 2>&1; then
 fi
 git diff --exit-code "$base" -- Sources/SkylineCore/Services/HTTPClient.swift \
   || fail "HTTPClient.swift changed"
-git diff --exit-code "$base" -- Package.swift Resources/Skyline.entitlements \
+# Ask Skyline weak-links FoundationModels so dyld does not abort the share build on macOS 15.
+# Any other Package.swift change still fails.
+python3 - "$base" <<'PY'
+import subprocess, sys
+base = sys.argv[1]
+diff = subprocess.check_output(["git", "diff", "-U0", base, "--", "Package.swift"], text=True)
+changed = [ln[1:] for ln in diff.splitlines()
+           if ln.startswith(("+", "-")) and not ln.startswith(("+++", "---"))]
+allowed = {
+    '        path: "Sources/Skyline"',
+    '        path: "Sources/Skyline",',
+    "        // Weak-link FoundationModels (macOS 26). The share build must still launch where it is absent.",
+    "        linkerSettings: [",
+    '            .unsafeFlags(["-Xlinker", "-weak_framework", "-Xlinker", "FoundationModels"])',
+    "        ]",
+}
+bad = [ln for ln in changed if ln not in allowed]
+if bad:
+    sys.stderr.write("Package.swift changed beyond the FoundationModels weak link:\n")
+    sys.stderr.write("\n".join(bad) + "\n")
+    sys.exit(1)
+PY
+git diff --exit-code "$base" -- Resources/Skyline.entitlements \
   Resources/Widget/Info.plist Resources/Widget/SkylineWidget.entitlements \
-  || fail "Package.swift or entitlements or widget plist changed"
+  || fail "entitlements or widget plist changed"
 plist_diff="$(git diff -U0 "$base" -- Resources/Info.plist || true)"
 if printf '%s\n' "$plist_diff" | grep -E '^[+-]' | grep -vE '^[+-]{3} ' | grep -v 'RainViewer'; then
   fail "Info.plist changed beyond the copyright string"
