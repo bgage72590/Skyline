@@ -101,6 +101,11 @@ public enum ForecastAssistantCopy {
             "Skyline couldn't answer just now. Try again in a moment."
         }
     }
+
+    /// A question the forecast tools do not cover. No temperature or other unrelated fact.
+    public static func uncovered() -> String {
+        "I can't answer that from this forecast. I can answer rain, jackets, sun and clouds, wind, snow and ice, humidity, sunrise and sunset, UV, the nicest day, and the weekend."
+    }
 }
 
 public enum ForecastAssistantGate {
@@ -186,6 +191,14 @@ public enum QuestionFocus: String, Sendable, Equatable {
     case outdoor
     case confidence
     case hourly
+    case sky
+    case wind
+    case snowIce
+    case humidity
+    case daylight
+    case uv
+    /// Not one of the forecast topics. The reply says so and does not quote another fact.
+    case unsupported
 }
 
 public struct QuestionSketch: Sendable, Equatable {
@@ -194,16 +207,24 @@ public struct QuestionSketch: Sendable, Equatable {
     public var startHour: Int
     public var hours: Int
     public var dayCount: Int
+    /// Which kind of answer the question wants. The model phrases it; it does not pick a different one.
     public var focus: QuestionFocus
+    /// A finer reading inside that kind: "sunny", "clear", "cloudy", "when", "snow", "ice", "sunrise", "weekend", "nicest".
+    public var detail: String
 
     public init(tool: ForecastToolName, dayOffset: Int, startHour: Int, hours: Int, dayCount: Int,
-                focus: QuestionFocus = .hourly) {
+                focus: QuestionFocus = .hourly, detail: String = "") {
         self.tool = tool
         self.dayOffset = dayOffset
         self.startHour = startHour
         self.hours = hours
         self.dayCount = dayCount
         self.focus = focus
+        self.detail = detail
+    }
+
+    public var arguments: ForecastToolArguments {
+        ForecastToolArguments(dayOffset: dayOffset, startHour: startHour, hours: hours, dayCount: dayCount, focus: detail)
     }
 }
 
@@ -222,6 +243,8 @@ public enum QuestionSketchParser {
         let namedDay = explicitDay != nil || tokens.contains("tomorrow") || tokens.contains("tonight")
             || tokens.contains("evening")
 
+        var detail = ""
+        let clock = clockHour(in: question)
         if tool == .dailySummary {
             dayCount = tokens.contains("week") ? 7 : 1
             startHour = 0
@@ -229,7 +252,7 @@ public enum QuestionSketchParser {
         } else if tool == .confidence {
             startHour = 0
             hours = 1
-        } else if let hour = clockHour(in: question) {
+        } else if let hour = clock {
             startHour = hour
             hours = (tokens.contains("walk") || tokens.contains("run")) ? 2 : 3
             if !namedDay, let todayAt = cal.date(bySettingHour: hour, minute: 0, second: 0, of: now),
@@ -253,26 +276,186 @@ public enum QuestionSketchParser {
             startHour = 6
             hours = 6
         }
+        let scoped = explicitDay != nil || tokens.contains("tomorrow") || tokens.contains("tonight")
+            || tokens.contains("evening") || tokens.contains("afternoon") || tokens.contains("morning") || clock != nil
+        switch tool {
+        case .sky:
+            detail = skyFocus(tokens)
+            if tokens.contains("week") || (asksWhen(tokens) && !scoped) {
+                dayOffset = explicitDay ?? 0
+                dayCount = 7
+                startHour = cal.component(.hour, from: now)
+                hours = 1
+            } else if tokens.contains("tomorrow") || explicitDay != nil {
+                dayCount = 1
+                if clock == nil && !tokens.contains("tonight") && !tokens.contains("evening")
+                    && !tokens.contains("morning") && !tokens.contains("afternoon") {
+                    startHour = 0
+                    hours = 24
+                }
+            }
+        case .wind:
+            if asksWhen(tokens) && !scoped {
+                detail = "when"
+                dayOffset = 0
+                dayCount = 7
+                startHour = cal.component(.hour, from: now)
+                hours = 1
+            }
+        case .snowIce:
+            detail = snowFocus(tokens)
+            if !scoped {
+                dayOffset = 0
+                dayCount = 7
+                startHour = 0
+                hours = 1
+            } else if (tokens.contains("tomorrow") || explicitDay != nil) && clock == nil
+                        && !tokens.contains("tonight") && !tokens.contains("evening")
+                        && !tokens.contains("morning") && !tokens.contains("afternoon") {
+                dayCount = 1
+                startHour = 0
+                hours = 24
+            }
+        case .humidity, .uv:
+            if (tokens.contains("tomorrow") || explicitDay != nil) && clock == nil
+                && !tokens.contains("tonight") && !tokens.contains("evening") {
+                dayCount = 1
+                startHour = 0
+                hours = 24
+            }
+        case .daylight:
+            detail = daylightFocus(tokens)
+            if explicitDay != nil || tokens.contains("tomorrow") {
+                dayCount = 1
+                startHour = 0
+                hours = 1
+            } else {
+                dayOffset = 0
+                dayCount = 1
+                startHour = 0
+                hours = 1
+            }
+        case .dailySummary:
+            if tokens.contains("weekend") {
+                let span = weekendSpan(now: now, timeZone: timeZone)
+                dayOffset = span.offset
+                dayCount = span.count
+                detail = "weekend"
+                startHour = 0
+                hours = 1
+            } else if tokens.contains("nicest") {
+                dayCount = 7
+                dayOffset = explicitDay ?? 0
+                detail = "nicest"
+                startHour = 0
+                hours = 1
+            } else if !Set(["weather", "forecast"]).isDisjoint(with: tokens)
+                        && Set(["yard", "outdoor", "outside", "garden", "mow"]).isDisjoint(with: tokens)
+                        && !(tokens.contains("best") && tokens.contains("day")) {
+                detail = "overview"
+            }
+        case .hourlyWindow, .rainTiming, .confidence, .overnightLow, .unsupported:
+            break
+        }
         return QuestionSketch(tool: tool, dayOffset: dayOffset, startHour: startHour, hours: hours,
-                              dayCount: dayCount, focus: focus)
+                              dayCount: dayCount, focus: focus, detail: detail)
     }
 
     static func chooseFocus(_ tokens: Set<String>) -> QuestionFocus {
         let confidence: Set<String> = ["sure", "confidence", "confident", "certain", "certainty", "accurate", "accuracy", "disagree", "disagreement"]
         if !confidence.isDisjoint(with: tokens) { return .confidence }
+        if isDaylight(tokens) { return .daylight }
+        let uv: Set<String> = ["uv", "ultraviolet", "sunburn"]
+        if !uv.isDisjoint(with: tokens) { return .uv }
         let outdoor: Set<String> = ["yard", "outdoor", "outside", "garden", "mow"]
-        if tokens.contains("week") || !outdoor.isDisjoint(with: tokens) || (tokens.contains("best") && tokens.contains("day")) {
-            return .outdoor
-        }
-        let rain: Set<String> = ["rain", "raining", "umbrella", "wet", "shower", "showers", "snow", "snowing", "precip", "precipitation", "drizzle", "storm", "thunderstorm"]
-        if !rain.isDisjoint(with: tokens) { return .rain }
+        let wantsOutdoor = !outdoor.isDisjoint(with: tokens) || tokens.contains("nicest")
+            || (tokens.contains("best") && tokens.contains("day"))
+        if !skyTokens(tokens).isEmpty && !wantsOutdoor { return .sky }
+        let humidity: Set<String> = ["humidity", "humid", "muggy", "dew", "dewpoint", "sticky"]
+        if !humidity.isDisjoint(with: tokens) { return .humidity }
+        let wind: Set<String> = ["wind", "windy", "gust", "gusts", "gusty", "breeze", "breezy"]
         let clothing: Set<String> = ["jacket", "coat", "hoodie", "sweater", "layers", "layer"]
-        if !clothing.isDisjoint(with: tokens) || tokens.contains("warm") { return .jacket }
         let lowWords: Set<String> = ["low", "lows", "coldest", "minimum"]
         let night = !Set(["tonight", "evening", "overnight"]).isDisjoint(with: tokens)
-        if !lowWords.isDisjoint(with: tokens) || tokens.contains("overnight") { return .overnightLow }
-        if night && (tokens.contains("cold") || tokens.contains("chilly")) { return .overnightLow }
-        return .hourly
+        let coldNight = night && (tokens.contains("cold") || tokens.contains("chilly"))
+        // A cold night is an overnight low, and a jacket question stays a jacket question.
+        if !wind.isDisjoint(with: tokens) && clothing.isDisjoint(with: tokens) && !tokens.contains("warm")
+            && !tokens.contains("freezing") && !coldNight && lowWords.isDisjoint(with: tokens) {
+            return .wind
+        }
+        if isSnowOrIce(tokens) { return .snowIce }
+        let overview: Set<String> = ["weather", "forecast"]
+        if tokens.contains("week") || tokens.contains("weekend") || wantsOutdoor || !overview.isDisjoint(with: tokens) {
+            return .outdoor
+        }
+        let rain: Set<String> = ["rain", "raining", "umbrella", "wet", "shower", "showers", "precip", "precipitation", "drizzle", "storm", "thunderstorm", "hail"]
+        if !rain.isDisjoint(with: tokens) { return .rain }
+        if !clothing.isDisjoint(with: tokens) || tokens.contains("warm") || tokens.contains("freezing") { return .jacket }
+        if !lowWords.isDisjoint(with: tokens) || tokens.contains("overnight") || coldNight { return .overnightLow }
+        let temperature: Set<String> = ["temperature", "temp", "temperatures", "hot", "heat"]
+        if !temperature.isDisjoint(with: tokens) { return .hourly }
+        return .unsupported
+    }
+
+    private static func skyTokens(_ tokens: Set<String>) -> Set<String> {
+        tokens.intersection(["sunny", "sunshine", "sun", "cloudy", "cloud", "clouds", "overcast", "clear", "clears", "clearing", "skies", "sky"])
+    }
+
+    private static func isDaylight(_ tokens: Set<String>) -> Bool {
+        let named: Set<String> = ["sunrise", "sunset", "dawn", "dusk"]
+        if !named.isDisjoint(with: tokens) { return true }
+        let sun = tokens.contains("sun") || tokens.contains("suns")
+        let event = !Set(["rise", "rises", "set", "sets"]).isDisjoint(with: tokens)
+        return sun && event
+    }
+
+    private static func isSnowOrIce(_ tokens: Set<String>) -> Bool {
+        let snow: Set<String> = ["snow", "snowing", "snowy", "flurries", "flurry", "blizzard"]
+        let ice: Set<String> = ["ice", "icy", "sleet", "glaze"]
+        if !snow.isDisjoint(with: tokens) || !ice.isDisjoint(with: tokens) { return true }
+        let freezingRain = tokens.contains("freezing") && !Set(["rain", "drizzle", "raining"]).isDisjoint(with: tokens)
+        return freezingRain
+    }
+
+    private static func asksWhen(_ tokens: Set<String>) -> Bool {
+        tokens.contains("when") || tokens.contains("again") || tokens.contains("until")
+            || tokens.contains("clears") || tokens.contains("clearing")
+            || tokens.contains("break") || tokens.contains("breaks")
+    }
+
+    private static func skyFocus(_ tokens: Set<String>) -> String {
+        let breaks = tokens.contains("clears") || tokens.contains("clearing") || tokens.contains("clear")
+            || tokens.contains("break") || tokens.contains("breaks")
+        let cloudy = !Set(["cloudy", "cloud", "clouds", "overcast"]).isDisjoint(with: tokens)
+        let sunny = !Set(["sunny", "sunshine", "sun"]).isDisjoint(with: tokens)
+        if breaks { return "clear" }
+        if cloudy && !sunny { return "cloudy" }
+        return "sunny"
+    }
+
+    private static func snowFocus(_ tokens: Set<String>) -> String {
+        let snow = !Set(["snow", "snowing", "snowy", "flurries", "flurry", "blizzard"]).isDisjoint(with: tokens)
+        let ice = !Set(["ice", "icy", "sleet", "glaze"]).isDisjoint(with: tokens)
+            || (tokens.contains("freezing") && !Set(["rain", "drizzle", "raining"]).isDisjoint(with: tokens))
+        if snow && ice { return "both" }
+        return ice ? "ice" : "snow"
+    }
+
+    private static func daylightFocus(_ tokens: Set<String>) -> String {
+        let rise = tokens.contains("sunrise") || tokens.contains("dawn") || tokens.contains("rise") || tokens.contains("rises")
+        let set = tokens.contains("sunset") || tokens.contains("dusk") || tokens.contains("set") || tokens.contains("sets")
+        if rise && !set { return "sunrise" }
+        if set && !rise { return "sunset" }
+        return "both"
+    }
+
+    static func weekendSpan(now: Date, timeZone: TimeZone) -> (offset: Int, count: Int) {
+        let weekday = ForecastGrounding.calendar(timeZone).component(.weekday, from: now) // 1 = Sunday … 7 = Saturday
+        switch weekday {
+        case 7: return (0, 2)
+        case 1: return (0, 1)
+        default: return (7 - weekday, 2)
+        }
     }
 
     static func toolName(for focus: QuestionFocus) -> ForecastToolName {
@@ -282,6 +465,13 @@ public enum QuestionSketchParser {
         case .rain: .rainTiming
         case .outdoor: .dailySummary
         case .confidence: .confidence
+        case .sky: .sky
+        case .wind: .wind
+        case .snowIce: .snowIce
+        case .humidity: .humidity
+        case .daylight: .daylight
+        case .uv: .uv
+        case .unsupported: .unsupported
         }
     }
 
@@ -372,7 +562,8 @@ public enum ForecastContextBuilder {
             "The first sentence answers the question that was asked.",
             "Use only numbers and times that appear in the tool result. If it says INSUFFICIENT, say the forecast does not cover the question.",
             "Do not add a temperature, rain chance, wind speed, or time the tool result did not state.",
-            "Write the way you would tell a friend. Do not answer with a checklist, labels, or yes/no fragments."
+            "Write the way you would tell a friend. Do not answer with a checklist, labels, or yes/no fragments.",
+            "If the tool result says the question is not covered, say that. Do not substitute a different fact."
         ]
         for tool in ForecastToolName.allCases {
             lines.append("\(tool.rawValue): \(ForecastToolCatalog.description(for: tool))")
@@ -398,15 +589,22 @@ public enum ForecastContextBuilder {
     }
 
     static func callLine(_ sketch: QuestionSketch) -> String {
+        let detail = sketch.detail.isEmpty ? "" : " Focus \(sketch.detail)."
         switch sketch.tool {
         case .hourlyWindow, .rainTiming:
-            "Call \(sketch.tool.rawValue) with dayOffset \(sketch.dayOffset), startHour \(sketch.startHour), hours \(sketch.hours)."
+            return "Call \(sketch.tool.rawValue) with dayOffset \(sketch.dayOffset), startHour \(sketch.startHour), hours \(sketch.hours)."
         case .dailySummary:
-            "Call dailySummary with dayOffset \(sketch.dayOffset), dayCount \(sketch.dayCount)."
+            return "Call dailySummary with dayOffset \(sketch.dayOffset), dayCount \(sketch.dayCount).\(detail)"
         case .confidence:
-            "Call confidence with dayOffset \(sketch.dayOffset)."
+            return "Call confidence with dayOffset \(sketch.dayOffset)."
         case .overnightLow:
-            "Call overnightLow with dayOffset \(sketch.dayOffset)."
+            return "Call overnightLow with dayOffset \(sketch.dayOffset)."
+        case .sky, .wind, .snowIce, .humidity, .uv:
+            return "Call \(sketch.tool.rawValue) with dayOffset \(sketch.dayOffset), startHour \(sketch.startHour), hours \(sketch.hours), dayCount \(sketch.dayCount).\(detail)"
+        case .daylight:
+            return "Call daylight with dayOffset \(sketch.dayOffset).\(detail)"
+        case .unsupported:
+            return "Do not call a tool."
         }
     }
 }
@@ -492,6 +690,11 @@ public enum ForecastAssistantSession {
             return .unavailable(.unknown)
         }
         let context = ForecastContextBuilder.make(question: trimmed, snapshot: snapshot)
+        if context.sketch.tool == .unsupported {
+            let text = ForecastAssistantCopy.uncovered()
+            onSnapshot(text)
+            return .answered(ForecastAssistantTurn(text: text, grounded: true, snapshots: [text]), provider: kind)
+        }
         let turn = await provider.answer(
             ForecastQuestion(text: trimmed, snapshot: snapshot, context: context),
             onSnapshot: onSnapshot

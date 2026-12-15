@@ -24,15 +24,96 @@ public struct ForecastAnswerDraft: Sendable, Equatable {
 public enum ForecastAnswers {
     public static func draft(question: String, snapshot: ForecastGroundingSnapshot) -> ForecastAnswerDraft {
         let sketch = QuestionSketchParser.sketch(question, now: snapshot.now, timeZone: snapshot.report.timeZone)
-        let args = ForecastToolArguments(
-            dayOffset: sketch.dayOffset, startHour: sketch.startHour, hours: sketch.hours, dayCount: sketch.dayCount)
+        let args = sketch.arguments
         switch sketch.focus {
         case .overnightLow: return overnight(question, args, snapshot)
         case .jacket: return jacket(args, snapshot)
         case .rain: return rain(args, snapshot)
-        case .outdoor: return outdoor(args, snapshot)
+        case .outdoor:
+            switch sketch.detail {
+            case "weekend": return weekend(args, snapshot)
+            case "nicest": return nicest(args, snapshot)
+            case "overview": return overview(args, snapshot)
+            default: return outdoor(args, snapshot)
+            }
         case .confidence: return confidence(args, snapshot)
         case .hourly: return hourly(args, snapshot)
+        case .sky, .wind, .snowIce, .humidity, .daylight, .uv:
+            return topic(sketch.tool, args, snapshot)
+        case .unsupported:
+            let text = ForecastAssistantCopy.uncovered()
+            return ForecastAnswerDraft(toolText: text, spoken: text, canAnswer: true, anchors: [], expectsYes: nil)
+        }
+    }
+
+    /// Sky, wind, snow, humidity, sunrise, and UV already come back as the sentence to say.
+    private static func topic(_ tool: ForecastToolName, _ args: ForecastToolArguments,
+                              _ snapshot: ForecastGroundingSnapshot) -> ForecastAnswerDraft {
+        let result = ForecastGrounding.call(tool: tool, arguments: args, snapshot: snapshot)
+        let spoken = ForecastGrounding.displayText(result)
+        return ForecastAnswerDraft(toolText: spoken, spoken: spoken, canAnswer: result.canAnswer, anchors: [], expectsYes: nil)
+    }
+
+    private static func weekend(_ args: ForecastToolArguments, _ snapshot: ForecastGroundingSnapshot) -> ForecastAnswerDraft {
+        let days = ForecastGrounding.resolveDays(args, snapshot)
+        guard !days.isEmpty else {
+            let text = "This forecast doesn't reach the weekend."
+            return ForecastAnswerDraft(toolText: text, spoken: text, canAnswer: true, anchors: [], expectsYes: nil)
+        }
+        let units = snapshot.units
+        let tz = snapshot.report.timeZone
+        let parts = days.map { day -> String in
+            let name = ForecastClock.weekdayLong(day.date, tz)
+            let high = units.temperatureString(day.high, withUnit: true)
+            let pop = Int((day.precipitationProbability ?? 0).rounded())
+            return "\(name) reaches about \(high) with \(article(pop)) \(pop)% chance of rain"
+        }
+        let sentence = "The weekend looks like this: \(parts.joined(separator: ", and "))."
+        return ready(sentence, anchors: ForecastAnswerGuard.numberValues(in: sentence), expectsYes: nil)
+    }
+
+    private static func nicest(_ args: ForecastToolArguments, _ snapshot: ForecastGroundingSnapshot) -> ForecastAnswerDraft {
+        let days = ForecastGrounding.resolveDays(args, snapshot)
+        guard !days.isEmpty else { return missing(.outdoor, ForecastGrounding.dailySummary(args, snapshot).text) }
+        return daySentence(days, snapshot, role: "the nicest day")
+    }
+
+    private static func overview(_ args: ForecastToolArguments, _ snapshot: ForecastGroundingSnapshot) -> ForecastAnswerDraft {
+        let days = ForecastGrounding.resolveDays(args, snapshot)
+        guard !days.isEmpty else { return missing(.outdoor, ForecastGrounding.dailySummary(args, snapshot).text) }
+        if days.count == 1 { return daySentence(days, snapshot, role: nil) }
+        let units = snapshot.units
+        let tz = snapshot.report.timeZone
+        let first = ForecastClock.weekdayLong(days[0].date, tz)
+        let last = ForecastClock.weekdayLong(days[days.count - 1].date, tz)
+        let highs = days.map(\.high)
+        guard let low = highs.min(), let high = highs.max() else {
+            return missing(.outdoor, ForecastGrounding.dailySummary(args, snapshot).text)
+        }
+        let sentence = "\(first) through \(last), highs run from about \(units.temperatureString(low, withUnit: true)) to \(units.temperatureString(high, withUnit: true))."
+        return ready(sentence, anchors: ForecastAnswerGuard.numberValues(in: sentence), expectsYes: nil)
+    }
+
+    private static func daySentence(_ days: [DailyForecast], _ snapshot: ForecastGroundingSnapshot, role: String?) -> ForecastAnswerDraft {
+        let units = snapshot.units
+        let tz = snapshot.report.timeZone
+        switch ForecastGrounding.outdoorPick(days) {
+        case .best(let day):
+            let name = ForecastClock.weekdayLong(day.date, tz)
+            let high = units.temperatureString(day.high, withUnit: true)
+            let wind = units.speedString(day.windSpeedMax)
+            let pop = Int((day.precipitationProbability ?? 0).rounded())
+            let lead = role.map { "\(name) looks like \($0)" } ?? "\(name) looks"
+            let sentence = "\(lead), with a high around \(high), wind near \(wind), and about \(article(pop)) \(pop)% chance of rain."
+            return ready(sentence, anchors: [Double(Int(units.temperature(day.high).rounded()))], expectsYes: nil)
+        case .none(let day, let pop):
+            let name = ForecastClock.weekdayLong(day.date, tz)
+            let sentence = role == nil
+                ? "\(name)'s rain chance is about \(pop)%."
+                : "No day this week stands out. The lowest rain chance is \(name) at about \(pop)%."
+            return ready(sentence, anchors: [Double(pop)], expectsYes: nil)
+        case .unreported:
+            return ready("I can't describe that day, because it doesn't list a rain chance.", anchors: [], expectsYes: nil)
         }
     }
 
@@ -231,6 +312,20 @@ public enum ForecastAnswers {
             "I don't have a confidence reading for that day."
         case .hourly:
             "I don't have those hours in this forecast."
+        case .sky:
+            "I don't have sky conditions for that part of the forecast."
+        case .wind:
+            "I don't have the wind for that part of the forecast."
+        case .snowIce:
+            "I don't have snow or ice in that part of the forecast."
+        case .humidity:
+            "I don't have humidity for that part of the forecast."
+        case .daylight:
+            "I don't have sunrise or sunset in this forecast."
+        case .uv:
+            "UV isn't in this forecast."
+        case .unsupported:
+            ForecastAssistantCopy.uncovered()
         }
     }
 }

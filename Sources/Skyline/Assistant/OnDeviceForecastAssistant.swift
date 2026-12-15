@@ -57,17 +57,27 @@ struct OnDeviceForecastAssistant: ForecastAssistantProvider {
         guard availability().isAvailable else {
             return finish(ForecastAssistantCopy.failure(.unavailable), grounded: false, onSnapshot: onSnapshot)
         }
+        if question.context.sketch.tool == .unsupported {
+            return finish(ForecastAssistantCopy.uncovered(), grounded: true, onSnapshot: onSnapshot)
+        }
         // Facts are computed here. The model only phrases the draft, and a stiff or ungrounded
         // reply is replaced by the draft's own sentence.
         let draft = ForecastAnswers.draft(question: question.text, snapshot: question.snapshot)
         let log = GroundingLog()
         let snapshot = question.snapshot
+        let fixed = question.context.sketch.arguments
         let tools: [any Tool] = [
             HourlyWindowTool(snapshot: snapshot, log: log),
-            DailySummaryTool(snapshot: snapshot, log: log),
+            DailySummaryTool(snapshot: snapshot, log: log, focus: fixed.focus),
             RainTimingTool(snapshot: snapshot, log: log),
             ConfidenceTool(snapshot: snapshot, log: log),
-            OvernightLowTool(snapshot: snapshot, log: log)
+            OvernightLowTool(snapshot: snapshot, log: log),
+            TopicTool(snapshot: snapshot, log: log, fixed: fixed, kind: .sky),
+            TopicTool(snapshot: snapshot, log: log, fixed: fixed, kind: .wind),
+            TopicTool(snapshot: snapshot, log: log, fixed: fixed, kind: .snowIce),
+            TopicTool(snapshot: snapshot, log: log, fixed: fixed, kind: .humidity),
+            TopicTool(snapshot: snapshot, log: log, fixed: fixed, kind: .daylight),
+            TopicTool(snapshot: snapshot, log: log, fixed: fixed, kind: .uv)
         ]
         let instructionText = question.context.instructions
         let promptText = question.context.prompt + "\nTool result:\n" + draft.toolText
@@ -161,6 +171,7 @@ private struct HourlyWindowTool: Tool {
 private struct DailySummaryTool: Tool {
     let snapshot: ForecastGroundingSnapshot
     let log: GroundingLog
+    let focus: String
     let name = "dailySummary"
     var description: String { ForecastToolCatalog.description(for: .dailySummary) }
 
@@ -175,7 +186,7 @@ private struct DailySummaryTool: Tool {
     func call(arguments: Arguments) async throws -> String {
         let result = ForecastGrounding.call(
             tool: .dailySummary,
-            arguments: ForecastToolArguments(dayOffset: arguments.dayOffset, dayCount: arguments.dayCount),
+            arguments: ForecastToolArguments(dayOffset: arguments.dayOffset, dayCount: arguments.dayCount, focus: focus),
             snapshot: snapshot
         )
         log.append(result.text)
@@ -254,6 +265,30 @@ private struct OvernightLowTool: Tool {
             arguments: ForecastToolArguments(dayOffset: arguments.dayOffset),
             snapshot: snapshot
         )
+        log.append(result.text)
+        return result.text
+    }
+}
+
+@available(macOS 26.0, *)
+private struct TopicTool: Tool {
+    let snapshot: ForecastGroundingSnapshot
+    let log: GroundingLog
+    /// The window and focus Skyline already chose. The model phrases this result; it does not pick a different fact.
+    let fixed: ForecastToolArguments
+    let kind: ForecastToolName
+    var name: String { kind.rawValue }
+    var description: String { ForecastToolCatalog.description(for: kind) }
+
+    @Generable
+    struct Arguments {
+        @Guide(description: "Days after today. 0 is today.")
+        let dayOffset: Int
+    }
+
+    func call(arguments: Arguments) async throws -> String {
+        _ = arguments
+        let result = ForecastGrounding.call(tool: kind, arguments: fixed, snapshot: snapshot)
         log.append(result.text)
         return result.text
     }

@@ -7,6 +7,14 @@ public enum ForecastToolName: String, Sendable, Equatable, CaseIterable {
     case rainTiming
     case confidence
     case overnightLow
+    case sky
+    case wind
+    case snowIce
+    case humidity
+    case daylight
+    case uv
+    /// The question is not one of the forecast topics. The reply says so; it does not quote another fact.
+    case unsupported
 }
 
 /// Arguments every provider passes into the grounding tools. Out-of-range hours are clamped.
@@ -17,11 +25,15 @@ public struct ForecastToolArguments: Sendable, Equatable {
     public var hours: Int
     public var dayCount: Int
 
-    public init(dayOffset: Int = 0, startHour: Int = 0, hours: Int = 6, dayCount: Int = 1) {
+    /// Which reading the tool should speak: "sunny", "clear", "cloudy", "snow", "ice", "nicest", "weekend", and so on.
+    public var focus: String
+
+    public init(dayOffset: Int = 0, startHour: Int = 0, hours: Int = 6, dayCount: Int = 1, focus: String = "") {
         self.dayOffset = dayOffset
         self.startHour = startHour
         self.hours = hours
         self.dayCount = dayCount
+        self.focus = focus
     }
 }
 
@@ -78,7 +90,7 @@ public enum ForecastOutdoorRules {
 
 public enum ForecastToolCatalog {
     public static let resultCharacterBudget = 1200
-    public static let preambleCharacterBudget = 1600
+    public static let preambleCharacterBudget = 2100
     public static let maxQuestionCharacters = 300
 
     public static func description(for tool: ForecastToolName) -> String {
@@ -93,6 +105,20 @@ public enum ForecastToolCatalog {
             "How much the models disagree, and how accurate Skyline has been here."
         case .overnightLow:
             "The overnight low and the hour it is reached."
+        case .sky:
+            "When the sky is sunny, clear, or cloudy."
+        case .wind:
+            "Wind speed and gusts for the hours you ask about."
+        case .snowIce:
+            "Snow and ice in the forecast, or that none is expected."
+        case .humidity:
+            "Humidity and dew point."
+        case .daylight:
+            "Sunrise and sunset."
+        case .uv:
+            "The UV index, or that this forecast has none."
+        case .unsupported:
+            "The question is outside what Skyline can answer from this forecast."
         }
     }
 }
@@ -116,7 +142,23 @@ public enum ForecastGrounding {
         case .rainTiming: return rainTiming(arguments, snapshot)
         case .confidence: return confidence(arguments, snapshot)
         case .overnightLow: return overnightLow(arguments, snapshot)
+        case .sky: return sky(arguments, snapshot)
+        case .wind: return wind(arguments, snapshot)
+        case .snowIce: return snowIce(arguments, snapshot)
+        case .humidity: return humidity(arguments, snapshot)
+        case .daylight: return daylight(arguments, snapshot)
+        case .uv: return uv(arguments, snapshot)
+        case .unsupported:
+            return GroundingResult(toolName: tool.rawValue, text: ForecastAssistantCopy.uncovered(), canAnswer: true)
         }
+    }
+
+    /// The sentence to show when the model does not return a usable phrasing of `result`.
+    public static func displayText(_ result: GroundingResult) -> String {
+        var text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = "INSUFFICIENT: "
+        if text.hasPrefix(prefix) { text = String(text.dropFirst(prefix.count)) }
+        return text
     }
 
     // MARK: Tools
@@ -139,6 +181,22 @@ public enum ForecastGrounding {
     public static func dailySummary(_ arguments: ForecastToolArguments,
                                     _ snapshot: ForecastGroundingSnapshot) -> GroundingResult {
         let days = resolveDays(arguments, snapshot)
+        if arguments.focus == "weekend", days.isEmpty {
+            return pack(ForecastToolName.dailySummary.rawValue,
+                        ["This forecast doesn't reach the weekend."], canAnswer: true)
+        }
+        if arguments.focus == "nicest" {
+            guard !days.isEmpty else {
+                return insufficient(ForecastToolName.dailySummary.rawValue, "No daily forecast for that day.")
+            }
+            var lines = lead(snapshot)
+            if days.count > 1 {
+                lines.append(outdoorLine(days, snapshot))
+            } else {
+                lines.append(dayLine(days[0], snapshot))
+            }
+            return pack(ForecastToolName.dailySummary.rawValue, lines, canAnswer: true)
+        }
         guard !days.isEmpty else {
             return insufficient(ForecastToolName.dailySummary.rawValue, "No daily forecast for that day.")
         }

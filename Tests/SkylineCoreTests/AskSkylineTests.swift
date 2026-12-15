@@ -351,7 +351,294 @@ final class AskSkylineTests: XCTestCase {
         XCTAssertEqual(blank, .empty)
     }
 
+    func testSunnyAgainAnswersFromTheSkyNotTheTemperature() {
+        let question = "when will it be sunny again?"
+        let sketch = QuestionSketchParser.sketch(question, now: now, timeZone: tz)
+        XCTAssertEqual(sketch.tool, .sky)
+        XCTAssertEqual(sketch.focus, .sky)
+        XCTAssertEqual(sketch.detail, "sunny")
+        XCTAssertEqual(sketch.dayCount, 7)
+        XCTAssertEqual(sketch.dayOffset, 0)
+
+        let snapshot = fairfieldSky()
+        let result = ForecastGrounding.call(tool: sketch.tool, arguments: sketch.arguments, snapshot: snapshot)
+        XCTAssertTrue(result.canAnswer)
+        XCTAssertEqual(result.text, "Mostly cloudy through Wednesday night; clear Thursday morning.")
+        XCTAssertFalse(result.text.contains("°"))
+        XCTAssertFalse(result.text.localizedCaseInsensitiveContains("temperature"))
+        XCTAssertFalse(result.text.contains("58"))
+        XCTAssertFalse(result.text.contains("61"))
+
+        let context = ForecastContextBuilder.make(question: question, snapshot: snapshot)
+        XCTAssertTrue(context.prompt.contains("Call sky "))
+        XCTAssertTrue(context.prompt.contains("Focus sunny."))
+        XCTAssertFalse(context.prompt.contains("hourlyWindow"))
+        XCTAssertFalse(context.prompt.contains("58°"))
+        XCTAssertFalse(context.prompt.contains("61°"))
+    }
+
+    func testSkyQuestionsDoNotFallBackToAnUnrelatedFact() {
+        let cloudy = fairfieldSky()
+        let tomorrow = QuestionSketchParser.sketch("will it be cloudy tomorrow?", now: now, timeZone: tz)
+        XCTAssertEqual(tomorrow.tool, .sky)
+        XCTAssertEqual(tomorrow.focus, .sky)
+        XCTAssertEqual(tomorrow.detail, "cloudy")
+        XCTAssertEqual(tomorrow.dayOffset, 1)
+        XCTAssertEqual(tomorrow.dayCount, 1)
+        XCTAssertEqual(ForecastGrounding.sky(tomorrow.arguments, cloudy).text, "Tomorrow looks cloudy.")
+
+        let clears = QuestionSketchParser.sketch("when does it clear up?", now: now, timeZone: tz)
+        XCTAssertEqual(clears.tool, .sky)
+        XCTAssertEqual(clears.focus, .sky)
+        XCTAssertEqual(clears.detail, "clear")
+        var breaking = cloudy
+        breaking.report.hourly = breaking.report.hourly.map { hour in
+            var copy = hour
+            if calendar.isDate(hour.time, inSameDayAs: at(2, 8)), calendar.component(.hour, from: hour.time) >= 8 {
+                copy.weatherCode = 2
+            }
+            return copy
+        }
+        XCTAssertEqual(
+            ForecastGrounding.sky(clears.arguments, breaking).text,
+            "Mostly cloudy through Wednesday night; partly cloudy Thursday morning."
+        )
+
+        var overcast = cloudy
+        overcast.report.hourly = overcast.report.hourly.map { hour in
+            var copy = hour
+            copy.weatherCode = 3
+            copy.isDay = calendar.component(.hour, from: hour.time) >= 6 && calendar.component(.hour, from: hour.time) < 20
+            return copy
+        }
+        overcast.report.daily = overcast.report.daily.map { day in
+            var copy = day
+            copy.weatherCode = 3
+            return copy
+        }
+        let none = QuestionSketchParser.sketch("when will it be sunny again?", now: now, timeZone: tz)
+        XCTAssertEqual(ForecastGrounding.sky(none.arguments, overcast).text, "No sunny period shows up in this forecast.")
+
+        let afternoon = QuestionSketchParser.sketch("will it be cloudy this afternoon?", now: now, timeZone: tz)
+        XCTAssertEqual(afternoon.tool, .sky)
+        XCTAssertEqual(ForecastGrounding.sky(afternoon.arguments, overcast).text, "This afternoon looks cloudy.")
+    }
+
+    func testOtherTopicsAnswerFromTheirOwnFacts() {
+        let wind = QuestionSketchParser.sketch("how windy is it?", now: now, timeZone: tz)
+        XCTAssertEqual(wind.tool, .wind)
+        var breezy = fixture()
+        for index in breezy.report.hourly.indices {
+            let hour = calendar.component(.hour, from: breezy.report.hourly[index].time)
+            if (14..<20).contains(hour) {
+                breezy.report.hourly[index].windSpeed = hour == 14 ? 16.09344 : 32.18688
+                breezy.report.hourly[index].windGust = 48.28032
+            }
+        }
+        let windText = ForecastGrounding.wind(wind.arguments, breezy).text
+        XCTAssertEqual(windText, "Wind Tuesday 2 PM–7 PM is 10 to 20 mph. Gusts 30 mph.")
+        XCTAssertFalse(windText.contains("°"))
+
+        let calm = QuestionSketchParser.sketch("when will the wind die down?", now: now, timeZone: tz)
+        XCTAssertEqual(calm.tool, .wind)
+        XCTAssertEqual(calm.focus, .wind)
+        XCTAssertEqual(calm.detail, "when")
+        XCTAssertEqual(
+            ForecastGrounding.wind(calm.arguments, fixture()).text,
+            "No wind at or above 20 mph shows up in this forecast."
+        )
+
+        let snow = QuestionSketchParser.sketch("will it snow?", now: now, timeZone: tz)
+        XCTAssertEqual(snow.tool, .snowIce)
+        XCTAssertEqual(snow.focus, .snowIce)
+        XCTAssertEqual(snow.detail, "snow")
+        XCTAssertNotEqual(snow.tool, .rainTiming)
+        var snowy = extendedHours(code: 3)
+        for index in snowy.report.hourly.indices {
+            let day = calendar.dateComponents([.day], from: at(0, 0), to: snowy.report.hourly[index].time).day ?? 0
+            let hour = calendar.component(.hour, from: snowy.report.hourly[index].time)
+            let falling = (day == 1 && hour >= 20) || (day == 2 && hour <= 6)
+            if falling {
+                snowy.report.hourly[index].weatherCode = 73
+                snowy.report.hourly[index].snowfall = (day == 1 && hour == 20) ? 2.54 : 0
+            }
+        }
+        XCTAssertEqual(
+            ForecastGrounding.snowIce(snow.arguments, snowy).text,
+            "Snow from Wednesday 8 PM to Thursday 6 AM, about 1 in."
+        )
+        XCTAssertEqual(ForecastGrounding.snowIce(snow.arguments, fixture()).text, "No snow shows up in this forecast.")
+
+        let ice = QuestionSketchParser.sketch("will there be freezing rain?", now: now, timeZone: tz)
+        XCTAssertEqual(ice.tool, .snowIce)
+        XCTAssertEqual(ice.focus, .snowIce)
+        XCTAssertEqual(ice.detail, "ice")
+        var icy = extendedHours(code: 3)
+        for index in icy.report.hourly.indices {
+            let day = calendar.dateComponents([.day], from: at(0, 0), to: icy.report.hourly[index].time).day ?? 0
+            let hour = calendar.component(.hour, from: icy.report.hourly[index].time)
+            if day == 2 && (5...8).contains(hour) { icy.report.hourly[index].weatherCode = 66 }
+        }
+        XCTAssertEqual(
+            ForecastGrounding.snowIce(ice.arguments, icy).text,
+            "Freezing Rain from Thursday 5 AM to Thursday 8 AM."
+        )
+
+        let muggy = QuestionSketchParser.sketch("what's the dew point?", now: now, timeZone: tz)
+        XCTAssertEqual(muggy.tool, .humidity)
+        var damp = fixture()
+        for index in damp.report.hourly.indices {
+            let hour = calendar.component(.hour, from: damp.report.hourly[index].time)
+            if (14..<20).contains(hour) {
+                damp.report.hourly[index].dewPoint = 20
+                damp.report.hourly[index].humidity = hour < 17 ? 70 : 80
+            }
+        }
+        XCTAssertEqual(
+            ForecastGrounding.humidity(muggy.arguments, damp).text,
+            "Dew point Tuesday 2 PM–7 PM is 68°F (Muggy). Humidity 70 to 80%."
+        )
+
+        let sunrise = QuestionSketchParser.sketch("when is sunrise?", now: now, timeZone: tz)
+        XCTAssertEqual(sunrise.tool, .daylight)
+        XCTAssertEqual(sunrise.focus, .daylight)
+        XCTAssertEqual(sunrise.detail, "sunrise")
+        var sun = fixture()
+        sun.report.daily[0].sunset = at(0, 20).addingTimeInterval(30 * 60)
+        sun.report.daily[1].sunrise = at(1, 5).addingTimeInterval(30 * 60)
+        XCTAssertEqual(ForecastGrounding.daylight(sunrise.arguments, sun).text, "Sunrise is 5:30 AM Wednesday.")
+        let sunset = QuestionSketchParser.sketch("when is sunset?", now: now, timeZone: tz)
+        XCTAssertEqual(ForecastGrounding.daylight(sunset.arguments, sun).text, "Sunset is 8:30 PM Tuesday.")
+        XCTAssertEqual(
+            ForecastGrounding.daylight(ForecastToolArguments(focus: "both"), sun).text,
+            "Sunset is 8:30 PM Tuesday. Sunrise is 5:30 AM Wednesday."
+        )
+        XCTAssertEqual(ForecastGrounding.daylight(sunrise.arguments, fixture()).text, "Sunrise isn't in this forecast.")
+
+        let uv = QuestionSketchParser.sketch("what's the UV?", now: now, timeZone: tz)
+        XCTAssertEqual(uv.tool, .uv)
+        var bright = fixture()
+        bright.report.current.uvIndex = nil
+        bright.report.daily[0].uvIndexMax = 7
+        XCTAssertEqual(ForecastGrounding.uv(uv.arguments, bright).text, "UV Tuesday peaks at 7 (high).")
+        bright.report.daily[0].uvIndexMax = nil
+        XCTAssertEqual(ForecastGrounding.uv(uv.arguments, bright).text, "UV isn't in this forecast.")
+
+        let nicest = QuestionSketchParser.sketch("what's the nicest day?", now: now, timeZone: tz)
+        XCTAssertEqual(nicest.tool, .dailySummary)
+        XCTAssertEqual(nicest.focus, .outdoor)
+        XCTAssertEqual(nicest.detail, "nicest")
+        XCTAssertEqual(nicest.dayCount, 7)
+        XCTAssertEqual(
+            ForecastGrounding.dailySummary(nicest.arguments, fixture()).text,
+            "Best outdoor day: Wed (rain 5%, high 72°F, wind 6 mph)."
+        )
+
+        let weekend = QuestionSketchParser.sketch("what's the weekend look like?", now: now, timeZone: tz)
+        XCTAssertEqual(weekend.tool, .dailySummary)
+        XCTAssertEqual(weekend.focus, .outdoor)
+        XCTAssertEqual(weekend.detail, "weekend")
+        XCTAssertEqual(weekend.dayOffset, 4)
+        XCTAssertEqual(weekend.dayCount, 2)
+        let weekendText = ForecastGrounding.dailySummary(weekend.arguments, fixture()).text
+        XCTAssertTrue(weekendText.contains("Sat through Sun"), weekendText)
+        XCTAssertTrue(weekendText.contains("Sat high"), weekendText)
+        XCTAssertFalse(weekendText.contains("106"))
+        let beyond = ForecastGrounding.dailySummary(
+            ForecastToolArguments(dayOffset: 7, dayCount: 2, focus: "weekend"), fixture())
+        XCTAssertEqual(beyond.text, "This forecast doesn't reach the weekend.")
+    }
+
+    func testUncoveredQuestionsDoNotQuoteAnotherFact() async {
+        let question = "Should I water the plants?"
+        let sketch = QuestionSketchParser.sketch(question, now: now, timeZone: tz)
+        XCTAssertEqual(sketch.tool, .unsupported)
+        let direct = ForecastGrounding.call(tool: .unsupported, arguments: sketch.arguments, snapshot: fixture())
+        XCTAssertEqual(direct.text, ForecastAssistantCopy.uncovered())
+        XCTAssertFalse(direct.text.contains("°"))
+        XCTAssertTrue(direct.text.contains("sun and clouds"))
+        XCTAssertTrue(direct.text.contains("weekend"))
+
+        let trap = ScriptedAssistant(kind: .onDevice, state: .available, reply: "Temperatures Tue 2 PM–7 PM run from about 58°F to 61°F.")
+        let outcome = await ForecastAssistantSession.ask(
+            question: question, snapshot: fixture(), providers: [trap], preference: .automatic)
+        guard case .answered(let turn, _) = outcome else { return XCTFail("expected a decline, got \(outcome)") }
+        XCTAssertEqual(trap.calls, 0)
+        XCTAssertEqual(turn.text, ForecastAssistantCopy.uncovered())
+        XCTAssertFalse(turn.text.contains("58"))
+    }
+
+    func testCommonQuestionsRouteToTheFactThatAnswersThem() {
+        let routes: [(String, ForecastToolName)] = [
+            ("when will it be sunny again?", .sky),
+            ("will it be cloudy tomorrow?", .sky),
+            ("when does it clear up?", .sky),
+            ("how windy is it?", .wind),
+            ("will it snow?", .snowIce),
+            ("will there be ice?", .snowIce),
+            ("what's the humidity?", .humidity),
+            ("what's the dew point?", .humidity),
+            ("when is sunrise?", .daylight),
+            ("when is sunset?", .daylight),
+            ("what's the UV?", .uv),
+            ("what's the nicest day?", .dailySummary),
+            ("what's the weekend look like?", .dailySummary),
+            ("Will it rain during my walk at 3?", .rainTiming),
+            ("Do I need a jacket tonight?", .hourlyWindow),
+            ("Best day for yard work this week?", .dailySummary),
+            ("How sure are you about Saturday?", .confidence),
+            ("what's the temperature?", .hourlyWindow),
+            ("what's the weather tomorrow?", .dailySummary),
+            ("Should I water the plants?", .unsupported)
+        ]
+        for (question, tool) in routes {
+            XCTAssertEqual(QuestionSketchParser.sketch(question, now: now, timeZone: tz).tool, tool, question)
+        }
+        let tomorrow = QuestionSketchParser.sketch("what's the weather tomorrow?", now: now, timeZone: tz)
+        XCTAssertEqual(tomorrow.dayOffset, 1)
+        XCTAssertEqual(tomorrow.tool, .dailySummary)
+    }
+
     // MARK: Fixture
+
+    /// Tuesday 2 PM, cloudy until Thursday morning, the shape of the Fairfield screenshot.
+    private func fairfieldSky() -> ForecastGroundingSnapshot {
+        var snapshot = extendedHours(code: 3)
+        snapshot.report.location.name = "Fairfield"
+        snapshot.report.current.cloudCover = 80
+        snapshot.report.hourly = snapshot.report.hourly.map { hour in
+            var copy = hour
+            let day = calendar.dateComponents([.day], from: at(0, 0), to: hour.time).day ?? 0
+            let clock = calendar.component(.hour, from: hour.time)
+            if day == 1 && clock == 2 {
+                copy.weatherCode = 0
+                copy.isDay = false
+            }
+            if day == 2 && clock >= 8 {
+                copy.weatherCode = 0
+                copy.isDay = clock < 20
+            }
+            return copy
+        }
+        return snapshot
+    }
+
+    private func extendedHours(code: Int) -> ForecastGroundingSnapshot {
+        var snapshot = fixture()
+        var hours: [HourlyForecast] = []
+        for day in 0..<4 {
+            for hour in 0..<24 {
+                hours.append(HourlyForecast(
+                    time: at(day, hour), temperature: 15, apparentTemperature: 14,
+                    precipitationProbability: 10, precipitation: 0, weatherCode: code,
+                    isDay: hour >= 6 && hour < 20, windSpeed: 10
+                ))
+            }
+        }
+        snapshot.report.hourly = hours
+        return snapshot
+    }
+
 
     private func day(_ offset: Int) -> Date {
         calendar.date(byAdding: .day, value: offset, to: calendar.startOfDay(for: now))!

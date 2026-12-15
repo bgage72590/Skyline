@@ -15,6 +15,14 @@ Tools:
 | `rainTiming` | Which of those hours meet the rain threshold, plus 15-minute amounts in the window |
 | `confidence` | The existing confidence sentence, source highs, model-high spread, and local accuracy |
 | `overnightLow` | The coldest air temperature from 6 PM through 8 AM, and the hour it is reached |
+| `sky` | When it is sunny, clear, or cloudy, from the hourly sky codes already in the forecast |
+| `wind` | Wind speed and gusts for the asked hours |
+| `snowIce` | Snow and ice timing, or that none is expected |
+| `humidity` | Humidity and dew point |
+| `daylight` | Sunrise and sunset |
+| `uv` | The UV index, or that this forecast has none |
+
+A question that matches none of these is not sent to the model. The reply says what Ask Skyline can answer, and does not quote a temperature from a different tool.
 
 `ForecastContextBuilder` sends the place, local time, units, active alert names, and which tool to call. It does not send temperatures or rain chances. A future cloud request should do the same: run the tools locally, and send the model only `ForecastPromptContext` plus the tool results. Do not upload the raw `WeatherReport`.
 
