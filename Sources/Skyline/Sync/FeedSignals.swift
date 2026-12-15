@@ -20,7 +20,6 @@ final class FeedSignals: NSObject, NSFilePresenter {
         queue.name = "skyline.feed.presenter"
         return queue
     }()
-    private var tokens: [NSObjectProtocol] = []
     private var running = false
     private let relayQueued = OSAllocatedUnfairLock(initialState: false)
 
@@ -29,6 +28,11 @@ final class FeedSignals: NSObject, NSFilePresenter {
         self.onActivity = onActivity
         super.init()
     }
+
+    private static let queryNotificationNames: [Notification.Name] = [
+        .NSMetadataQueryDidFinishGathering,
+        .NSMetadataQueryDidUpdate,
+    ]
 
     var presentedItemURL: URL? { folder }
     var presentedItemOperationQueue: OperationQueue { presenterQueue }
@@ -45,17 +49,21 @@ final class FeedSignals: NSObject, NSFilePresenter {
             FeedWatch.monitoredNames() as NSArray)
         query.notificationBatchingInterval = FeedWatch.coalesce
         let center = NotificationCenter.default
-        let names: [Notification.Name] = [
-            .NSMetadataQueryDidFinishGathering,
-            .NSMetadataQueryDidUpdate,
-        ]
-        for name in names {
-            tokens.append(center.addObserver(forName: name, object: query, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.handleQuery() }
-            })
+        for name in Self.queryNotificationNames {
+            // The block form of addObserver is @Sendable. Capturing this NSObject there fails the
+            // warning-free share build. The selector hops to the main queue, which is where the
+            // query is started.
+            center.addObserver(self, selector: #selector(metadataChanged(_:)), name: name, object: query)
         }
         // False when metadata is unavailable. The presenter and the not-current backoff still run.
         _ = query.start()
+    }
+
+    /// Delivered on the thread that started the query. The stat runs on the main actor either way.
+    @objc private func metadataChanged(_: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated { self?.handleQuery() }
+        }
     }
 
     /// Sleep leaves a live query silent. Stop and start so the next gathering sees post-wake status.
@@ -70,8 +78,7 @@ final class FeedSignals: NSObject, NSFilePresenter {
     func stop() {
         guard running else { return }
         running = false
-        for token in tokens { NotificationCenter.default.removeObserver(token) }
-        tokens.removeAll()
+        NotificationCenter.default.removeObserver(self)
         if query.isStarted { query.stop() }
         NSFileCoordinator.removeFilePresenter(self)
     }
