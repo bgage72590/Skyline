@@ -1,4 +1,5 @@
 import Foundation
+import SkylineCore
 import os
 
 /// Wakes the auto-updater when the iCloud feed changes, without polling.
@@ -44,7 +45,11 @@ final class FeedSignals: NSObject, NSFilePresenter {
             FeedWatch.monitoredNames() as NSArray)
         query.notificationBatchingInterval = FeedWatch.coalesce
         let center = NotificationCenter.default
-        for name in [NSMetadataQuery.didFinishGathering, NSMetadataQuery.didUpdate] {
+        let names: [Notification.Name] = [
+            .NSMetadataQueryDidFinishGathering,
+            .NSMetadataQueryDidUpdate,
+        ]
+        for name in names {
             tokens.append(center.addObserver(forName: name, object: query, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.handleQuery() }
             })
