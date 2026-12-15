@@ -8,7 +8,9 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(om.timezone, "America/New_York")
         XCTAssertEqual(om.hourlyTimes.count, 240)
         XCTAssertEqual(om.dailyTimes.count, 10)
-        XCTAssertEqual(Set(om.modelsWithData), Set(ForecastModel.allCases))
+        // om_nyc was saved before RRFS joined the CONUS request. A missing column is no data.
+        XCTAssertEqual(Set(om.modelsWithData), Set(ForecastModel.allCases.filter { $0 != .rrfs }))
+        XCTAssertNil(om.hourlyColumn("temperature_2m", model: .rrfs))
         XCTAssertEqual(om.hourlyColumn("temperature_2m", model: .ecmwf)?.first ?? nil, 13.9)
         // HRRR only runs ~48 h: later hours are null.
         let hrrr = try XCTUnwrap(om.hourlyColumn("temperature_2m", model: .hrrr))
@@ -31,6 +33,7 @@ final class ParsingTests: XCTestCase {
         let om = try OpenMeteoResponse.decode(try Fixture.data("om_paris"))
         XCTAssertEqual(om.timezone, "Europe/Paris")
         XCTAssertFalse(om.modelsWithData.contains(.hrrr))
+        XCTAssertFalse(om.modelsWithData.contains(.rrfs))
         XCTAssertTrue(om.modelsWithData.contains(.icon))
         XCTAssertEqual(om.currentConditions()?.temperature ?? 0, 16.9, accuracy: 0.001)
     }

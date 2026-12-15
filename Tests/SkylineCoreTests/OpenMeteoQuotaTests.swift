@@ -525,7 +525,7 @@ final class OpenMeteoQuotaTests: XCTestCase {
 
         XCTAssertEqual(queryValues(aUS, "hourly").count, 13)
         XCTAssertEqual(queryValues(aUS, "daily").count, 7)
-        XCTAssertEqual(queryValues(aUS, "models").count, 5)
+        XCTAssertEqual(queryValues(aUS, "models").count, 6)
         XCTAssertNil(URLComponents(url: aUS, resolvingAgainstBaseURL: false)?.queryItems?
             .first { $0.name == "current" })
         XCTAssertNil(URLComponents(url: aUS, resolvingAgainstBaseURL: false)?.queryItems?
@@ -537,12 +537,14 @@ final class OpenMeteoQuotaTests: XCTestCase {
         XCTAssertEqual(queryValues(b, "minutely_15"), ["precipitation"])
         XCTAssertEqual(queryValues(b, "models"), ["best_match"])
 
-        let wAUS = queryWeight(hourly: 13, minutely: 0, current: 0, daily: 7, models: 5)
+        // Sixth CONUS model is RRFS. (13 hourly + 7 daily) × 6 models × 10/14-day factor = 12,
+        // plus half B's 2.2. Outside CONUS stays 4 models.
+        let wAUS = queryWeight(hourly: 13, minutely: 0, current: 0, daily: 7, models: 6)
         let wAWorld = queryWeight(hourly: 13, minutely: 0, current: 0, daily: 7, models: 4)
         let wB = queryWeight(hourly: 2, minutely: 1, current: 14, daily: 5, models: 1)
-        XCTAssertEqual(wAUS + wB, 12.2, accuracy: 1e-9)
+        XCTAssertEqual(wAUS + wB, 14.2, accuracy: 1e-9)
         XCTAssertEqual(wAWorld + wB, 10.2, accuracy: 1e-9)
-        XCTAssertLessThanOrEqual(wAUS + wB, 12.2)
+        XCTAssertLessThanOrEqual(wAUS + wB, 14.2)
         XCTAssertLessThanOrEqual(wAWorld + wB, 10.2)
         _ = aWorld
     }

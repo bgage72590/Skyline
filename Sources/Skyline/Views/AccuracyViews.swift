@@ -530,9 +530,10 @@ enum AccuracyDemo {
             .ecmwf: score(.ecmwf, mae: 1.41, bias: 0.6, wind: 5.2, hits: 35, misses: 13, fa: 10, cn: 262, brier: nil, n: 320),
             .icon: score(.icon, mae: 1.63, bias: -0.5, wind: 5.6, hits: 33, misses: 15, fa: 14, cn: 258, brier: nil, n: 320),
             .gfs: score(.gfs, mae: 1.88, bias: -0.9, wind: 6.0, hits: 36, misses: 12, fa: 21, cn: 251, brier: nil, n: 320),
+            .rrfs: score(.rrfs, mae: 1.30, bias: 0.3, wind: 5.4, hits: 34, misses: 10, fa: 18, cn: 150, brier: nil, n: 180),
         ]
         var weights = BlendWeights()
-        weights.multipliers[.temperature] = [.h6to24: [.hrrr: 1.28, .nws: 1.16, .bestMatch: 1.04, .ecmwf: 0.98, .icon: 0.86, .gfs: 0.71]]
+        weights.multipliers[.temperature] = [.h6to24: [.hrrr: 1.28, .nws: 1.16, .bestMatch: 1.04, .ecmwf: 0.98, .icon: 0.86, .gfs: 0.71, .rrfs: 0.90]]
         return AccuracyReport(status: .ready, daysCollected: 14.2, verifiedPairs: 2_310, pendingForecasts: 118,
                               stationID: "KDEMO", stationName: "Demo Station", overall: overall,
                               byBucket: [.h6to24: overall], recentWinner: .hrrr, recentWinnerMAE: 1.08,

@@ -5,6 +5,7 @@ import Foundation
 public enum ForecastModel: String, CaseIterable, Codable, Sendable {
     case bestMatch = "best_match"
     case hrrr = "gfs_hrrr"          // NOAA HRRR 3 km, CONUS, ~48 h, hourly updates
+    case rrfs = "ncep_rrfs_conus"   // NOAA RRFS 3 km, CONUS, 84 h, every 6 h
     case ecmwf = "ecmwf_ifs025"     // ECMWF IFS 0.25°, global, 10+ days
     case gfs = "gfs_seamless"       // NOAA GFS (+HRRR seamless), global
     case icon = "icon_seamless"     // DWD ICON (2 km in Europe), global
@@ -13,6 +14,7 @@ public enum ForecastModel: String, CaseIterable, Codable, Sendable {
         switch self {
         case .bestMatch: "Open-Meteo Best Match"
         case .hrrr: "NOAA HRRR"
+        case .rrfs: "NOAA RRFS"
         case .ecmwf: "ECMWF IFS"
         case .gfs: "NOAA GFS"
         case .icon: "DWD ICON"
@@ -22,9 +24,9 @@ public enum ForecastModel: String, CaseIterable, Codable, Sendable {
     /// Models worth requesting for a coordinate.
     public static func models(for coordinate: Coordinate) -> [ForecastModel] { models(inCONUS: coordinate.isInCONUS) }
 
-    /// HRRR only covers the lower 48.
+    /// HRRR and RRFS only cover the lower 48. Both ride the same multi-model request.
     public static func models(inCONUS: Bool) -> [ForecastModel] {
-        inCONUS ? [.bestMatch, .hrrr, .ecmwf, .gfs, .icon] : [.bestMatch, .ecmwf, .gfs, .icon]
+        inCONUS ? [.bestMatch, .hrrr, .rrfs, .ecmwf, .gfs, .icon] : [.bestMatch, .ecmwf, .gfs, .icon]
     }
 }
 

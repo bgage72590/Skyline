@@ -130,7 +130,8 @@ public enum WinterTotals {
     }
 
     /// Cold and wet in the same hour, inside (now − 1 h, now + 120 h], using models already fetched by A/B.
-    /// HRRR may open the gate. It does not enter the snow total.
+    /// HRRR may open the gate. RRFS may not: it overpredicts convective coverage, and a wet hour here
+    /// would turn on snow totals the other models did not ask for. Neither enters the snow total.
     public static func gate(openMeteo: OpenMeteoResponse, now: Date) -> Bool {
         let times = openMeteo.hourly?["time"] ?? []
         let lo = now.addingTimeInterval(-3600).timeIntervalSince1970
@@ -139,7 +140,7 @@ public enum WinterTotals {
             guard let raw = times[i], raw >= lo, raw <= hi else { continue }
             var cold = false
             var wet = false
-            for model in ForecastModel.allCases {
+            for model in ForecastModel.allCases where model != .rrfs {
                 if let col = openMeteo.hourlyColumn("temperature_2m", model: model),
                    i < col.count, let v = col[i], v <= WinterConstants.gateMaxTempC {
                     cold = true
