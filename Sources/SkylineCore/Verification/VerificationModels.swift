@@ -9,6 +9,7 @@ public enum VerificationSource: String, Codable, CaseIterable, Sendable, Compara
     case ecmwf = "ecmwf_ifs025"
     case gfs = "gfs_seamless"
     case icon = "icon_seamless"
+    case rrfs = "ncep_rrfs_conus"
 
     public init(_ model: ForecastModel) {
         switch model {
@@ -17,6 +18,7 @@ public enum VerificationSource: String, Codable, CaseIterable, Sendable, Compara
         case .ecmwf: self = .ecmwf
         case .gfs: self = .gfs
         case .icon: self = .icon
+        case .rrfs: self = .rrfs
         }
     }
 
@@ -36,6 +38,7 @@ public enum VerificationSource: String, Codable, CaseIterable, Sendable, Compara
         case .ecmwf: "ECMWF"
         case .gfs: "GFS"
         case .icon: "ICON"
+        case .rrfs: "RRFS"
         }
     }
 
@@ -381,10 +384,11 @@ extension ForecastRecord {
     /// One model, one score: Open-Meteo's `best_match`, `gfs_seamless` and `gfs_hrrr` often carry the very
     /// same NOAA numbers, and scoring each copy as its own source would triple-count one model in the
     /// accuracy tracker and the learned weights. For each variable, a NOAA-family value equal to that of a
-    /// higher-weighted family member is dropped (the blender collapses them the same way), and HRRR's
-    /// "probability" (really the GFS-family one) is never scored as HRRR. Applied when recording and when
-    /// scoring, so history saved before this rule is scored the same way.
-    /// - Parameter dropDuplicates: false keeps every member's values (only HRRR's borrowed probability is
+    /// higher-weighted family member is dropped (the blender collapses them the same way). HRRR's
+    /// "probability" (really the GFS-family one) and RRFS's unfilled probability column are never scored.
+    /// RRFS itself is not in the family: its temperature, wind, and precipitation amount are its own forecast.
+    /// Applied when recording and when scoring, so history saved before this rule is scored the same way.
+    /// - Parameter dropDuplicates: false keeps every member's values (only those two probabilities are
     ///   removed). Used when storing records and for learning weights: dropping a member whenever it equals
     ///   a higher-weighted one scores it only on the hours it disagrees, which biases its learned weight.
     public func dedupingNOAAFamily(dropDuplicates: Bool = true) -> ForecastRecord {
@@ -394,6 +398,10 @@ extension ForecastRecord {
         if var h = out.f[VerificationSource.hrrr.rawValue] {
             h.pop = nil
             out.f[VerificationSource.hrrr.rawValue] = h.isEmpty ? nil : h
+        }
+        if var r = out.f[VerificationSource.rrfs.rawValue] {
+            r.pop = nil
+            out.f[VerificationSource.rrfs.rawValue] = r.isEmpty ? nil : r
         }
         guard dropDuplicates else { return out }
         func dedupe(_ path: WritableKeyPath<SourceValues, Double?>, variable: String) {

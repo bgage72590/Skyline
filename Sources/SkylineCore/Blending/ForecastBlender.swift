@@ -11,6 +11,8 @@ import Foundation
 /// * NOAA HRRR (3 km, hourly-updating, radar-assimilating) dominates the first ~18 h for wind and precip,
 ///   fading to 0.5 by 36 h. Temperature (and apparent temperature, dew point, daily high/low) keeps full
 ///   weight only through 12 h, then fades to 0.5 by 30 h.
+/// * NOAA RRFS (3 km, CONUS, 84 h, updated every 6 h) is a low-weight second opinion. It stays under
+///   HRRR at every lead, including HRRR's 0.5 floor, and its precipitation weight is lower still.
 /// * The NWS gridded forecast (forecaster-edited National Blend of Models) gets the highest steady weight in
 ///   the US because it is bias-corrected against local observations.
 /// * ECMWF IFS gets more weight than GFS. ICON's temperature weight is 1.5 in the US and 1.0 elsewhere;
@@ -33,6 +35,7 @@ public enum ForecastBlender {
         case .model(.gfs): return 1.0
         case .model(.icon): return 1.0
         case .model(.hrrr): return hrrrWindWeight(leadHours: leadHours)
+        case .model(.rrfs): return rrfsWeight
         }
     }
 
@@ -42,6 +45,18 @@ public enum ForecastBlender {
         if leadHours >= 36 { return 0.5 }
         return 3.0 - (leadHours - 18) / 18 * 2.5
     }
+
+    /// RRFS temperature, wind, humidity, and the other non-precip fields. Flat on purpose.
+    /// HRRR is 3.0 through the short range and 0.5 after it fades; GFS is 1.0. 0.4 stays under
+    /// HRRR at every lead, including that floor, and under the global models. RRFS updates every
+    /// 6 hours (HRRR every hour).
+    public static let rrfsWeight = 0.4
+
+    /// RRFS precipitation amount. Below `rrfsWeight` because RRFS overpredicts heavy rain and
+    /// convective coverage, so it must not pull the short-range rain blend. HRRR's precip weight
+    /// is 5.0 for the first 3 h and still 0.5 after it fades. No 0–6 h boost: RRFS is not the
+    /// radar-updated nowcast.
+    public static let rrfsPrecipitationWeight = 0.25
 
     /// HRRR temperature, apparent temperature, dew point, and daily high/low: full weight through 12 h,
     /// linear to 0.5 at 30 h, then held at 0.5. Daily highs/lows evaluate this at lead `day * 24 + 12`.
@@ -62,8 +77,11 @@ public enum ForecastBlender {
     /// short-range guidance in the US) get most of the weight and the coarse global models little;
     /// from 3 h to 6 h this fades linearly back to the normal weights.
     /// Note: Open-Meteo's `precipitation_probability_gfs_hrrr` is the GFS-family probability, not an HRRR
-    /// product, so HRRR's weight here only ever applies to its precipitation *amount* (see `hrrrHasNoPoP`).
+    /// product, and `precipitation_probability_ncep_rrfs_conus` comes back null, so neither probability
+    /// is blended (see `ignores`). HRRR's weight here only applies to precipitation amount. RRFS amount
+    /// uses `rrfsPrecipitationWeight` at every lead.
     public static func precipitationWeight(_ source: Source, leadHours: Double) -> Double {
+        if case .model(.rrfs) = source { return rrfsPrecipitationWeight }
         let normal = weight(source, leadHours: leadHours)
         let short: Double = switch source {
         case .model(.hrrr): 5.0
@@ -71,6 +89,7 @@ public enum ForecastBlender {
         case .nws: 2.0
         case .model(.ecmwf): 0.75
         case .model(.gfs), .model(.icon): 0.5
+        case .model(.rrfs): rrfsPrecipitationWeight
         }
         if leadHours <= 3 { return short }
         if leadHours >= 6 { return normal }
@@ -277,7 +296,9 @@ public enum ForecastBlender {
             }
 
             // Categorical: HRRR in its sweet spot, else best_match, else first model with data.
-            let codeOrder: [ForecastModel] = lead <= 18 ? [.hrrr, .bestMatch] + models : [.bestMatch] + models
+            // RRFS is left out: its convective coverage runs wet, so its weather code does not set the icon.
+            let codeModels = models.filter { $0 != .rrfs }
+            let codeOrder: [ForecastModel] = lead <= 18 ? [.hrrr, .bestMatch] + codeModels : [.bestMatch] + codeModels
             let rawCode = codeOrder.lazy.compactMap { at(columns[$0]?["weather_code"] ?? [], i) }.first.map(Int.init) ?? 3
             let isDay = (models.lazy.compactMap { at(columns[$0]?["is_day"] ?? [], i) }.first ?? 1) >= 1
             let snow = weightedMean(samples("snowfall"))
@@ -520,6 +541,9 @@ public enum ForecastBlender {
                 if kind == .temperature { return hrrrTemperatureWeight(leadHours: lead) }
                 return dayIndex == 0 ? 3.0 : (dayIndex == 1 ? 1.0 : 0)
             }
+            if m == .rrfs {
+                return kind == .rain ? rrfsPrecipitationWeight : rrfsWeight
+            }
             if m == .icon {
                 if kind == .temperature, coordinate.isLikelyInNWSCoverage { return 1.5 }
                 if kind == .wind, isSmallIslandWindGate(coordinate) { return 6.0 }
@@ -543,7 +567,9 @@ public enum ForecastBlender {
         // (Code Reviewer batch 4, M4).
         func bmCopy(_ v: String) -> Bool { columnCopy(v) && columnCopy("temperature_2m_max") && columnCopy("temperature_2m_min") }
         func firstValue(_ v: String, _ i: Int) -> Double? {
-            ([.bestMatch] + models).lazy.compactMap { at(col(v, $0), i) }.first
+            var order: [ForecastModel] = [.bestMatch] + models
+            if v == "weather_code" { order.removeAll { $0 == .rrfs } }
+            return order.lazy.compactMap { at(col(v, $0), i) }.first
         }
 
         var result: [DailyForecast] = []
@@ -570,11 +596,13 @@ public enum ForecastBlender {
             // before) must not leak into D. With no daytime period left, use tonight's (starting on D).
             let nwsPop = highP?.probabilityOfPrecipitation ?? (highP == nil ? nwsEvening[day]?.probabilityOfPrecipitation : nil)
             if let nwsPop { pops.append((nwsPop, nwsRainW)) }
-            // HRRR's daily sum covers only part of the day (its run ends at ~48 h), so it's left out.
-            let sums = dedupedFamily(models.filter { $0 != .hrrr }
+            // HRRR's daily sum covers only part of the day (its run ends at ~48 h). RRFS overpredicts
+            // heavy rain, and an 84 h run can end mid-day, so neither sum is used.
+            let dailySumModels = models.filter { $0 != .hrrr && $0 != .rrfs }
+            let sums = dedupedFamily(dailySumModels
                 .map { (model: $0, value: at(col("precipitation_sum", $0), i), weight: dailyWeight($0, i, .rain)) },
                 bestMatchIsCopy: bmCopy("precipitation_sum"))
-            let snowSums = dedupedFamily(models.filter { $0 != .hrrr }
+            let snowSums = dedupedFamily(dailySumModels
                 .map { (model: $0, value: at(col("snowfall_sum", $0), i), weight: dailyWeight($0, i, .rain)) },
                 bestMatchIsCopy: bmCopy("snowfall_sum"))
 
@@ -722,8 +750,11 @@ public enum ForecastBlender {
 
     /// Open-Meteo's `precipitation_probability_gfs_hrrr` (hourly and daily) is the GFS-family probability
     /// (identical in every hour), not an HRRR product: never use it as an HRRR signal.
+    /// `precipitation_probability_ncep_rrfs_conus` is a separate column, but api.open-meteo.com returns
+    /// it entirely null (the published variable matrix still leaves RRFS blank; probability is GFS025
+    /// and NBM). A null column is not a probability, so RRFS is ignored the same way until that changes.
     static func ignores(_ m: ForecastModel, _ variable: String) -> Bool {
-        m == .hrrr && variable.hasPrefix("precipitation_probability")
+        (m == .hrrr || m == .rrfs) && variable.hasPrefix("precipitation_probability")
     }
 
     static func hourKey(_ date: Date) -> Int { Int(date.timeIntervalSince1970 / 3600) }
