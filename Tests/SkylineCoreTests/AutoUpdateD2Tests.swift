@@ -94,44 +94,56 @@ struct AutoUpdateD2Tests {
         #expect(after.day == calendar.startOfDay(for: morning))
     }
 
-    @Test func notCurrentRetriesUntilTheReadinessLimitThenWaitsForTheLoop() {
+    @Test func notCurrentKeepsRetryingPastThirtyMinutesWithBackoff() {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         var budget = AutoUpdateRetry.ReadinessBudget()
         var now = start
-        var retries = 0
-        while retries < 20 {
+        var delays: [TimeInterval] = []
+        for _ in 0..<12 {
             let (decision, next) = AutoUpdateRetry.decideReadiness(reason: .notCurrent, budget: budget, now: now)
             budget = next
-            guard case .retry(let after) = decision else { break }
-            #expect(after == AutoUpdateRetry.readinessDelay)
+            guard case .retry(let after) = decision else {
+                Issue.record("not_current stopped retrying")
+                return
+            }
             #expect(budget.started == start)
-            retries += 1
+            delays.append(after)
             now = now.addingTimeInterval(after)
         }
-        let slots = Int(AutoUpdateRetry.readinessLimit / AutoUpdateRetry.readinessDelay)
-        #expect(retries == slots)
-        #expect(now.timeIntervalSince(start) == AutoUpdateRetry.readinessLimit)
-        #expect(AutoUpdateRetry.readinessLimit >= 30 * 60)
-        #expect(AutoUpdateRetry.readinessLimit <= 60 * 60)
-        let (stopped, held) = AutoUpdateRetry.decideReadiness(reason: .notCurrent, budget: budget, now: now)
-        #expect(stopped == .none)
+        let fast = Int(AutoUpdateRetry.readinessFastWindow / AutoUpdateRetry.readinessDelay)
+        #expect(delays.prefix(fast).allSatisfy { $0 == AutoUpdateRetry.readinessDelay })
+        #expect(delays[fast] == AutoUpdateRetry.readinessDelay * 2)
+        #expect(delays[fast + 1] == AutoUpdateRetry.readinessDelay * 4)
+        #expect(delays[fast + 2] == AutoUpdateRetry.readinessDelay * 8)
+        #expect(delays[fast + 3] == AutoUpdateRetry.readinessBackoffCap)
+        #expect(delays[fast + 4] == AutoUpdateRetry.readinessBackoffCap)
+        // The old series stopped at 30 minutes. The next decision is still a retry, on a longer gap.
+        let atLimit = start.addingTimeInterval(AutoUpdateRetry.readinessFastWindow)
+        #expect(now > atLimit)
+        let (still, held) = AutoUpdateRetry.decideReadiness(reason: .notCurrent, budget: budget, now: atLimit)
+        #expect(still == .retry(after: AutoUpdateRetry.readinessBackoffCap))
         #expect(held.started == start)
-        let wake = start.addingTimeInterval(AutoUpdateSchedule.foregroundMinimum + AutoUpdateRetry.readinessLimit)
-        let (duringWake, same) = AutoUpdateRetry.decideReadiness(reason: .notCurrent, budget: held, now: wake)
-        #expect(duringWake == .none)
+        #expect(held.attempts == budget.attempts + 1)
+        // A wake in the slow phase does not reopen the 5-minute cadence.
+        let wake = start.addingTimeInterval(AutoUpdateSchedule.foregroundMinimum + AutoUpdateRetry.readinessFastWindow)
+        let (duringWake, same) = AutoUpdateRetry.decideReadiness(reason: .notCurrent, budget: budget, now: wake)
+        guard case .retry(let wakeDelay) = duringWake else {
+            Issue.record("wake ended the not_current series")
+            return
+        }
+        #expect(wakeDelay == AutoUpdateRetry.readinessBackoffCap)
+        #expect(wakeDelay > AutoUpdateRetry.readinessDelay)
         #expect(same.started == start)
-        let loop = start.addingTimeInterval(AutoUpdateSchedule.interval)
-        let (fresh, restarted) = AutoUpdateRetry.decideReadiness(reason: .notCurrent, budget: same, now: loop)
-        #expect(fresh == .retry(after: AutoUpdateRetry.readinessDelay))
-        #expect(restarted.started == loop)
         let (_, mid) = AutoUpdateRetry.decideReadiness(reason: .notCurrent, budget: .init(), now: start)
         let (cleared, empty) = AutoUpdateRetry.decideReadiness(reason: .notNewer, budget: mid, now: start.addingTimeInterval(600))
         #expect(cleared == .none)
         #expect(empty.started == nil)
-        for reason in [AutoUpdateReason.badBuild, .inconsistentFolder, .disabled, .ok] {
+        #expect(empty.attempts == 0)
+        for reason in [AutoUpdateReason.badBuild, .inconsistentFolder, .disabled, .ok, .feedChanged] {
             let (decision, next) = AutoUpdateRetry.decideReadiness(reason: reason, budget: mid, now: start)
             #expect(decision == .none)
             #expect(next.started == nil)
+            #expect(next.attempts == 0)
         }
     }
 

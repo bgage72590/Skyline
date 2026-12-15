@@ -25,6 +25,15 @@ public enum AutoUpdateReason: String, Equatable, Sendable, Error, CaseIterable {
     case releasesDirRefused = "releases_dir_refused"
     case probeFailed = "probe_failed"
     case ok = "ok"
+    /// The feed folder changed or a download became current. This starts a check; it is not a failure.
+    case feedChanged = "feed_changed"
+}
+
+/// Stdout line the auto-updater prints. The os.Logger line is the same text without the brackets.
+public enum AutoUpdateLog {
+    public static func stdoutLine(reason: AutoUpdateReason, build: Int) -> String {
+        "[autoupdate] reason=\(reason.rawValue) build=\(build)"
+    }
 }
 
 /// Where the running share bundle may replace itself. No override: the caller passes the resolved bundle URL.
@@ -310,6 +319,35 @@ public enum AutoUpdateSchedule {
             }
         }
         return count
+    }
+
+    public enum Trigger: Equatable, Sendable {
+        case launch
+        case interval
+        case foreground
+        case readiness
+        case idleRetry
+        case feedChanged
+    }
+
+    /// A feed change is not held to `foregroundMinimum`. Wake and activate still are.
+    /// Nothing here grants install consent; the window and quiet-period gates stay in `AutoUpdateGate`.
+    public static func shouldRun(trigger: Trigger, lastCheck: Date?, now: Date, enabled: Bool) -> Bool {
+        guard enabled else { return false }
+        switch trigger {
+        case .foreground:
+            return shouldCheckOnForeground(lastCheck: lastCheck, now: now, enabled: true)
+        case .launch, .interval, .readiness, .idleRetry, .feedChanged:
+            return true
+        }
+    }
+
+    /// Automatic triggers never count as the user clicking Update.
+    public static func grantsInstallConsent(_ trigger: Trigger) -> Bool {
+        switch trigger {
+        case .launch, .interval, .foreground, .readiness, .idleRetry, .feedChanged:
+            return false
+        }
     }
 }
 
@@ -600,7 +638,7 @@ public enum ManualUpdateCopy {
         case .windowVisible, .dropdownOpen, .quietPeriod:
             return "Close Skyline's windows and try again in a couple of minutes, or use Install Skyline.command from the releases folder."
         case .destNotAllowed, .notShareIdentity, .notApp, .symlink, .parentNotWritable, .translocated,
-             .readOnly, .releasesDirRefused, .ok:
+             .readOnly, .releasesDirRefused, .ok, .feedChanged:
             return couldNotVerify
         }
     }
@@ -608,14 +646,19 @@ public enum ManualUpdateCopy {
 
 /// In-memory retries. Nothing here is written to disk.
 /// `decide` is the quiet-period cap (resets on the local day).
-/// `decideReadiness` is the short backoff while the feed is not downloaded yet.
+/// `decideReadiness` keeps backing off while the feed is not downloaded yet.
+/// It does not stop at 30 minutes: a wake often needs longer than that for iCloud,
+/// and the feed watcher is what makes the completion prompt. This series is the
+/// safety net when that signal is missed. A result other than `.notCurrent` ends it.
 public enum AutoUpdateRetry {
     public static let delay: TimeInterval = 5 * 60
     public static let dailyCap = 12
-    /// Spacing for a feed that is not ubiquitous-current yet. Independent of `delay`.
+    /// Spacing while the episode is still inside `readinessFastWindow`. Independent of `delay`.
     public static let readinessDelay: TimeInterval = 5 * 60
-    /// Stop scheduling once a retry would land past this long after the episode started.
-    public static let readinessLimit: TimeInterval = 30 * 60
+    /// The first half hour stays on `readinessDelay`. After that the gap grows.
+    public static let readinessFastWindow: TimeInterval = 30 * 60
+    /// Ceiling so a feed that never becomes current costs one check an hour, not a spin.
+    public static let readinessBackoffCap: TimeInterval = 60 * 60
 
     public struct Budget: Equatable, Sendable {
         public var count: Int
@@ -626,12 +669,14 @@ public enum AutoUpdateRetry {
         }
     }
 
-    /// Anchor of the current not-current episode. Kept after the limit so a wake
-    /// check does not open another short series before the 4 h loop.
+    /// Anchor of the current not-current episode, plus how many retries it has scheduled.
+    /// `started` stays put so a wake in the slow phase does not reopen the 5-minute cadence.
     public struct ReadinessBudget: Equatable, Sendable {
         public var started: Date?
-        public init(started: Date? = nil) {
+        public var attempts: Int
+        public init(started: Date? = nil, attempts: Int = 0) {
             self.started = started
+            self.attempts = attempts
         }
     }
 
@@ -650,23 +695,249 @@ public enum AutoUpdateRetry {
         return (.retry(after: delay), Budget(count: count, day: start))
     }
 
-    /// `.notCurrent` retries every `readinessDelay` until `readinessLimit`.
-    /// Any other reason ends the episode. After the limit, the next series waits
-    /// until `AutoUpdateSchedule.interval` has passed since `started`.
+    /// 5 minutes for the first half hour (attempts that land inside `readinessFastWindow`),
+    /// then 10, 20, 40, and `readinessBackoffCap`. Attempt 0 is the first retry.
+    public static func readinessBackoff(attempt: Int) -> TimeInterval {
+        let fast = Int(readinessFastWindow / readinessDelay)
+        if attempt < fast { return readinessDelay }
+        switch attempt - fast {
+        case 0: return readinessDelay * 2
+        case 1: return readinessDelay * 4
+        case 2: return readinessDelay * 8
+        default: return readinessBackoffCap
+        }
+    }
+
+    /// `.notCurrent` always schedules another try. Any other reason ends the episode.
     public static func decideReadiness(reason: AutoUpdateReason, budget: ReadinessBudget,
                                        now: Date) -> (Decision, ReadinessBudget) {
         guard reason == .notCurrent else { return (.none, ReadinessBudget()) }
-        if let started = budget.started {
-            let elapsed = now.timeIntervalSince(started)
-            if elapsed + readinessDelay > readinessLimit {
-                if elapsed >= AutoUpdateSchedule.interval {
-                    return (.retry(after: readinessDelay), ReadinessBudget(started: now))
-                }
-                return (.none, budget)
-            }
-            return (.retry(after: readinessDelay), budget)
+        let started = budget.started ?? now
+        let delay = readinessBackoff(attempt: budget.attempts)
+        return (.retry(after: delay), ReadinessBudget(started: started, attempts: budget.attempts + 1))
+    }
+}
+
+/// When a feed-folder signal should start a check. Callers pass a fresh stat of the three
+/// feed files. Zip eviction alone does not download: the version file is small, and the
+/// check requests the zip only when that version is newer. Progress ticks while a file is
+/// still not current are ignored so a long download cannot spin the checker.
+public enum FeedWatch {
+    public static let versionName = "Skyline.version"
+    public static let sidecarName = "Skyline.sha256"
+    public static let zipName = "Skyline.zip"
+    public static let fileNames = [versionName, sidecarName, zipName]
+    /// Metadata-query batching. A download's attribute chatter collapses into one stat.
+    public static let coalesce: TimeInterval = 2
+    /// A second feed-triggered check waits out a burst. The first ready transition does not,
+    /// so a download that just finished is not held for this long. The gap also keeps a
+    /// chattering file from using up the daily idle-retry cap while a window is open.
+    public static let minimumGap: TimeInterval = 60
+
+    public struct Input: Equatable, Sendable {
+        public var previous: FeedWatchSnapshot
+        public var current: FeedWatchSnapshot
+        public var seeded: Bool
+        public var pendingCheck: Bool
+        public var enabled: Bool
+        public var checkInFlight: Bool
+        public var lastFeedCheck: Date?
+        public var now: Date
+        public var retryArmed: Bool
+
+        public init(previous: FeedWatchSnapshot, current: FeedWatchSnapshot, seeded: Bool, pendingCheck: Bool,
+                    enabled: Bool, checkInFlight: Bool, lastFeedCheck: Date?, now: Date, retryArmed: Bool) {
+            self.previous = previous
+            self.current = current
+            self.seeded = seeded
+            self.pendingCheck = pendingCheck
+            self.enabled = enabled
+            self.checkInFlight = checkInFlight
+            self.lastFeedCheck = lastFeedCheck
+            self.now = now
+            self.retryArmed = retryArmed
         }
-        return (.retry(after: readinessDelay), ReadinessBudget(started: now))
+    }
+
+    public enum Kind: Equatable, Sendable {
+        /// Run the normal automatic check. Install consent stays off.
+        case check
+        /// One check is already running, or the last one was inside `minimumGap`.
+        case checkLater(at: Date)
+        /// Version or sidecar is not current. Start those downloads. Arm the slow retry only if none is armed.
+        case requestDownload(armRetry: Bool)
+        case ignore
+    }
+
+    public struct Decision: Equatable, Sendable {
+        public var kind: Kind
+        public var snapshot: FeedWatchSnapshot
+        public var seeded: Bool
+        public var pendingCheck: Bool
+
+        public init(kind: Kind, snapshot: FeedWatchSnapshot, seeded: Bool, pendingCheck: Bool) {
+            self.kind = kind
+            self.snapshot = snapshot
+            self.seeded = seeded
+            self.pendingCheck = pendingCheck
+        }
+    }
+
+    /// Real names plus the dataless iCloud placeholders (`.Skyline.zip.icloud`).
+    public static func monitoredNames() -> [String] {
+        fileNames.flatMap { [$0, ".\($0).icloud"] }
+    }
+
+    public static func isFeedEventName(_ name: String) -> Bool {
+        if fileNames.contains(name) { return true }
+        let suffix = ".icloud"
+        guard name.hasPrefix("."), name.hasSuffix(suffix), name.count > suffix.count + 1 else { return false }
+        let inner = String(name.dropFirst().dropLast(suffix.count))
+        return fileNames.contains(inner)
+    }
+
+    public static func decide(_ input: Input) -> Decision {
+        let current = input.current
+        guard input.enabled else {
+            return Decision(kind: .ignore, snapshot: current, seeded: input.seeded, pendingCheck: false)
+        }
+        if !input.seeded {
+            let kind: Kind = metadataIncomplete(current)
+                ? .requestDownload(armRetry: !input.retryArmed) : .ignore
+            return Decision(kind: kind, snapshot: current, seeded: true, pendingCheck: false)
+        }
+        if input.pendingCheck {
+            return finishPending(input, snapshot: current)
+        }
+        switch change(from: input.previous, to: current) {
+        case .none:
+            return Decision(kind: .ignore, snapshot: current, seeded: true, pendingCheck: false)
+        case .needsDownload:
+            return Decision(kind: .requestDownload(armRetry: !input.retryArmed), snapshot: current,
+                            seeded: true, pendingCheck: false)
+        case .shouldCheck:
+            if input.checkInFlight || withinGap(input) {
+                return Decision(kind: .checkLater(at: laterDate(input)), snapshot: current,
+                                seeded: true, pendingCheck: true)
+            }
+            return Decision(kind: .check, snapshot: current, seeded: true, pendingCheck: false)
+        }
+    }
+
+    private enum Change {
+        case none
+        case needsDownload
+        case shouldCheck
+    }
+
+    /// Version and sidecar must be readable before a decision. A missing file counts.
+    private static func metadataIncomplete(_ snapshot: FeedWatchSnapshot) -> Bool {
+        for name in [versionName, sidecarName] {
+            if snapshot.file(name)?.ready != true { return true }
+        }
+        return false
+    }
+
+    private static func change(from previous: FeedWatchSnapshot, to current: FeedWatchSnapshot) -> Change {
+        var needsMetadata = false
+        for name in fileNames {
+            let old = previous.file(name)
+            let new = current.file(name)
+            let wasReady = old?.ready == true
+            let nowReady = new?.ready == true
+            if !wasReady && nowReady { return .shouldCheck }
+            if wasReady && nowReady && contentChanged(old, new) { return .shouldCheck }
+            // The zip is fetched by the check once the version is newer. Evicting it is not a download.
+            if name == zipName { continue }
+            if let new, new.exists, !nowReady, newlyNotReady(old, new) {
+                needsMetadata = true
+            }
+        }
+        return needsMetadata ? .needsDownload : .none
+    }
+
+    private static func newlyNotReady(_ old: FeedFileState?, _ new: FeedFileState) -> Bool {
+        guard let old, old.exists else { return true }
+        if old.ready { return true }
+        return old.downloadStatus != new.downloadStatus
+    }
+
+    private static func contentChanged(_ old: FeedFileState?, _ new: FeedFileState?) -> Bool {
+        guard let old, let new else { return false }
+        if old.size != new.size { return true }
+        return old.contentModifiedAt != new.contentModifiedAt
+    }
+
+    private static func withinGap(_ input: Input) -> Bool {
+        guard let last = input.lastFeedCheck else { return false }
+        return input.now.timeIntervalSince(last) < minimumGap
+    }
+
+    private static func laterDate(_ input: Input) -> Date {
+        if input.checkInFlight {
+            return input.now.addingTimeInterval(minimumGap)
+        }
+        let last = input.lastFeedCheck ?? input.now
+        return last.addingTimeInterval(minimumGap)
+    }
+
+    private static func finishPending(_ input: Input, snapshot: FeedWatchSnapshot) -> Decision {
+        if input.checkInFlight {
+            return Decision(kind: .checkLater(at: input.now.addingTimeInterval(minimumGap)),
+                            snapshot: snapshot, seeded: true, pendingCheck: true)
+        }
+        if withinGap(input) {
+            return Decision(kind: .checkLater(at: laterDate(input)), snapshot: snapshot,
+                            seeded: true, pendingCheck: true)
+        }
+        if snapshot.files.contains(where: \.ready) {
+            return Decision(kind: .check, snapshot: snapshot, seeded: true, pendingCheck: false)
+        }
+        if metadataIncomplete(snapshot) {
+            return Decision(kind: .requestDownload(armRetry: !input.retryArmed), snapshot: snapshot,
+                            seeded: true, pendingCheck: false)
+        }
+        return Decision(kind: .ignore, snapshot: snapshot, seeded: true, pendingCheck: false)
+    }
+}
+
+public struct FeedFileState: Equatable, Sendable {
+    public var name: String
+    public var exists: Bool
+    public var isRegularFile: Bool
+    public var size: Int64
+    public var isUbiquitous: Bool
+    public var downloadStatus: String?
+    /// Compared only after the file is already current, so a same-size version bump still checks.
+    public var contentModifiedAt: Date?
+
+    public init(name: String, exists: Bool, isRegularFile: Bool, size: Int64, isUbiquitous: Bool,
+                downloadStatus: String?, contentModifiedAt: Date?) {
+        self.name = name
+        self.exists = exists
+        self.isRegularFile = isRegularFile
+        self.size = size
+        self.isUbiquitous = isUbiquitous
+        self.downloadStatus = downloadStatus
+        self.contentModifiedAt = contentModifiedAt
+    }
+
+    public var ready: Bool {
+        ReleaseFileReadiness.isReady(UbiquitousSnapshot(
+            exists: exists, isRegularFile: isRegularFile, size: size,
+            isUbiquitous: isUbiquitous, downloadStatus: downloadStatus))
+    }
+}
+
+public struct FeedWatchSnapshot: Equatable, Sendable {
+    public var files: [FeedFileState]
+
+    public init(files: [FeedFileState] = []) {
+        self.files = files
+    }
+
+    public func file(_ name: String) -> FeedFileState? {
+        files.first { $0.name == name }
     }
 }
 
