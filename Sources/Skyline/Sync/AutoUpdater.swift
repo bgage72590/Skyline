@@ -84,6 +84,15 @@ enum AutoUpdater {
     private static var feedFollowUp: Task<Void, Never>?
     private static var feedCheckQueued = false
     private static var feeding = false
+    /// True from the start of a manual check until its dialog is done. Feed signals update the
+    /// snapshot but do not install underneath the prompt.
+    private static var manualSession = false
+    private static var downloads: [String: Task<Void, Never>] = [:]
+    private static var downloadTokens: [String: UUID] = [:]
+    /// Held while a not-current retry is armed or a feed download is in flight, so App Nap
+    /// cannot freeze the sleeper. Automatic installs run only with no window visible, which is
+    /// when App Nap suspends a menu-bar app's timers.
+    private static var updateActivity: NSObjectProtocol?
 
     static func attach(_ store: WeatherStore) { self.store = store }
 
@@ -152,7 +161,7 @@ enum AutoUpdater {
     /// Quiet-period retries, not-current feed retries, and feed-change signals call this same
     /// function. They do not skip a gate, and none of them grants install consent.
     static func runAutomatic() async {
-        guard !checking else { return }
+        guard !checking, !manualSession else { return }
         checking = true
         defer {
             checking = false
@@ -201,11 +210,40 @@ enum AutoUpdater {
     }
 
     static func prepareManual() async -> UpdatePrep {
+        manualSession = true
+        feedPendingCheck = false
+        feedFollowUp?.cancel()
+        feedFollowUp = nil
+        // Drop the sleeper for the duration of the dialog. `noteManualEnded` arms it again
+        // when the feed is still not downloaded. Resetting the budget here used to end the
+        // episode, so a Check for Updates click left no retry until the 4-hour loop.
         cancelPendingRetry()
-        readinessBudget = .init()
         ReleaseFeedIO.clearStaleMarker()
         guard destination(logFailure: true) != nil else { return .refused(.destNotAllowed) }
-        return await prepare(wait: true)
+        while checking {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        checking = true
+        defer { checking = false }
+        return await prepare(wait: true, manual: true)
+    }
+
+    /// Called when the manual dialog is finished, including Cancel. `.notCurrent` rearms the
+    /// sleeper that `prepareManual` cancelled. A not-newer result ends the episode.
+    static func noteManualEnded(rearmNotCurrent: Bool) {
+        manualSession = false
+        if UpdateActivity.shared.phase != .installing {
+            UpdateActivity.shared.phase = .idle
+        }
+        // Cancel a sleeper that fired while the dialog had the main thread. Then arm a fresh
+        // one only when the zip is still not downloaded.
+        cancelPendingRetry()
+        if rearmNotCurrent {
+            scheduleReadinessRetry(.notCurrent)
+        } else {
+            readinessBudget = .init()
+            refreshUpdateActivity()
+        }
     }
 
     /// After the user clicks Update. Window, dropdown, and the quiet period are consent.
@@ -250,20 +288,36 @@ enum AutoUpdater {
         armRetry(after: after)
     }
 
-    /// The sleeper clears `retryTask` before running so this check can cancel a different pending retry.
+    /// The sleeper stays armed across the whole delay. `runAutomatic` clears it when the check
+    /// actually starts, so a cancelled sleeper cannot nil a newer one.
     private static func armRetry(after: TimeInterval) {
         retryTask?.cancel()
         retryTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(after))
-            if Task.isCancelled { return }
-            retryTask = nil
+            guard !Task.isCancelled else { return }
             await runAutomatic()
         }
+        refreshUpdateActivity()
     }
 
     private static func cancelPendingRetry() {
         retryTask?.cancel()
         retryTask = nil
+        refreshUpdateActivity()
+    }
+
+    private static func refreshUpdateActivity() {
+        let needed = retryTask != nil || !downloads.isEmpty
+        if needed {
+            if updateActivity == nil {
+                updateActivity = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiatedAllowingIdleSystemSleep],
+                    reason: "Skyline is downloading an update")
+            }
+        } else if let updateActivity {
+            ProcessInfo.processInfo.endActivity(updateActivity)
+            self.updateActivity = nil
+        }
     }
 
     private static func removeStaleStages() {
@@ -325,17 +379,16 @@ enum AutoUpdater {
         }
     }
 
-    /// Wake starts the small feed files downloading and restarts the metadata query, which
-    /// otherwise stays quiet across sleep. A version that is not current yet arms the backoff
-    /// even when the 30-minute foreground gap suppresses a full check. The zip stays put until
-    /// a check sees a newer version. Completion of the download is the feed signal, not this wake.
+    /// Wake restarts the metadata query and asks iCloud for every feed file a newer build still
+    /// needs, including a dataless zip. The 30-minute foreground gap still suppresses a full
+    /// check. The not-current sleeper covers that gap. The download finishing starts the check.
     private static func noteWake() {
         if feedSignals == nil { startFeedWatch() }
-        kickVersionAndSidecarIfNeeded()
+        let request = requestDownloadsForCurrentFeed(manual: false)
         feedSignals?.restartQuery()
         let now = Date()
         let foreground = AutoUpdateSchedule.shouldCheckOnForeground(lastCheck: lastCheck, now: now, enabled: isEnabled)
-        if !foreground, versionOrSidecarMissing(), retryTask == nil, isEnabled {
+        if !foreground, !request.isEmpty, retryTask == nil, isEnabled {
             scheduleReadinessRetry(.notCurrent)
         }
         guard foreground else { return }
@@ -357,42 +410,73 @@ enum AutoUpdater {
         if title == "Settings" || title == "Preferences" { store?.noteUpdateInteraction() }
     }
 
-    private static func prepare(wait: Bool) async -> UpdatePrep {
-        guard let feed = releasesFolder(logFailure: true) else { return .refused(.releasesDirRefused) }
-        let timeout = wait ? AutoUpdateSchedule.downloadTimeout : 0
+    private static func prepare(wait: Bool, manual: Bool = false) async -> UpdatePrep {
+        guard let folder = releasesFolder(logFailure: true) else { return .refused(.releasesDirRefused) }
+        let timeout = wait
+            ? (manual ? AutoUpdateSchedule.manualDownloadTimeout : AutoUpdateSchedule.downloadTimeout)
+            : 0
         let running = Updater.installedBuild
         let home = FileManager.default.homeDirectoryForCurrentUser
         let identity = SkylineIdentity.bundleID
-        return await Task.detached(priority: .utility) {
-            let versionURL = feed.appendingPathComponent("Skyline.version")
-            let shaURL = feed.appendingPathComponent("Skyline.sha256")
-            let zip = feed.appendingPathComponent("Skyline.zip")
-            ReleaseFeedIO.kick(versionURL)
-            ReleaseFeedIO.kick(shaURL)
-            guard await ReleaseFeedIO.waitReady(versionURL, timeout: timeout),
-                  await ReleaseFeedIO.waitReady(shaURL, timeout: timeout) else {
-                return .refused(.notCurrent)
+        let versionURL = folder.appendingPathComponent(FeedWatch.versionName)
+        let shaURL = folder.appendingPathComponent(FeedWatch.sidecarName)
+        let zipURL = folder.appendingPathComponent(FeedWatch.zipName)
+
+        func currentRequest() -> FeedDownload.Request {
+            let versionReady = ReleaseFeedIO.isReady(versionURL)
+            return FeedDownload.request(.init(
+                versionReady: versionReady,
+                version: versionReady ? ReleaseFeedIO.readInt(versionURL) : nil,
+                sidecarReady: ReleaseFeedIO.isReady(shaURL),
+                zipReady: ReleaseFeedIO.isReady(zipURL),
+                running: running,
+                badBuild: ReleaseFeedIO.readBadBuild(home: home, identity: identity)))
+        }
+
+        var request = currentRequest()
+        startDownloads(request, folder: folder, manual: manual)
+        if wait, request.versionFile || request.sidecar {
+            _ = await waitUntilReady(request.fileNames.map { folder.appendingPathComponent($0) }, timeout: timeout)
+        }
+        request = currentRequest()
+        if request.feedVersion == nil, !ReleaseFeedIO.isReady(versionURL) {
+            return .refused(.notCurrent)
+        }
+        guard let version = request.feedVersion else { return .refused(.inconsistentFolder) }
+        let bad = ReleaseFeedIO.readBadBuild(home: home, identity: identity)
+        // A readable version that is not newer is not_newer even when the zip is still dataless.
+        // UpdateDecision would otherwise report not_current while the sidecar is downloading.
+        if version <= running { return .current(running) }
+        if let bad, version <= bad { return .refused(.badBuild) }
+        if !request.isEmpty {
+            startDownloads(request, folder: folder, manual: manual)
+            if wait {
+                _ = await waitUntilReady(request.fileNames.map { folder.appendingPathComponent($0) }, timeout: timeout)
             }
-            guard let version = ReleaseFeedIO.readInt(versionURL) else { return .refused(.inconsistentFolder) }
-            let bad = ReleaseFeedIO.readBadBuild(home: home, identity: identity)
-            let versionReady = ReleaseFileReadiness.isReady(ReleaseFeedIO.snapshot(versionURL))
-            let sidecarReady = ReleaseFileReadiness.isReady(ReleaseFeedIO.snapshot(shaURL))
-            if version <= running {
-                return UpdateDecision.decide(.init(
-                    versionReady: versionReady, sidecarReady: sidecarReady, zipReady: false,
-                    version: version, running: running, badBuild: bad, sidecarSHA: nil, zipSHA: nil))
-                    .asPrep(zip: zip)
-            }
-            if let bad, version <= bad { return .refused(.badBuild) }
-            ReleaseFeedIO.kick(zip)
-            let zipReady = await ReleaseFeedIO.waitReady(zip, timeout: timeout)
-            let sidecar = ReleaseFeedIO.readSHA(shaURL)
-            let zipSHA = zipReady ? ReleaseFeedIO.sha256(zip) : nil
-            return UpdateDecision.decide(.init(
-                versionReady: versionReady, sidecarReady: sidecarReady, zipReady: zipReady,
-                version: version, running: running, badBuild: bad, sidecarSHA: sidecar, zipSHA: zipSHA))
-                .asPrep(zip: zip)
-        }.value
+            request = currentRequest()
+        }
+        guard request.isEmpty, ReleaseFeedIO.isReady(shaURL), ReleaseFeedIO.isReady(zipURL) else {
+            return .refused(.notCurrent)
+        }
+        let sidecar = ReleaseFeedIO.readSHA(shaURL)
+        let zipSHA = await Task.detached(priority: .utility) { ReleaseFeedIO.sha256(zipURL) }.value
+        return UpdateDecision.decide(.init(
+            versionReady: true, sidecarReady: true, zipReady: true,
+            version: version, running: running, badBuild: bad, sidecarSHA: sidecar, zipSHA: zipSHA))
+            .asPrep(zip: zipURL)
+    }
+
+    private static func waitUntilReady(_ urls: [URL], timeout: TimeInterval) async -> Bool {
+        if urls.isEmpty { return true }
+        if timeout <= 0 { return urls.allSatisfy { ReleaseFeedIO.isReady($0) } }
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if urls.allSatisfy({ ReleaseFeedIO.isReady($0) }) { return true }
+            let slice = min(0.5, deadline.timeIntervalSinceNow)
+            if slice <= 0 { break }
+            try? await Task.sleep(for: .seconds(slice))
+        }
+        return urls.allSatisfy { ReleaseFeedIO.isReady($0) }
     }
 
     @discardableResult
@@ -581,6 +665,11 @@ enum AutoUpdater {
         if feeding { return }
         feeding = true
         defer { feeding = false }
+        if manualSession {
+            feedSnapshot = currentFeedSnapshot()
+            feedSeeded = true
+            return
+        }
         let decision = FeedWatch.decide(.init(
             previous: feedSnapshot,
             current: currentFeedSnapshot(),
@@ -598,16 +687,19 @@ enum AutoUpdater {
         case .ignore:
             break
         case .requestDownload(let armRetry):
-            kickVersionAndSidecarIfNeeded()
             if armRetry, launchCheckDone { scheduleReadinessRetry(.notCurrent) }
         case .check:
             beginFeedCheck()
         case .checkLater(let at):
             armFeedFollowUp(at: at)
         }
+        if isEnabled {
+            requestDownloadsForCurrentFeed(manual: false)
+        }
     }
 
     private static func beginFeedCheck() {
+        guard !manualSession else { return }
         let now = Date()
         guard AutoUpdateSchedule.shouldRun(trigger: .feedChanged, lastCheck: lastCheck, now: now, enabled: isEnabled) else {
             return
@@ -624,6 +716,10 @@ enum AutoUpdater {
         feedFollowUp = nil
         logTrigger(.feedChanged, build: Updater.installedBuild)
         Task { @MainActor in
+            if manualSession {
+                feedCheckQueued = false
+                return
+            }
             if checking {
                 feedPendingCheck = true
                 feedCheckQueued = false
@@ -647,20 +743,67 @@ enum AutoUpdater {
         }
     }
 
-    private static func kickVersionAndSidecarIfNeeded() {
-        guard let folder = watchedFolder else { return }
-        for name in [FeedWatch.versionName, FeedWatch.sidecarName] {
-            let url = folder.appendingPathComponent(name)
-            if !ReleaseFeedIO.isReady(url) { ReleaseFeedIO.kick(url) }
-        }
+    @discardableResult
+    private static func requestDownloadsForCurrentFeed(manual: Bool) -> FeedDownload.Request {
+        guard let folder = watchedFolder ?? releasesFolder(logFailure: false) else { return FeedDownload.Request() }
+        let request = feedRequest(folder: folder)
+        startDownloads(request, folder: folder, manual: manual)
+        return request
     }
 
-    private static func versionOrSidecarMissing() -> Bool {
-        guard let folder = watchedFolder else { return false }
-        for name in [FeedWatch.versionName, FeedWatch.sidecarName] {
-            if !ReleaseFeedIO.isReady(folder.appendingPathComponent(name)) { return true }
+    private static func feedRequest(folder: URL) -> FeedDownload.Request {
+        let versionURL = folder.appendingPathComponent(FeedWatch.versionName)
+        let versionReady = ReleaseFeedIO.isReady(versionURL)
+        return FeedDownload.request(.init(
+            versionReady: versionReady,
+            version: versionReady ? ReleaseFeedIO.readInt(versionURL) : nil,
+            sidecarReady: ReleaseFeedIO.isReady(folder.appendingPathComponent(FeedWatch.sidecarName)),
+            zipReady: ReleaseFeedIO.isReady(folder.appendingPathComponent(FeedWatch.zipName)),
+            running: Updater.installedBuild,
+            badBuild: ReleaseFeedIO.readBadBuild()))
+    }
+
+    /// Starts a coordinated read for each missing file. A second call while that read is in
+    /// flight does not log again and does not open a second claim. The zip is in `request`
+    /// only when the version is newer, so a current install never fetches it.
+    private static func startDownloads(_ request: FeedDownload.Request, folder: URL, manual: Bool) {
+        guard !request.isEmpty else { return }
+        let payload = request.feedVersion != nil && (request.zip || request.sidecar)
+        var startedPayload = false
+        let priority: TaskPriority = manual ? .userInitiated : .utility
+        for name in request.fileNames {
+            if downloads[name] != nil { continue }
+            let url = folder.appendingPathComponent(name)
+            let token = UUID()
+            downloadTokens[name] = token
+            let task = Task.detached(priority: priority) {
+                ReleaseFeedIO.materialize(url)
+            }
+            downloads[name] = task
+            if payload, name == FeedWatch.zipName || name == FeedWatch.sidecarName {
+                startedPayload = true
+            }
+            let fileName = name
+            Task { @MainActor in
+                await task.value
+                guard downloadTokens[fileName] == token else { return }
+                downloadTokens[fileName] = nil
+                downloads[fileName] = nil
+                refreshUpdateActivity()
+                if ReleaseFeedIO.isReady(url) {
+                    noteFeedActivity()
+                }
+            }
         }
-        return false
+        if startedPayload, let version = request.feedVersion {
+            logTrigger(.downloadRequested, build: version)
+            if manual {
+                UpdateActivity.shared.phase = .downloading(version)
+            }
+        } else if manual, let version = request.feedVersion, request.zip || request.sidecar {
+            UpdateActivity.shared.phase = .downloading(version)
+        }
+        refreshUpdateActivity()
     }
 
     private static func currentFeedSnapshot() -> FeedWatchSnapshot {
@@ -701,6 +844,27 @@ private extension UpdateDecision.Outcome {
 enum ReleaseFeedIO {
     static func kick(_ url: URL) {
         try? FileManager.default.startDownloadingUbiquitousItem(at: url)
+    }
+
+    /// `startDownloadingUbiquitousItem` did not fetch a dataless Skyline.zip on its own.
+    /// A coordinated read does: file coordination downloads a ubiquitous item before the
+    /// accessor runs, which is the same force a shell `shasum` applies. The accessor reads
+    /// one byte so a provider that waits for a real open still starts.
+    static func materialize(_ url: URL) {
+        kick(url)
+        let coordinator = NSFileCoordinator()
+        var coordinationError: NSError?
+        // No reading options: a coordinated read downloads a dataless ubiquitous item before
+        // the accessor. `.withoutChanges` skips that download.
+        coordinator.coordinate(
+            readingItemAt: url, options: NSFileCoordinator.ReadingOptions(), error: &coordinationError
+        ) { readURL in
+            if let handle = try? FileHandle(forReadingFrom: readURL) {
+                _ = try? handle.read(upToCount: 1)
+                try? handle.close()
+            }
+        }
+        _ = coordinationError
     }
 
     static func snapshot(_ url: URL) -> UbiquitousSnapshot {

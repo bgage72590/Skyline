@@ -139,7 +139,7 @@ struct AutoUpdateD2Tests {
         #expect(cleared == .none)
         #expect(empty.started == nil)
         #expect(empty.attempts == 0)
-        for reason in [AutoUpdateReason.badBuild, .inconsistentFolder, .disabled, .ok, .feedChanged] {
+        for reason in [AutoUpdateReason.badBuild, .inconsistentFolder, .disabled, .ok, .feedChanged, .downloadRequested] {
             let (decision, next) = AutoUpdateRetry.decideReadiness(reason: reason, budget: mid, now: start)
             #expect(decision == .none)
             #expect(next.started == nil)
