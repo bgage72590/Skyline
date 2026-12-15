@@ -57,16 +57,20 @@ struct OnDeviceForecastAssistant: ForecastAssistantProvider {
         guard availability().isAvailable else {
             return finish(ForecastAssistantCopy.failure(.unavailable), grounded: false, onSnapshot: onSnapshot)
         }
+        // Facts are computed here. The model only phrases the draft, and a stiff or ungrounded
+        // reply is replaced by the draft's own sentence.
+        let draft = ForecastAnswers.draft(question: question.text, snapshot: question.snapshot)
         let log = GroundingLog()
         let snapshot = question.snapshot
         let tools: [any Tool] = [
             HourlyWindowTool(snapshot: snapshot, log: log),
             DailySummaryTool(snapshot: snapshot, log: log),
             RainTimingTool(snapshot: snapshot, log: log),
-            ConfidenceTool(snapshot: snapshot, log: log)
+            ConfidenceTool(snapshot: snapshot, log: log),
+            OvernightLowTool(snapshot: snapshot, log: log)
         ]
         let instructionText = question.context.instructions
-        let promptText = question.context.prompt
+        let promptText = question.context.prompt + "\nTool result:\n" + draft.toolText
         let session = LanguageModelSession(tools: tools, instructions: Instructions {
             "\(instructionText)"
         })
@@ -81,15 +85,13 @@ struct OnDeviceForecastAssistant: ForecastAssistantProvider {
         } catch is CancellationError {
             return ForecastAssistantTurn(text: "", grounded: false, snapshots: [])
         } catch {
+            if draft.canAnswer {
+                return finish(draft.spoken, grounded: true, onSnapshot: onSnapshot)
+            }
             return finish(ForecastAssistantCopy.failure(Self.classify(error)), grounded: false, onSnapshot: onSnapshot)
         }
-        let toolText = log.text
-        let location = snapshot.report.location.name
-        let trimmed = latest.trimmingCharacters(in: .whitespacesAndNewlines)
-        if toolText.isEmpty || trimmed.isEmpty || !ForecastAnswerGuard.measuresAreInToolText(answer: trimmed, toolText: toolText) {
-            return finish(ForecastAssistantCopy.ungrounded(location: location), grounded: false, onSnapshot: onSnapshot)
-        }
-        return finish(trimmed, grounded: true, onSnapshot: onSnapshot)
+        let turn = ForecastAnswerComposer.resolve(modelText: latest, draft: draft)
+        return finish(turn.text, grounded: turn.grounded, onSnapshot: onSnapshot)
     }
 
     private func finish(_ text: String, grounded: Bool, onSnapshot: @escaping @Sendable (String) -> Void) -> ForecastAssistantTurn {
@@ -225,6 +227,30 @@ private struct ConfidenceTool: Tool {
     func call(arguments: Arguments) async throws -> String {
         let result = ForecastGrounding.call(
             tool: .confidence,
+            arguments: ForecastToolArguments(dayOffset: arguments.dayOffset),
+            snapshot: snapshot
+        )
+        log.append(result.text)
+        return result.text
+    }
+}
+
+@available(macOS 26.0, *)
+private struct OvernightLowTool: Tool {
+    let snapshot: ForecastGroundingSnapshot
+    let log: GroundingLog
+    let name = "overnightLow"
+    var description: String { ForecastToolCatalog.description(for: .overnightLow) }
+
+    @Generable
+    struct Arguments {
+        @Guide(description: "Days after today. 0 is tonight.")
+        let dayOffset: Int
+    }
+
+    func call(arguments: Arguments) async throws -> String {
+        let result = ForecastGrounding.call(
+            tool: .overnightLow,
             arguments: ForecastToolArguments(dayOffset: arguments.dayOffset),
             snapshot: snapshot
         )

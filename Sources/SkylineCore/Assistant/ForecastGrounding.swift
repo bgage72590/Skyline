@@ -6,6 +6,7 @@ public enum ForecastToolName: String, Sendable, Equatable, CaseIterable {
     case dailySummary
     case rainTiming
     case confidence
+    case overnightLow
 }
 
 /// Arguments every provider passes into the grounding tools. Out-of-range hours are clamped.
@@ -90,6 +91,8 @@ public enum ForecastToolCatalog {
             "When the blended forecast expects rain in a short window."
         case .confidence:
             "How much the models disagree, and how accurate Skyline has been here."
+        case .overnightLow:
+            "The overnight low and the hour it is reached."
         }
     }
 }
@@ -112,6 +115,7 @@ public enum ForecastGrounding {
         case .dailySummary: return dailySummary(arguments, snapshot)
         case .rainTiming: return rainTiming(arguments, snapshot)
         case .confidence: return confidence(arguments, snapshot)
+        case .overnightLow: return overnightLow(arguments, snapshot)
         }
     }
 
@@ -202,6 +206,22 @@ public enum ForecastGrounding {
         return pack(ForecastToolName.confidence.rawValue, lines, canAnswer: true)
     }
 
+    /// Coldest air temperature from this evening (6 PM) through 8 AM. That is the overnight low,
+    /// which is later than the evening jacket window.
+    public static func overnightLow(_ arguments: ForecastToolArguments,
+                                    _ snapshot: ForecastGroundingSnapshot) -> GroundingResult {
+        guard overnightWindow(arguments.dayOffset, snapshot) != nil else {
+            return insufficient(ForecastToolName.overnightLow.rawValue, "No overnight low that far out.")
+        }
+        guard let low = overnightMinimum(arguments.dayOffset, snapshot) else {
+            return insufficient(ForecastToolName.overnightLow.rawValue, "No overnight hours in this forecast.")
+        }
+        let units = snapshot.units
+        let tz = snapshot.report.timeZone
+        let line = "Overnight low \(units.temperatureString(low.temperature, withUnit: true)) at \(ForecastClock.hour(low.time, tz))."
+        return pack(ForecastToolName.overnightLow.rawValue, lead(snapshot) + [line], canAnswer: true)
+    }
+
     // MARK: Formatting
 
     static func hourLine(_ hour: HourlyForecast, _ snapshot: ForecastGroundingSnapshot) -> String {
@@ -222,39 +242,81 @@ public enum ForecastGrounding {
         return line
     }
 
+    struct JacketPick {
+        var feelsC: Double
+        var time: Date
+        var windKmh: Double
+        var under: Bool
+        var strong: Bool
+        var usedAir: Bool
+        var threshold: Double
+    }
+
+    static func jacketPick(_ hours: [HourlyForecast], _ snapshot: ForecastGroundingSnapshot) -> JacketPick? {
+        let units = snapshot.units
+        let feels = hours.map { ($0.time, $0.apparentTemperature ?? $0.temperature) }
+        guard let coolest = feels.min(by: { $0.1 < $1.1 }) else { return nil }
+        let threshold = units.temperature == .fahrenheit ? ForecastJacketRules.feelsFahrenheit : ForecastJacketRules.feelsCelsius
+        let wind = hours.compactMap(\.windSpeed).max() ?? 0
+        return JacketPick(
+            feelsC: coolest.1,
+            time: coolest.0,
+            windKmh: wind,
+            under: units.temperature(coolest.1) < threshold,
+            strong: wind >= ForecastJacketRules.strongWindKmh,
+            usedAir: hours.contains { $0.apparentTemperature == nil },
+            threshold: threshold
+        )
+    }
+
     static func jacketLine(_ hours: [HourlyForecast], _ snapshot: ForecastGroundingSnapshot) -> String {
         let units = snapshot.units
         let tz = snapshot.report.timeZone
-        let feels = hours.map { ($0.time, $0.apparentTemperature ?? $0.temperature) }
-        guard let coolest = feels.min(by: { $0.1 < $1.1 }) else { return "Jacket: no hours." }
-        let threshold = units.temperature == .fahrenheit ? ForecastJacketRules.feelsFahrenheit : ForecastJacketRules.feelsCelsius
-        let under = units.temperature(coolest.1) < threshold
-        let usedAir = hours.contains { $0.apparentTemperature == nil }
-        let wind = hours.compactMap(\.windSpeed).max() ?? 0
-        let strong = wind >= ForecastJacketRules.strongWindKmh
-        let note = usedAir ? " (no feels-like for some hours; the air temperature was used)" : ""
-        return "Coolest feels-like \(units.temperatureString(coolest.1, withUnit: true)) at \(ForecastClock.hour(coolest.0, tz))\(note). Under \(Int(threshold))°: \(under ? "yes" : "no"). Max wind \(units.speedString(wind)). At or above \(units.speedString(ForecastJacketRules.strongWindKmh)): \(strong ? "yes" : "no")."
+        guard let pick = jacketPick(hours, snapshot) else { return "Jacket: no hours." }
+        let note = pick.usedAir ? " (no feels-like for some hours; the air temperature was used)" : ""
+        return "Coolest feels-like \(units.temperatureString(pick.feelsC, withUnit: true)) at \(ForecastClock.hour(pick.time, tz))\(note). Under \(Int(pick.threshold))°: \(pick.under ? "yes" : "no"). Max wind \(units.speedString(pick.windKmh)). At or above \(units.speedString(ForecastJacketRules.strongWindKmh)): \(pick.strong ? "yes" : "no")."
     }
 
-    static func rainLine(_ hours: [HourlyForecast], _ snapshot: ForecastGroundingSnapshot) -> String {
-        let tz = snapshot.report.timeZone
+    enum RainPick {
+        case unreported
+        case dry(pop: Int, time: Date)
+        case one(pop: Int, time: Date)
+        case span(start: Date, end: Date, pop: Int, peak: Date)
+    }
+
+    static func rainPick(_ hours: [HourlyForecast]) -> RainPick {
         let rainy = hours.filter(isRainy)
         if rainy.isEmpty {
             guard let peak = hours.max(by: { ($0.precipitationProbability ?? -1) < ($1.precipitationProbability ?? -1) }),
-                  let pop = peak.precipitationProbability else {
-                return "Rain: no rain chance was reported in this window."
-            }
-            return "Rain: no. Highest chance \(Int(pop.rounded()))% at \(ForecastClock.hour(peak.time, tz))."
+                  let pop = peak.precipitationProbability else { return .unreported }
+            return .dry(pop: Int(pop.rounded()), time: peak.time)
         }
         if rainy.count == 1, let only = rainy.first {
-            let pop = Int((only.precipitationProbability ?? 0).rounded())
-            return "Rain: yes at \(ForecastClock.hour(only.time, tz)) (\(pop)%)."
+            return .one(pop: Int((only.precipitationProbability ?? 0).rounded()), time: only.time)
         }
         let first = rainy[0]
         let last = rainy[rainy.count - 1]
         let peak = rainy.max { ($0.precipitationProbability ?? -1) < ($1.precipitationProbability ?? -1) } ?? first
-        let pop = Int((peak.precipitationProbability ?? 0).rounded())
-        return "Rain: yes from \(ForecastClock.hour(first.time, tz)) to \(ForecastClock.hour(last.time, tz)). Peak \(pop)% at \(ForecastClock.hour(peak.time, tz))."
+        return .span(
+            start: first.time,
+            end: last.time,
+            pop: Int((peak.precipitationProbability ?? 0).rounded()),
+            peak: peak.time
+        )
+    }
+
+    static func rainLine(_ hours: [HourlyForecast], _ snapshot: ForecastGroundingSnapshot) -> String {
+        let tz = snapshot.report.timeZone
+        switch rainPick(hours) {
+        case .unreported:
+            return "Rain: no rain chance was reported in this window."
+        case .dry(let pop, let time):
+            return "Rain: no. Highest chance \(pop)% at \(ForecastClock.hour(time, tz))."
+        case .one(let pop, let time):
+            return "Rain: yes at \(ForecastClock.hour(time, tz)) (\(pop)%)."
+        case .span(let start, let end, let pop, let peak):
+            return "Rain: yes from \(ForecastClock.hour(start, tz)) to \(ForecastClock.hour(end, tz)). Peak \(pop)% at \(ForecastClock.hour(peak, tz))."
+        }
     }
 
     static func isRainy(_ hour: HourlyForecast) -> Bool {
@@ -273,10 +335,13 @@ public enum ForecastGrounding {
         return line
     }
 
-    static func outdoorLine(_ days: [DailyForecast], _ snapshot: ForecastGroundingSnapshot) -> String {
-        let units = snapshot.units
-        let tz = snapshot.report.timeZone
-        func name(_ day: DailyForecast) -> String { ForecastClock.weekday(day.date, tz) }
+    enum OutdoorPick {
+        case best(DailyForecast)
+        case none(DailyForecast, Int)
+        case unreported
+    }
+
+    static func outdoorPick(_ days: [DailyForecast]) -> OutdoorPick {
         let ranked = days.enumerated().map { index, day -> (Int, DailyForecast, Bool) in
             (index, day, isOutdoorDay(day))
         }
@@ -292,17 +357,27 @@ public enum ForecastGrounding {
             if ld != rd { return ld < rd }
             return lhs.0 < rhs.0
         }
-        if let best = suitable.first?.1 {
-            let pop = best.precipitationProbability.map { "\(Int($0.rounded()))%" } ?? "n/a"
-            return "Best outdoor day: \(name(best)) (rain \(pop), high \(units.temperatureString(best.high, withUnit: true)), wind \(units.speedString(best.windSpeedMax)))."
-        }
+        if let best = suitable.first?.1 { return .best(best) }
         let withPop = days.compactMap { day -> (DailyForecast, Double)? in
             day.precipitationProbability.map { (day, $0) }
         }
-        guard let driest = withPop.min(by: { $0.1 < $1.1 }) else {
+        guard let driest = withPop.min(by: { $0.1 < $1.1 }) else { return .unreported }
+        return .none(driest.0, Int(driest.1.rounded()))
+    }
+
+    static func outdoorLine(_ days: [DailyForecast], _ snapshot: ForecastGroundingSnapshot) -> String {
+        let units = snapshot.units
+        let tz = snapshot.report.timeZone
+        func name(_ day: DailyForecast) -> String { ForecastClock.weekday(day.date, tz) }
+        switch outdoorPick(days) {
+        case .best(let best):
+            let pop = best.precipitationProbability.map { "\(Int($0.rounded()))%" } ?? "n/a"
+            return "Best outdoor day: \(name(best)) (rain \(pop), high \(units.temperatureString(best.high, withUnit: true)), wind \(units.speedString(best.windSpeedMax)))."
+        case .none(let day, let pop):
+            return "Best outdoor day: none. Lowest rain chance is \(name(day)) at \(pop)%."
+        case .unreported:
             return "Best outdoor day: none. Rain chances were not reported for these days."
         }
-        return "Best outdoor day: none. Lowest rain chance is \(name(driest.0)) at \(Int(driest.1.rounded()))%."
     }
 
     static func isOutdoorDay(_ day: DailyForecast) -> Bool {
@@ -403,6 +478,36 @@ public enum ForecastGrounding {
         }
     }
 
+    /// 6 PM through 8 AM. Before 5 AM, "tonight" is the night already underway.
+    static func overnightWindow(_ dayOffset: Int, _ snapshot: ForecastGroundingSnapshot) -> (start: Date, end: Date)? {
+        guard (0...10).contains(dayOffset) else { return nil }
+        let tz = snapshot.report.timeZone
+        let cal = calendar(tz)
+        let startOfToday = cal.startOfDay(for: snapshot.now)
+        let hourNow = cal.component(.hour, from: snapshot.now)
+        let base: Date
+        if dayOffset == 0 && hourNow < 5 {
+            guard let yesterday = cal.date(byAdding: .day, value: -1, to: startOfToday) else { return nil }
+            base = yesterday
+        } else {
+            guard let day = cal.date(byAdding: .day, value: dayOffset, to: startOfToday) else { return nil }
+            base = day
+        }
+        guard let start = cal.date(byAdding: .hour, value: 18, to: base),
+              let end = cal.date(byAdding: .hour, value: 14, to: start) else { return nil }
+        return (start, end)
+    }
+
+    static func overnightMinimum(_ dayOffset: Int, _ snapshot: ForecastGroundingSnapshot) -> HourlyForecast? {
+        guard let window = overnightWindow(dayOffset, snapshot) else { return nil }
+        return snapshot.report.hourly
+            .filter { $0.time >= window.start && $0.time < window.end }
+            .min(by: { lhs, rhs in
+                if lhs.temperature != rhs.temperature { return lhs.temperature < rhs.temperature }
+                return lhs.time < rhs.time
+            })
+    }
+
     static func windowLabel(start: Date, end: Date, tz: TimeZone) -> String {
         let cal = calendar(tz)
         let last = end.addingTimeInterval(-60)
@@ -452,11 +557,21 @@ enum ForecastClock {
     }
 
     static func weekday(_ date: Date, _ timeZone: TimeZone) -> String {
-        let cal = ForecastGrounding.calendar(timeZone)
         let symbols = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-        let index = cal.component(.weekday, from: date) - 1
+        let index = weekdayIndex(date, timeZone)
         guard symbols.indices.contains(index) else { return "Day" }
         return symbols[index]
+    }
+
+    static func weekdayLong(_ date: Date, _ timeZone: TimeZone) -> String {
+        let symbols = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+        let index = weekdayIndex(date, timeZone)
+        guard symbols.indices.contains(index) else { return "that day" }
+        return symbols[index]
+    }
+
+    private static func weekdayIndex(_ date: Date, _ timeZone: TimeZone) -> Int {
+        ForecastGrounding.calendar(timeZone).component(.weekday, from: date) - 1
     }
 
     private static func parts(_ date: Date, _ timeZone: TimeZone) -> (hour: Int, minute: Int) {
