@@ -551,7 +551,7 @@ final class AskSkylineTests: XCTestCase {
     }
 
     func testUncoveredQuestionsDoNotQuoteAnotherFact() async {
-        let question = "Should I water the plants?"
+        let question = "will my flight be on time?"
         let sketch = QuestionSketchParser.sketch(question, now: now, timeZone: tz)
         XCTAssertEqual(sketch.tool, .unsupported)
         let direct = ForecastGrounding.call(tool: .unsupported, arguments: sketch.arguments, snapshot: fixture())
@@ -590,11 +590,21 @@ final class AskSkylineTests: XCTestCase {
             ("How sure are you about Saturday?", .confidence),
             ("what's the temperature?", .hourlyWindow),
             ("what's the weather tomorrow?", .dailySummary),
-            ("Should I water the plants?", .unsupported)
+            ("will my flight be on time?", .unsupported),
+            ("Should I water the plants?", .dailySummary)
         ]
         for (question, tool) in routes {
             XCTAssertEqual(QuestionSketchParser.sketch(question, now: now, timeZone: tz).tool, tool, question)
         }
+        let watering = ForecastAnswers.draft(question: "Should I water the plants?", snapshot: fixture())
+        XCTAssertTrue(watering.spoken.hasPrefix("No"), watering.spoken)
+        XCTAssertTrue(watering.spoken.contains("0.20"), watering.spoken)
+        XCTAssertTrue(watering.spoken.contains("80"), watering.spoken)
+        let wedding = ForecastAnswers.draft(question: "what should I wear to the wedding?", snapshot: fixture())
+        XCTAssertTrue(wedding.spoken.lowercased().contains("coat"), wedding.spoken)
+        XCTAssertTrue(wedding.spoken.contains("45"), wedding.spoken)
+        XCTAssertFalse(wedding.spoken.contains("can't answer"), wedding.spoken)
+
         let tomorrow = QuestionSketchParser.sketch("what's the weather tomorrow?", now: now, timeZone: tz)
         XCTAssertEqual(tomorrow.dayOffset, 1)
         XCTAssertEqual(tomorrow.tool, .dailySummary)

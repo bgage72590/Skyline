@@ -399,6 +399,7 @@ public enum QuestionSketchParser {
         if isUnanswerable(tokens) { return .unsupported }
         if isExplanation(tokens) { return .explanation }
         if isComparison(tokens) { return .comparison }
+        if practicalKind(tokens) != nil { return .outdoor }
         let confidence: Set<String> = ["sure", "confidence", "confident", "certain", "certainty", "accurate", "accuracy", "disagree", "disagreement", "agree", "agrees", "agreeing", "agreement"]
         if !confidence.isDisjoint(with: tokens) { return .confidence }
         if isDaylight(tokens) { return .daylight }
@@ -469,6 +470,10 @@ public enum QuestionSketchParser {
             || tokens.contains("hottest") || tokens.contains("nicer") {
             return .which
         }
+        let outfit = !Set(["wear", "outfit", "dress"]).isDisjoint(with: tokens)
+        if outfit && (tokens.contains("what") || tokens.contains("whats")) && clothingTokens.isDisjoint(with: tokens) {
+            return .describe
+        }
         let howLong = tokens.contains("how") && tokens.contains("long")
         let until = tokens.contains("until") || tokens.contains("till")
         let whatTime = (tokens.contains("what") || tokens.contains("whats")) && tokens.contains("time")
@@ -522,7 +527,9 @@ public enum QuestionSketchParser {
             if gear != "jacket" { detail = gear }
         }
         if focus == .outdoor {
-            if tokens.contains("warmest") || tokens.contains("hottest") {
+            if let kind = practicalKind(tokens) {
+                detail = kind
+            } else if tokens.contains("warmest") || tokens.contains("hottest") {
                 detail = "warmest"
             } else if tokens.contains("coldest") && detail.isEmpty {
                 detail = "coldest"
@@ -536,13 +543,34 @@ public enum QuestionSketchParser {
         if focus == .explanation {
             tool = explanationTool(tokens)
         }
-        if focus == .outdoor && form == .describe && !detail.isEmpty
+        let household = ["water", "cover", "windows", "wear", "snowblower", "roads"].contains(detail)
+        if focus == .outdoor && form == .describe && !detail.isEmpty && !household
             && detail != "weekend" && detail != "overview" && detail != "nicest" {
             form = .which
         }
         if form == .when && detail.isEmpty {
             if tokens.contains("how") && tokens.contains("long") { detail = "duration" }
             else if tokens.contains("until") || tokens.contains("till") { detail = "until" }
+        }
+
+        // A "should I" with no day named means the hours still ahead, not the daily high that may already have passed.
+        let restOfToday = clock == nil && !daypart && explicitDay == nil
+            && !tokens.contains("tomorrow") && !tokens.contains("week") && !tokens.contains("weekend") && !tokens.contains("day")
+        if restOfToday && ((detail == "wear" || detail == "windows")
+            || (focus == .outdoor && form == .yesNo && !detail.isEmpty
+                && !["water", "cover", "snowblower", "roads", "windows", "wear"].contains(detail))) {
+            startHour = cal.component(.hour, from: now)
+            hours = max(6, 24 - startHour)
+            dayCount = 1
+            dayOffset = 0
+        }
+
+        let householdSpan = ["water", "cover", "snowblower", "roads"].contains(detail)
+        if householdSpan && !scoped && dayCount < 4 {
+            dayOffset = 0
+            dayCount = 4
+            startHour = 0
+            hours = 24
         }
 
         if tokens.contains("week") && !tokens.contains("weekend") && explicitDay == nil {
@@ -613,6 +641,12 @@ public enum QuestionSketchParser {
         if tokens.contains("mow") || tokens.contains("mowing") { return "mow" }
         if tokens.contains("paint") || tokens.contains("painting") { return "paint" }
         if tokens.contains("laundry") { return "laundry" }
+        let drying = !Set(["hang", "dry", "drying", "line"]).isDisjoint(with: tokens)
+        if drying && !Set(["clothes", "clothing", "wash"]).isDisjoint(with: tokens) { return "laundry" }
+        if tokens.contains("picnic") { return "picnic" }
+        if !Set(["bike", "biking", "bicycle", "cycling"]).isDisjoint(with: tokens) { return "bike" }
+        if !Set(["pool", "swim", "swimming"]).isDisjoint(with: tokens) { return "swim" }
+        if !Set(["dog", "dogs", "puppy"]).isDisjoint(with: tokens) { return "dog" }
         if tokens.contains("run") || tokens.contains("running") || tokens.contains("jog") || tokens.contains("jogging") {
             return "run"
         }
@@ -629,17 +663,28 @@ public enum QuestionSketchParser {
         return untilMonday == 0 ? 7 : untilMonday
     }
 
+    /// Operations the forecast cannot see. A household decision that rain, temperature, or snow can settle is not one of these.
     private static func isUnanswerable(_ tokens: Set<String>) -> Bool {
-        if tokens.contains("water") && !Set(["plants", "plant", "garden", "lawn"]).isDisjoint(with: tokens)
-            && tokens.isDisjoint(with: ["freeze", "frost", "freezing"]) {
-            return true
-        }
-        let blocked: Set<String> = ["salted", "snowblower", "wedding", "delayed", "delay", "cancelled", "canceled"]
-        if !blocked.isDisjoint(with: tokens) { return true }
         if tokens.contains("airport") { return true }
         let travel = !Set(["flight", "plane", "airline"]).isDisjoint(with: tokens)
         if travel && tokens.contains("on") && tokens.contains("time") { return true }
+        if !Set(["cancelled", "canceled"]).isDisjoint(with: tokens) { return true }
         return false
+    }
+
+    /// A practical question the forecast can settle: watering, a frost cover, windows, what to wear, and the like.
+    static func practicalKind(_ tokens: Set<String>) -> String? {
+        let plants = !Set(["plant", "plants", "garden", "flower", "flowers", "lawn", "grass"]).isDisjoint(with: tokens)
+        let covering = !Set(["cover", "covering", "cloth", "blanket", "tarp", "protect"]).isDisjoint(with: tokens)
+        if covering && (plants || tokens.contains("frost") || tokens.contains("freeze")) { return "cover" }
+        if tokens.contains("bring") && plants && clothingTokens.isDisjoint(with: tokens) { return "cover" }
+        if tokens.contains("water") && plants { return "water" }
+        if tokens.contains("window") || tokens.contains("windows") { return "windows" }
+        if tokens.contains("snowblower") || (tokens.contains("snow") && tokens.contains("blower")) { return "snowblower" }
+        if !Set(["salted", "salt", "unsalted", "plowed", "ploughed"]).isDisjoint(with: tokens) { return "roads" }
+        let outfit = !Set(["wear", "outfit", "dress"]).isDisjoint(with: tokens)
+        if outfit && clothingTokens.isDisjoint(with: tokens) && !tokens.contains("laundry") { return "wear" }
+        return nil
     }
 
     private static func isExplanation(_ tokens: Set<String>) -> Bool {

@@ -154,9 +154,60 @@ final class AskSkylineRegressionTests: XCTestCase {
 
     func testUnanswerableQuestionsStayUnanswerable() {
         let forecast = coldSnap()
-        for question in ["Should I water the plants?", "will my flight be on time?", "is the road salted?", "what should I wear to the wedding?"] {
+        for question in ["will my flight be on time?", "will the airport be delayed?"] {
             XCTAssertEqual(answer(question, forecast), ForecastAssistantCopy.uncovered(), question)
         }
+    }
+
+    func testHouseholdQuestionsUseTheForecast() {
+        let rainy = answer("Should I water the plants?", rainyWeek())
+        XCTAssertTrue(rainy.hasPrefix("No"), rainy)
+        XCTAssertTrue(rainy.contains("0.31"), rainy)
+        XCTAssertTrue(rainy.lowercased().contains("tomorrow") || rainy.contains("Wednesday"), rainy)
+
+        let dry = answer("Should I water the plants?", heatWave())
+        XCTAssertTrue(dry.hasPrefix("Yes"), dry)
+        XCTAssertTrue(dry.contains("91"), dry)
+
+        let cover = answer("should I cover the plants for frost?", coldSnap())
+        XCTAssertTrue(cover.hasPrefix("Yes"), cover)
+        XCTAssertTrue(cover.contains("28"), cover)
+        XCTAssertTrue(cover.contains("Thursday"), cover)
+
+        let mild = answer("should I cover the plants for frost?", heatWave())
+        XCTAssertTrue(mild.hasPrefix("No"), mild)
+        XCTAssertFalse(mild.contains("can't answer"), mild)
+
+        let shut = answer("should I open the windows?", coldSnap())
+        XCTAssertTrue(shut.hasPrefix("No"), shut)
+        XCTAssertTrue(shut.lowercased().contains("window"), shut)
+
+        let open = answer("should I open the windows?", calm())
+        XCTAssertTrue(open.hasPrefix("Yes"), open)
+
+        let dog = answer("should I walk the dog?", rainyWeek())
+        XCTAssertFalse(dog.contains("can't answer"), dog)
+        XCTAssertTrue(dog.lowercased().contains("dog"), dog)
+
+        let laundry = answer("should I hang the laundry tomorrow?", calm())
+        XCTAssertTrue(laundry.hasPrefix("Yes"), laundry)
+        XCTAssertTrue(laundry.lowercased().contains("laundry"), laundry)
+
+        let blower = answer("should I buy a snowblower?", snow())
+        XCTAssertTrue(blower.hasPrefix("Yes"), blower)
+        XCTAssertTrue(blower.contains("Thursday"), blower)
+
+        let none = answer("should I buy a snowblower?", calm())
+        XCTAssertTrue(none.hasPrefix("No"), none)
+        XCTAssertTrue(none.lowercased().contains("snow"), none)
+
+        let salted = answer("is the road salted?", calm())
+        XCTAssertTrue(salted.lowercased().contains("can't say"), salted)
+        XCTAssertTrue(salted.lowercased().contains("ice") || salted.contains("°"), salted)
+
+        let wear = answer("what should I wear to the wedding?", coldSnap())
+        XCTAssertFalse(wear.contains("can't answer"), wear)
+        XCTAssertTrue(wear.lowercased().contains("jacket") || wear.lowercased().contains("coat"), wear)
     }
 
     func testYesterdayIsNotInventedFromAnEarlierForecast() {
@@ -334,7 +385,11 @@ final class AskSkylineRegressionTests: XCTestCase {
             "is it gonna rain", "jacket?", "umbrella?", "need a coat?", "do I need a coat?", "do I need boots",
             "can I grill tomorrow", "should I go for a run this afternoon", "is Saturday a good day to paint",
             "will it be clear Saturday morning", "will I need layers this week", "next week rain",
-            "will it be cloudy tomorrow?"
+            "will it be cloudy tomorrow?",
+            "Should I water the plants?", "should I buy a snowblower?", "is the road salted?",
+            "should I cover the plants for frost?", "should I bring the plants inside?",
+            "should I open the windows?", "should I walk the dog?", "should I hang the laundry tomorrow?",
+            "should I have a picnic tomorrow?", "is it a good day for a bike ride?", "can I swim tomorrow?"
         ]
         let which: [String] = [
             "Best day for yard work this week?", "which day is best for a run?", "best day to golf?",
@@ -363,11 +418,11 @@ final class AskSkylineRegressionTests: XCTestCase {
             "what's the UV?", "what's the air quality?", "what's the dew point?",
             "How sure are you about Saturday?", "how confident are you about tomorrow?",
             "are the models agreeing on Friday?", "whats the weather tomorow", "wether this weekend",
-            "this weekend", "tomorrow morning", "pollen count tomorrow", "aqi today", "whats the low tonight?"
+            "this weekend", "tomorrow morning", "pollen count tomorrow", "aqi today", "whats the low tonight?",
+            "what should I wear to the wedding?"
         ]
         let unsupported: [String] = [
-            "Should I water the plants?", "will the airport be delayed?", "should I buy a snowblower?",
-            "is the road salted?", "what should I wear to the wedding?", "will my flight be on time?"
+            "will the airport be delayed?", "will my flight be on time?"
         ]
         return when.map { Item(question: $0, form: .when) }
             + yesNo.map { Item(question: $0, form: .yesNo) }

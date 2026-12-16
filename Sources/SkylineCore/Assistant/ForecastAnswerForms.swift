@@ -24,6 +24,12 @@ enum ForecastAnswerForms {
             case "", "yard", "weekend", "nicest": return nil
             case "overview": return overview(sketch, snapshot)
             case "warmest", "coldest": return extreme(sketch, snapshot, tokens)
+            case "water": return watering(sketch, snapshot)
+            case "cover": return frostCover(sketch, snapshot)
+            case "windows": return windows(sketch, snapshot)
+            case "wear": return outfit(sketch, snapshot)
+            case "snowblower": return snowblower(sketch, snapshot)
+            case "roads": return roads(sketch, snapshot)
             default: return activity(sketch, snapshot, tokens)
             }
         case .snowIce:
@@ -384,6 +390,14 @@ enum ForecastAnswerForms {
             return Profile(phrase: "painting outside", maxPop: 20, maxWind: 25, minHigh: 10, maxHigh: 32, hazard: false)
         case "laundry":
             return Profile(phrase: "drying laundry", maxPop: 20, maxWind: 50, minHigh: 10, maxHigh: 35, hazard: false)
+        case "dog":
+            return Profile(phrase: "walking the dog", maxPop: 40, maxWind: 40, minHigh: -10, maxHigh: 30, hazard: false)
+        case "picnic":
+            return Profile(phrase: "a picnic", maxPop: 20, maxWind: 30, minHigh: 15, maxHigh: 32, hazard: false)
+        case "bike":
+            return Profile(phrase: "a bike ride", maxPop: 30, maxWind: 30, minHigh: 8, maxHigh: 32, hazard: false)
+        case "swim":
+            return Profile(phrase: "a swim", maxPop: 20, maxWind: 25, minHigh: 24, maxHigh: 40, hazard: false)
         case "drive":
             return Profile(phrase: "driving", maxPop: 40, maxWind: 40, minHigh: -20, maxHigh: 45, hazard: true)
         case "fly":
@@ -579,6 +593,234 @@ enum ForecastAnswerForms {
         let popText = day.precipitationProbability == nil ? "no rain chance reported" : "about \(article(pop)) \(pop)% chance of rain"
         let sentence = "\(name)'s high is about \(units.temperatureString(day.high, withUnit: true)) and the low is about \(units.temperatureString(day.low, withUnit: true)), with wind near \(units.speedString(day.windSpeedMax)) and \(popText)."
         return ready(sentence, anchors: [rounded(day.high, units), rounded(day.low, units)], mention: mention(in: name))
+    }
+
+    // MARK: Household
+
+    /// Rain on the way means skip watering. Dry heat means the plants could use it.
+    private static func watering(_ sketch: QuestionSketch, _ snapshot: ForecastGroundingSnapshot) -> ForecastAnswerDraft {
+        let ranked = days(sketch, snapshot)
+        if ranked.isEmpty && relevantHours(sketch, snapshot).isEmpty {
+            return ready("I don't have enough of the forecast to say whether to water the plants.")
+        }
+        if let snowy = ranked.first(where: { $0.condition.category == .snow || ($0.snowfallSum ?? 0) >= 0.1 }) {
+            let name = mid(relativeName(snowy.date, snapshot))
+            return ready("No. Snow is coming \(name), so the plants don't need watering.",
+                         expectsYes: false, mention: mention(in: name))
+        }
+        let units = snapshot.units
+        if let wet = ranked.max(by: { rainAmount($0) < rainAmount($1) }), rainAmount(wet) >= 2.5 || (wet.precipitationProbability ?? 0) >= 50 {
+            let name = mid(relativeName(wet.date, snapshot))
+            let pop = Int((wet.precipitationProbability ?? 0).rounded())
+            let amount = wet.precipitationSum ?? 0
+            let rain = amount >= 0.2
+                ? "About \(units.precipitationString(amount)) of rain is coming \(name)"
+                : "Rain is likely \(name)"
+            let sentence = "No. \(rain), with about \(article(pop)) \(pop)% chance, so the plants can wait."
+            return ready(sentence, anchors: [Double(pop)], expectsYes: false, mention: mention(in: name))
+        }
+        guard let warmest = ranked.max(by: { $0.high < $1.high }) else {
+            return ready("I don't have enough of the daily forecast to say whether to water the plants.")
+        }
+        let high = units.temperatureString(warmest.high, withUnit: true)
+        let name = mid(relativeName(warmest.date, snapshot))
+        if units.temperature(warmest.high) >= 80 {
+            let sentence = "Yes. It's dry and \(name)'s high is about \(high), so the plants could use water."
+            return ready(sentence, anchors: [rounded(warmest.high, units)], expectsYes: true, mention: mention(in: name))
+        }
+        let sentence = "No. It's dry, and the high only reaches about \(high), so the plants don't look thirsty."
+        return ready(sentence, anchors: [rounded(warmest.high, units)], expectsYes: false)
+    }
+
+    private static func rainAmount(_ day: DailyForecast) -> Double {
+        day.precipitationSum ?? 0
+    }
+
+    private static func frostCover(_ sketch: QuestionSketch, _ snapshot: ForecastGroundingSnapshot) -> ForecastAnswerDraft {
+        let units = snapshot.units
+        if let hour = relevantHours(sketch, snapshot).filter({ $0.temperature <= 0 }).min(by: { $0.time < $1.time }) {
+            let when = stamp(hour.time, snapshot)
+            let temp = units.temperatureString(hour.temperature, withUnit: true)
+            let sentence = "Yes. It drops to about \(temp) \(mid(when)), so cover the plants."
+            return ready(sentence, anchors: [rounded(hour.temperature, units)], expectsYes: true, mention: mention(in: when))
+        }
+        if let day = days(sketch, snapshot).filter({ $0.low <= 0 }).min(by: { $0.date < $1.date }) {
+            let name = ForecastClock.weekdayLong(day.date, snapshot.report.timeZone)
+            let temp = units.temperatureString(day.low, withUnit: true)
+            let sentence = "Yes. \(name)'s low is about \(temp), so cover the plants."
+            return ready(sentence, anchors: [rounded(day.low, units)], expectsYes: true, mention: [name.lowercased()])
+        }
+        if let hour = relevantHours(sketch, snapshot).min(by: { $0.temperature < $1.temperature }) {
+            let temp = units.temperatureString(hour.temperature, withUnit: true)
+            let when = mid(stamp(hour.time, snapshot))
+            let sentence = "No. The coldest temperature is about \(temp) near \(when), so the plants don't need a cover."
+            return ready(sentence, anchors: [rounded(hour.temperature, units)], expectsYes: false, mention: mention(in: when))
+        }
+        if let day = days(sketch, snapshot).min(by: { $0.low < $1.low }) {
+            let name = relativeName(day.date, snapshot)
+            let temp = units.temperatureString(day.low, withUnit: true)
+            let sentence = "No. \(name)'s low is about \(temp), so the plants don't need a cover."
+            return ready(sentence, anchors: [rounded(day.low, units)], expectsYes: false, mention: mention(in: name))
+        }
+        return ready("I don't have enough of the forecast to say whether the plants need a cover.")
+    }
+
+    private static func windows(_ sketch: QuestionSketch, _ snapshot: ForecastGroundingSnapshot) -> ForecastAnswerDraft {
+        let units = snapshot.units
+        let span = relevantHours(sketch, snapshot)
+        guard let hour = span.min(by: { ($0.apparentTemperature ?? $0.temperature) < ($1.apparentTemperature ?? $1.temperature) })
+                ?? span.first else {
+            if let day = days(sketch, snapshot).first {
+                return windowsDay(day, snapshot)
+            }
+            return ready("I don't have enough of the forecast to say whether to open the windows.")
+        }
+        if let wet = span.first(where: ForecastGrounding.isRainy) {
+            let pop = Int((wet.precipitationProbability ?? 0).rounded())
+            let when = mid(stamp(wet.time, snapshot))
+            let sentence = "No. Rain is likely \(when), with about \(article(pop)) \(pop)% chance, so keep the windows closed."
+            return ready(sentence, anchors: [Double(pop)], expectsYes: false, mention: mention(in: when))
+        }
+        let feels = hour.apparentTemperature ?? hour.temperature
+        let shown = units.temperatureString(feels, withUnit: true)
+        let when = mid(stamp(hour.time, snapshot))
+        if let air = snapshot.report.airQuality, air.usAQI >= 100 {
+            let sentence = "No. Air quality is \(air.category) (AQI \(air.usAQI)), so keep the windows closed."
+            return ready(sentence, anchors: [Double(air.usAQI)], expectsYes: false)
+        }
+        if let dew = snapshot.report.current.dewPoint, units.temperature(dew) >= 65, sketch.dayOffset == 0 {
+            let sentence = "No. The dew point is about \(units.temperatureString(dew, withUnit: true)), so it's too muggy to open the windows."
+            return ready(sentence, anchors: [rounded(dew, units)], expectsYes: false)
+        }
+        if units.temperature(feels) >= 80 {
+            let sentence = "No. It feels like about \(shown) near \(when), so opening the windows won't cool things down."
+            return ready(sentence, anchors: [rounded(feels, units)], expectsYes: false, mention: mention(in: when))
+        }
+        if units.temperature(feels) < 60 {
+            let sentence = "No. It feels like about \(shown) near \(when), so keep the windows closed."
+            return ready(sentence, anchors: [rounded(feels, units)], expectsYes: false, mention: mention(in: when))
+        }
+        let sentence = "Yes. It feels like about \(shown) near \(when), with no rain on the way, so opening the windows looks fine."
+        return ready(sentence, anchors: [rounded(feels, units)], expectsYes: true, mention: mention(in: when))
+    }
+
+    private static func windowsDay(_ day: DailyForecast, _ snapshot: ForecastGroundingSnapshot) -> ForecastAnswerDraft {
+        let units = snapshot.units
+        let name = relativeName(day.date, snapshot)
+        let high = units.temperatureString(day.high, withUnit: true)
+        let pop = Int((day.precipitationProbability ?? 0).rounded())
+        if (day.precipitationProbability ?? 0) >= 40 || day.condition.category == .rain || day.condition.category == .thunderstorm {
+            let sentence = "No. \(name)'s rain chance is about \(pop)%, so keep the windows closed."
+            return ready(sentence, anchors: [Double(pop)], expectsYes: false, mention: mention(in: name))
+        }
+        if units.temperature(day.high) >= 80 || units.temperature(day.low) < 60 {
+            let sentence = "No. \(name)'s high is about \(high), so keep the windows closed."
+            return ready(sentence, anchors: [rounded(day.high, units)], expectsYes: false, mention: mention(in: name))
+        }
+        let sentence = "Yes. \(name)'s high is about \(high), with about \(article(pop)) \(pop)% chance of rain, so opening the windows looks fine."
+        return ready(sentence, anchors: [rounded(day.high, units)], expectsYes: true, mention: mention(in: name))
+    }
+
+    private static func outfit(_ sketch: QuestionSketch, _ snapshot: ForecastGroundingSnapshot) -> ForecastAnswerDraft {
+        let samples = chills(sketch, snapshot)
+        guard let point = samples.min(by: { $0.feelsC < $1.feelsC }) else {
+            return ready("I don't have enough of the forecast to say what to wear.")
+        }
+        let units = snapshot.units
+        let temp = units.temperatureString(point.feelsC, withUnit: true)
+        let wind = units.speedString(point.windKmh)
+        let when = point.daily ? "\(relativeName(point.time, snapshot))'s low" : "near \(mid(stamp(point.time, snapshot)))"
+        let tiers = ["heavyCoat", "coat", "jacket", "lightLayer"]
+        if let id = tiers.first(where: { gear($0, units).wants(feelsC: point.feelsC, snow: point.snow, units: units) }) {
+            let noun = gear(id, units).noun
+            let lead = sketch.form == .yesNo ? "Yes. " : ""
+            let sentence = "\(lead)\(noun.prefix(1).uppercased() + noun.dropFirst()) makes sense. It feels like about \(temp) \(when), with wind around \(wind)."
+            return ready(sentence, anchors: [rounded(point.feelsC, units)], expectsYes: sketch.form == .yesNo ? true : nil,
+                         mention: mention(in: when))
+        }
+        let lead = sketch.form == .yesNo ? "No. " : ""
+        let sentence = "\(lead)It's about \(temp) \(when), so you won't need a coat or a jacket."
+        return ready(sentence, anchors: [rounded(point.feelsC, units)], expectsYes: sketch.form == .yesNo ? false : nil,
+                     mention: mention(in: when))
+    }
+
+    private static func snowblower(_ sketch: QuestionSketch, _ snapshot: ForecastGroundingSnapshot) -> ForecastAnswerDraft {
+        let hours = relevantHours(sketch, snapshot)
+        let ranked = days(sketch, snapshot)
+        if hours.isEmpty && ranked.isEmpty {
+            return ready("I don't have a snow forecast, so I can't say whether you'd want a snowblower.")
+        }
+        let units = snapshot.units
+        let snowHours = hours.filter { ($0.snowfall ?? 0) >= 0.1 || $0.condition.category == .snow }
+        if let first = snowHours.min(by: { $0.time < $1.time }) {
+            let total = snowHours.reduce(0) { $0 + ($1.snowfall ?? 0) }
+            let when = ForecastClock.weekdayLong(first.time, snapshot.report.timeZone)
+            let amount = total >= 0.1 ? "About \(units.snowString(total)) of snow is coming \(when)." : "Snow is coming \(when)."
+            let sentence = "Yes. \(amount)"
+            let anchors = total >= 0.1 ? ForecastAnswerGuard.numberValues(in: units.snowString(total)) : []
+            return ready(sentence, anchors: anchors, expectsYes: true, mention: [when.lowercased()])
+        }
+        if let day = ranked.first(where: { $0.condition.category == .snow || ($0.snowfallSum ?? 0) >= 0.1 }) {
+            let when = ForecastClock.weekdayLong(day.date, snapshot.report.timeZone)
+            let sentence = "Yes. Snow is coming \(when)."
+            return ready(sentence, expectsYes: true, mention: [when.lowercased()])
+        }
+        return ready("No. No snow shows up in this forecast, so a snowblower isn't needed for this stretch.", expectsYes: false)
+    }
+
+    private static func roads(_ sketch: QuestionSketch, _ snapshot: ForecastGroundingSnapshot) -> ForecastAnswerDraft {
+        let units = snapshot.units
+        let hours = relevantHours(sketch, snapshot)
+        let ranked = days(sketch, snapshot)
+        if hours.isEmpty && ranked.isEmpty {
+            return ready("I can't say whether the roads are salted. This forecast doesn't include those hours.")
+        }
+        let tz = snapshot.report.timeZone
+        var extra = ""
+        var anchors: [Double] = []
+        var named: [String] = []
+        if let icy = hours.first(where: { hour in
+            let freezingRain = hour.temperature <= 0 && (hour.precipitation ?? 0) >= 0.2
+            let icySnow = hour.condition.category == .snow && hour.temperature <= 0
+            return freezingRain || icySnow
+        }) {
+            let when = ForecastClock.weekdayLong(icy.time, tz)
+            extra = " Ice shows up \(when)."
+            named = [when.lowercased()]
+        } else if let snowy = hours.first(where: { ($0.snowfall ?? 0) >= 0.1 || $0.condition.category == .snow }) {
+            let when = ForecastClock.weekdayLong(snowy.time, tz)
+            extra = " Snow is coming \(when)."
+            named = [when.lowercased()]
+        } else if let snowy = ranked.first(where: { $0.condition.category == .snow || ($0.snowfallSum ?? 0) >= 0.1 }) {
+            let when = ForecastClock.weekdayLong(snowy.date, tz)
+            extra = " Snow is coming \(when)."
+            named = [when.lowercased()]
+        }
+        let hourCold = hours.min { $0.temperature < $1.temperature }
+        let dayCold = ranked.min { $0.low < $1.low }
+        let coldValue: Double?
+        let coldPlace: String
+        if let hourCold, dayCold == nil || hourCold.temperature <= (dayCold?.low ?? 999) {
+            coldValue = hourCold.temperature
+            coldPlace = ""
+        } else if let dayCold {
+            coldValue = dayCold.low
+            coldPlace = " on \(ForecastClock.weekdayLong(dayCold.date, tz))"
+        } else {
+            coldValue = nil
+            coldPlace = ""
+        }
+        if let coldValue {
+            let temp = units.temperatureString(coldValue, withUnit: true)
+            if extra.isEmpty {
+                extra = " No ice shows up, and the coldest temperature is about \(temp)\(coldPlace)."
+            } else {
+                extra += " The coldest temperature is about \(temp)\(coldPlace)."
+            }
+            anchors = [rounded(coldValue, units)]
+            if named.isEmpty { named = mention(in: coldPlace) }
+        }
+        return ready("I can't say whether the roads are salted.\(extra)", anchors: anchors, mention: named)
     }
 
     // MARK: Comparison
@@ -1015,7 +1257,7 @@ enum ForecastAnswerForms {
         }
         if tokens.contains("chill") {
             let feels = units.temperatureString(snapshot.report.current.apparentTemperature, withUnit: true)
-            let sentence = "Wind chill is how much colder it feels when the wind pulls heat away. Right now it feels like about \(feels). The forecast doesn't say why the wind is blowing."
+            let sentence = "Wind chill is how much colder it feels when the wind pulls heat away. Right now it feels like about \(feels)."
             return ready(sentence, anchors: [rounded(snapshot.report.current.apparentTemperature, units)])
         }
         if tokens.contains("uv") || tokens.contains("ultraviolet") {
