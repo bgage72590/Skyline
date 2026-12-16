@@ -230,10 +230,10 @@ final class RadarMapContainer: NSView {
         super.init(frame: .zero)
         Self.live += 1
         Self.liveMaps += 1
-        // Dark base map at full emphasis (not muted): brighter roads and higher-contrast town labels read
-        // through the ~60 % source-over radar layer (R1), RadarScope/MyRadar style.
+        // Muted dark base so roads don't compete with light rain. City and state names stay MapKit's,
+        // drawn above this overlay (`.aboveRoads`), including over heavy echoes.
         map.appearance = NSAppearance(named: .darkAqua)
-        let config = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .default)
+        let config = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
         config.pointOfInterestFilter = .excludingAll
         map.preferredConfiguration = config
         // Radar is meaningless at street level (NEXRAD's finest tiles are ~1 km) and MapKit's vector
@@ -754,8 +754,7 @@ final class PinView: NSView {
 /// The radar as one world-sized MapKit overlay (build 35) whose renderer paints the shown frame's
 /// decoded tiles, so MapKit draws the radar in the same render pass as the base map (no lag or edge pop
 /// while panning). The overlay is `.aboveRoads`: rain covers roadways, and Apple's city labels and road
-/// shields draw above it. While the loop plays, frames hard-cut in MapKit. Crossfade copies
-/// (`startFade`) run only when it is not playing, and each fade hands the frame back when it ends.
+/// shields draw above it. Frame changes are hard cuts in that renderer. Nothing is added above the map.
 final class RadarOverlay: NSObject, MKOverlay {
     // Centre of the world rect (review L6); not an annotation and never geocoded.
     let coordinate = MKMapPoint(x: MKMapRect.world.midX, y: MKMapRect.world.midY).coordinate
@@ -768,11 +767,8 @@ final class RadarOverlay: NSObject, MKOverlay {
 final class RadarDrawState: @unchecked Sendable {
     private let lock = NSLock()
     private var tiles: [(TileKey, CGImage)] = []
-    /// While a crossfade runs MapKit draws nothing: both frames are copies on top (build 52).
+    /// True only while a frame is being cleared. The overlay draws nothing in that moment.
     private var hidden = false
-    /// Draw passes so far and when the last one ran (review H1: a copy is removed only after MapKit drew).
-    private var draws = 0
-    private var lastDrawTime: CFTimeInterval = 0
     /// Expanded (drawable RGBA) images of the frame on screen; only this frame (plus up to two
     /// expanded ahead off the main thread) is expanded, every other held frame stays packed.
     private var expanded: [TileKey: CGImage] = [:]
@@ -855,10 +851,6 @@ final class RadarDrawState: @unchecked Sendable {
     func drawable() -> [(TileKey, CGImage)] { lock.lock(); defer { lock.unlock() }; return tiles }
     var isHidden: Bool { lock.lock(); defer { lock.unlock() }; return hidden }
     func setHidden(_ h: Bool) { lock.lock(); hidden = h; lock.unlock() }
-    /// MapKit draw threads, after each draw pass.
-    func noteDraw() { lock.lock(); draws += 1; lastDrawTime = CACurrentMediaTime(); lock.unlock() }
-    var drawCount: Int { lock.lock(); defer { lock.unlock() }; return draws }
-    var lastDraw: CFTimeInterval { lock.lock(); defer { lock.unlock() }; return lastDrawTime }
 }
 
 final class RadarOverlayRenderer: MKOverlayRenderer {
@@ -871,7 +863,6 @@ final class RadarOverlayRenderer: MKOverlayRenderer {
 
     override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in context: CGContext) {
         let snap = state.snapshot()
-        defer { state.noteDraw() }
         if let image = snap.sweep, snap.sweepRect.intersects(mapRect) {
             let cg = rect(for: snap.sweepRect)
             context.interpolationQuality = .none
@@ -922,6 +913,8 @@ final class RadarLayerView: NSView {
     private var renderers: [RadarOverlayRenderer?] = [nil]
     /// Frame index (in `active`) on screen; may lag `index` while the target frame is still loading.
     private var shownFrame: Int?
+    /// Frame the playback is waiting on, and when that wait started. Nil once that frame is shown.
+    private var waitTarget: (token: AnyHashable, since: CFTimeInterval)?
     private var fade = RadarCrossfade(shown: 0)
 
     /// One prefetched set of frames. A fresh-scan set loads as `pending` (shown frame + next 3 only,
@@ -968,9 +961,13 @@ final class RadarLayerView: NSView {
     private var pending: Generation?
     private var maxZ = 7
     private var zoom = 0
+    /// Zoom whose edge ring is loading but not drawn yet. 0 when the drawn zoom is the one the camera wants.
+    private var pendingZoom = 0
     private var desired: [TileKey] = [] { didSet { desiredSet = Set(desired) } }
     private var desiredSet: Set<TileKey> = []
     private var keep: Set<TileKey> = []
+    /// Edge ring of the zoom that is loading but not drawn yet.
+    private var proposedKeep: Set<TileKey> = []
     private var index = 0
     private var opacity: Float = Float(RadarOpacity.defaultValue)
     /// Level the slider has settled on. `shownSmoothing` is the level of the frame on screen; it lags
@@ -1078,9 +1075,6 @@ final class RadarLayerView: NSView {
     /// Teardown (the container is going away): drop every held frame, prepared image and copy now.
     func releaseAll() {
         disconnect()
-        for group in fadeLayers { group.removeFromSuperlayer() }
-        fadeLayers = []
-        incoming = nil
         dropAhead()
         aheadInFlight = [:]
         active = nil
@@ -1119,12 +1113,11 @@ final class RadarLayerView: NSView {
         RadarSmoothing.displayFilter(q: shownSmoothing, frame: frame, layer: playback?.layer ?? .reflectivity) == .raw
     }
 
-    /// Redraw the frame on screen and any live fade copies with this frame's filter.
+    /// Redraw the frame on screen with this frame's filter.
     private func applyShownFilter() {
         if let g = active, let i = shownFrame, g.frames.indices.contains(i) {
             states[0].setPrefersNearest(filterIsRaw(g.frames[i]))
         }
-        reapplyCopyFilters()
         renderers[0]?.setNeedsDisplay()
     }
 
@@ -1203,7 +1196,6 @@ final class RadarLayerView: NSView {
     /// Rasterize off the main thread, then hard-cut. No layer is added above the map.
     private func presentSweep(_ g: Generation, _ i: Int) {
         guard let sweep = g.sweeps[i], let map else { return }
-        if !fadeLayers.isEmpty { removeCopies() }
         states[0].setHidden(false)
         fade.show(i, at: CACurrentMediaTime(), animated: false)
         shownFrame = i
@@ -1248,22 +1240,27 @@ final class RadarLayerView: NSView {
 
     private var sweepSerial = 0
 
-    /// Measurement hook: `-SkylineCrossfade NO` switches frames without the fade.
-    static let crossfadeEnabled = UserDefaults.standard.object(forKey: "SkylineCrossfade") == nil || UserDefaults.standard.bool(forKey: "SkylineCrossfade")
-
     private static func token(_ g: Generation, _ i: Int) -> AnyHashable { AnyHashable([ObjectIdentifier(g).hashValue, i]) }
 
     private func shownIndex(_ g: Generation) -> Int { min(max(index, 0), max(g.frames.count - 1, 0)) }
 
+    private func shownTileKeys() -> Set<TileKey> {
+        guard let g = active, let i = shownFrame, g.tiles.indices.contains(i) else { return [] }
+        return Set(g.tiles[i].keys)
+    }
+
+    private func shownResolved() -> Set<TileKey> {
+        guard let g = active, let i = shownFrame, g.missing.indices.contains(i) else { return [] }
+        return g.missing[i]
+    }
+
     // MARK: Showing frames
-    // Playing, including steps into and out of the latest/now holds: hard cut in MapKit, no copies,
-    // so city labels stay above the rain the whole time. Not playing: 0.35 s crossfade, then hand
-    // the frame back so labels finish on top.
+    // Every frame change is a hard cut in the overlay, paused or playing, so place names stay above
+    // the rain and the image stays locked to the map.
 
     /// Shows the playback's frame once every on-screen tile of it is resolved (or after
     /// `RadarPolicy.incompleteTimeout`); until then the previous frame stays on screen. Frames come
-    /// expanded from a background queue. `animated` crossfades (`startFade`) only while the loop is
-    /// not playing; a playing loop hard-cuts on this renderer.
+    /// expanded from a background queue. `animated` is ignored: every change is a hard cut.
     private func showTarget(animated: Bool) {
         guard let g = active, !g.frames.isEmpty else {
             cancelFade()
@@ -1289,9 +1286,9 @@ final class RadarLayerView: NSView {
                                      waited: CACurrentMediaTime() - waitTarget!.since) else {
             // Review L2: a tile stuck neither loaded nor missing must not freeze the display while the
             // index moves on. Show the frame anyway after a short wait (its missing tiles fill in).
-            DispatchQueue.main.asyncAfter(deadline: .now() + RadarPolicy.incompleteTimeout + 0.05) { [weak self] in
-                guard let self, self.waitTarget?.token == token0 else { return }
-                self.showTarget(animated: true)
+            let retryAfter = RadarPolicy.incompleteTimeout + 0.05
+            DispatchQueue.main.asyncAfter(deadline: .now() + retryAfter) { [weak self] in
+                self?.showTargetIfStillWaiting(token0)
             }
             return
         }
@@ -1307,251 +1304,34 @@ final class RadarLayerView: NSView {
             }
             return
         }
-        // A1a: `isPlaying` covers every transition, including the latest/now holds. Nil playback
-        // (no loop) still fades when the caller asked for one.
-        // A sweep on screen hard-cuts. A crossfade copy would sit above the labels and mix 1 km tiles
-        // with 250 m gates.
-        let fadeNow = animated && playback?.isPlaying != true && !states[0].isSweep
-        let outgoingFrame: RadarFrame? = shownFrame.flatMap { g.frames.indices.contains($0) ? g.frames[$0] : nil }
-        fade.show(target, at: CACurrentMediaTime(), animated: fadeNow)
+        // Hard cut inside the overlay. A layer above the map would cover place names and drift on a pan.
+        _ = animated
+        fade.show(target, at: CACurrentMediaTime(), animated: false)
         shownFrame = target
-        if fadeNow, onScreen, Self.crossfadeEnabled, let map, bounds.width > 1 {
-            startFade(g, target, token: token, images: images, visible: map.visibleMapRect, outgoing: outgoingFrame)
-        } else {
-            if fadeLayers.isEmpty {
-                commit(g, target, token: token, images: images)
-                fade.finish()
-            } else {
-                // Mid-fade: MapKit takes the new frame; the copies go once it has drawn it.
-                commit(g, target, token: token, images: images, hidden: true)
-                fadeSerial += 1
-                revealRenderer(serial: fadeSerial)
-            }
-        }
+        commit(g, target, token: token, images: images)
+        fade.finish()
         expandAhead()
     }
 
-    // MARK: Simultaneous crossfade (build 52, reviews M1 / QA X1)
-
-    /// Old and new frames as Core Animation copies on top of the map: old 1→0 and new 0→1 together over
-    /// 0.35 s (GPU only), so a paused fade is never two frames at full strength and never snaps back.
-    /// MapKit gets the new frame at the start but is told to draw nothing under the copies while they
-    /// fade. When the fade timer ends, the outgoing copy goes and `revealRenderer` hands the frame
-    /// back: the copies stay until MapKit has drawn (review H1), so labels finish above the rain and
-    /// the radar never goes blank. That hand-back runs for every fade that completes. During a pan or
-    /// resize the copies follow the map.
-    private var fadeLayers: [CALayer] = []
-    private var waitTarget: (token: AnyHashable, since: CFTimeInterval)?
-    /// The frame being faded in; tiles arriving for it join its copy.
-    private var incoming: (token: AnyHashable, layer: CALayer, images: [TileKey: CGImage])?
-    private var fadeSerial = 0
-
-    private func copyLayer(_ tiles: [(TileKey, CGImage)], visible v: MKMapRect, frame: RadarFrame?, nearest: Bool) -> FrameCopy {
-        let group = FrameCopy()
-        group.radarFrame = frame
-        group.nearest = nearest
-        group.frame = bounds
-        group.actions = Self.noActions
-        group.allowsGroupOpacity = false
-        // Review L1: the whole pan ring used to get layers in every copy (about 2× per switch). Only tiles
-        // within one screen of the view get one: enough for even a fast pan during the 0.35 s fade (CR #9
-        // low: half a screen showed a blank edge), and a longer pan hands back to MapKit (`gestureMoved`).
-        let reach = bounds.insetBy(dx: -bounds.width, dy: -bounds.height)
-        for (key, image) in tiles where tileFrame(key, visible: v).intersects(reach) { addTileLayer(key, image, to: group, visible: v) }
-        return group
+    /// Shows the waited frame again only while `token` is still the one being waited on.
+    private func showTargetIfStillWaiting(_ token: AnyHashable) {
+        guard waitTarget?.token == token else { return }
+        showTarget(animated: true)
     }
 
-    /// Each copy keeps its own frame, so an observed tile can be Raw while the HRRR copy stays smooth.
-    private func reapplyCopyFilters() {
-        guard !fadeLayers.isEmpty else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        for case let group as FrameCopy in fadeLayers {
-            if let frame = group.radarFrame { group.nearest = filterIsRaw(frame) }
-            for case let tile as TileLayer in group.sublayers ?? [] {
-                tile.magnificationFilter = group.nearest ? .nearest : .linear
-                tile.minificationFilter = .linear
-            }
-        }
-        CATransaction.commit()
-    }
-
-    /// Review L5: the copies drop tiles the frame no longer has (pruned), releasing their CGImages
-    /// instead of holding them until the next switch.
-    private func pruneCopies(keeping keys: Set<TileKey>) {
-        guard !fadeLayers.isEmpty else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        for group in fadeLayers {
-            for case let tile as TileLayer in group.sublayers ?? [] where tile.key.map({ !keys.contains($0) }) ?? false {
-                tile.contents = nil
-                tile.removeFromSuperlayer()
-            }
-        }
-        CATransaction.commit()
-        if let pending = incoming { incoming?.images = pending.images.filter { keys.contains($0.key) } }
-    }
-
-    private static let noActions: [String: any CAAction] = ["opacity": NSNull(), "sublayers": NSNull(), "bounds": NSNull(), "position": NSNull(), "contents": NSNull(), "frame": NSNull()]
-
-    private func tileFrame(_ key: TileKey, visible v: MKMapRect) -> CGRect {
-        let scale = Double(bounds.width) / v.size.width
-        let r = TileMath.rect(key)
-        let x = (r.x - v.origin.x) * scale, yTop = (r.y - v.origin.y) * scale, size = r.width * scale
-        return CGRect(x: x, y: Double(bounds.height) - yTop - size, width: size, height: size)
-    }
-
-    private func addTileLayer(_ key: TileKey, _ image: CGImage, to group: CALayer, visible v: MKMapRect) {
-        let tile = TileLayer()
-        tile.key = key
-        tile.actions = Self.noActions
-        tile.contents = image
-        tile.contentsGravity = .resize
-        // Minification stays linear at every level (no shimmer when zoomed out). Magnification follows
-        // the frame: nearest only for a Raw observed / RainViewer frame.
-        let nearest = (group as? FrameCopy)?.nearest ?? states[0].prefersNearest
-        tile.magnificationFilter = nearest ? .nearest : .linear
-        tile.minificationFilter = .linear
-        tile.frame = tileFrame(key, visible: v)
-        tile.opacity = opacity
-        group.addSublayer(tile)
-    }
-
-    private final class TileLayer: CALayer { var key: TileKey? }
-    private final class FrameCopy: CALayer {
-        var radarFrame: RadarFrame?
-        var nearest = false
-    }
-
-    /// Re-places the copies for the map's current region and size (pan, zoom, resize mid-fade).
-    private func relayoutCopies() {
-        guard !fadeLayers.isEmpty, let map else { return }
-        let v = map.visibleMapRect
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        for group in fadeLayers {
-            group.frame = bounds
-            for case let tile as TileLayer in group.sublayers ?? [] { if let key = tile.key { tile.frame = tileFrame(key, visible: v) } }
-        }
-        CATransaction.commit()
-    }
-
-    private func ordered(_ images: [TileKey: CGImage]) -> [(TileKey, CGImage)] {
-        RadarPolicy.drawOrder(Array(images.keys), currentZoom: zoom).map { ($0, images[$0]!) }
-    }
-
-    private func fadeAnimation(from: Double, to: Double, duration: Double) -> CABasicAnimation {
-        let anim = CABasicAnimation(keyPath: "opacity")
-        anim.fromValue = from
-        anim.toValue = to
-        anim.duration = duration
-        anim.fillMode = .both
-        anim.timingFunction = CAMediaTimingFunction(name: .linear)
-        anim.isRemovedOnCompletion = false
-        return anim
-    }
-
-    private func startFade(_ g: Generation, _ target: Int, token: AnyHashable, images: [TileKey: CGImage], visible v: MKMapRect, outgoing: RadarFrame?) {
-        guard let host = layer else { return }
-        // The old frame as MapKit has it (a switch mid-fade starts from the frame being faded in).
-        let old = states[0].drawable()
-        removeCopies()
-        fadeSerial += 1
-        let serial = fadeSerial
-        let incomingFrame = g.frames.indices.contains(target) ? g.frames[target] : nil
-        let out = copyLayer(old, visible: v, frame: outgoing, nearest: states[0].prefersNearest)
-        let inc = copyLayer(ordered(images), visible: v, frame: incomingFrame, nearest: incomingFrame.map(filterIsRaw) ?? false)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        // Model values at the start values: if an animation isn't applied on the first displayed frame,
-        // the old frame still shows (the build-54 blank capture).
-        inc.opacity = 0
-        out.opacity = 1
-        host.addSublayer(out)
-        host.addSublayer(inc)
-        // Review L2: a switch mid-fade starts the outgoing copy from the blended alpha (the model's
-        // `fromStart`), not from 1, so a fast scrub doesn't jump.
-        let outStart = fade.fromStart
-        out.opacity = Float(outStart)
-        // Review L3 / X1-b: new linear 0→1 on top; old eases out underneath (`RadarCrossfade.outgoingCurve`),
-        // so shared rain stays ≥ ~0.85 instead of dipping to 0.75.
-        let outAnim = fadeAnimation(from: outStart, to: 0, duration: RadarCrossfade.duration)
-        let c = RadarCrossfade.outgoingCurve
-        outAnim.timingFunction = CAMediaTimingFunction(controlPoints: Float(c.0), Float(c.1), Float(c.2), Float(c.3))
-        out.add(outAnim, forKey: "fade")
-        inc.add(fadeAnimation(from: 0, to: 1, duration: RadarCrossfade.duration), forKey: "fade")
-        CATransaction.commit()
-        fadeLayers = [out, inc]
-        incoming = (token, inc, images)
-        // MapKit gets the new frame (visible state unchanged), and stops drawing only once the copies
-        // are on screen: after this transaction is flushed and two display frames have passed.
-        CATransaction.flush()
-        commit(g, target, token: token, images: images, hidden: false, redraw: false)
-        // Review L4: hide MapKit's frame once the copies are actually rendering (their presentation layer
-        // exists and the fade animation is attached), checked each display frame, instead of assuming two
-        // frames are enough; a stalled main thread then only delays the hide, never uncovers the map.
-        hideWhenCopiesShow(inc, serial: serial, started: CACurrentMediaTime())
-        DispatchQueue.main.asyncAfter(deadline: .now() + RadarCrossfade.duration + 0.02) { [weak self, weak out] in
-            guard let self, self.fadeSerial == serial, let out else { return }
-            // Every fade that completes hands the frame back (A1b), not only a pan. The incoming
-            // copy stays until MapKit has drawn (H1); the ~100 ms overlap matches a pan hand-back.
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            out.removeFromSuperlayer()
-            CATransaction.commit()
-            self.fadeLayers.removeAll { $0 === out }
-            self.revealRenderer(serial: serial)
-        }
-    }
-
-    private func hideWhenCopiesShow(_ copy: CALayer, serial: Int, started: CFTimeInterval) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 60) { [weak self, weak copy] in
-            guard let self, self.fadeSerial == serial, let copy else { return }
-            let showing = copy.presentation() != nil && copy.animation(forKey: "fade") != nil
-            if !showing, CACurrentMediaTime() - started < 0.25 { self.hideWhenCopiesShow(copy, serial: serial, started: started); return }
-            self.states[0].setHidden(true)
-            self.renderers[0]?.setNeedsDisplay()
-        }
-    }
-
-    /// MapKit draws the shown frame again; the copies (new at full strength on top) are removed once it
-    /// has drawn.
-    private func revealRenderer(serial: Int) {
-        incoming = nil
-        revealing = true
-        let before = states[0].drawCount
+    /// Hands a frame to the overlay renderer. One zoom, in map space, so a pan cannot shift it.
+    private func commit(_ g: Generation, _ i: Int, token: AnyHashable, images: [TileKey: CGImage]) {
         states[0].setHidden(false)
-        renderers[0]?.setNeedsDisplay()
-        awaitDraw(since: before) { [weak self] in
-            // MapKit's draw lands on screen a little after draw() returns.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-                guard let self else { return }
-                self.revealing = false
-                guard self.fadeSerial == serial else { return }
-                self.removeCopies()
-                self.fade.finish()
-            }
-        }
-    }
-    private var revealing = false
-
-    /// Hands a frame to MapKit's renderer.
-    /// `redraw: false`: the state changes but MapKit isn't asked to redraw yet (start of a fade, where
-    /// it would otherwise draw the new frame under the old copy for a moment).
-    private func commit(_ g: Generation, _ i: Int, token: AnyHashable, images: [TileKey: CGImage], hidden: Bool = false,
-                        redraw: Bool = true) {
-        if !hidden, redraw, incoming?.token == token { incoming = nil }
-        states[0].setHidden(hidden)
         let nearest = g.frames.indices.contains(i) && filterIsRaw(g.frames[i])
         let ring = states[0].set(g.tiles[i], zoom: zoom, token: token, prebuilt: images, expandMissing: false, nearest: nearest)
-        if !hidden, !states[0].isSweep {
+        if !states[0].isSweep {
             if g.frames.indices.contains(i), let site = Level2FrameLoader.siteID(g.frames[i].urlTemplate) {
                 let label = NexradStation.station(id: site)?.icao ?? site
                 SkylineLog.radarLevel2("radar level2 site=\(label) index=\(i) source=iem draw=tiles")
             }
             publish(playback?.provider == .rainViewer ? .rainViewer : .iem)
         }
-        if redraw { renderers[0]?.setNeedsDisplay() }
+        renderers[0]?.setNeedsDisplay()
         expandInBackground(ring, g, i, token: token)
     }
 
@@ -1559,7 +1339,6 @@ final class RadarLayerView: NSView {
     /// drawn, so the main thread never decodes a batch (review M2, build 56).
     private func expandInBackground(_ ring: [TileKey: RadarTile], _ g: Generation, _ i: Int, token: AnyHashable) {
         guard !ring.isEmpty else { return }
-        // Tiles that arrived after the frame was prepared: expanded in the background, then drawn.
         ringWork?.cancel()
         let work = DispatchWorkItem { [weak self, weak g] in
             var images: [TileKey: CGImage] = [:]
@@ -1567,9 +1346,6 @@ final class RadarLayerView: NSView {
             DispatchQueue.main.async {
                 guard let self, let g, self.states[0].token == token, g.tiles.indices.contains(i) else { return }
                 self.states[0].set(g.tiles[i], zoom: self.zoom, token: token, prebuilt: images, expandMissing: false)
-                if let pending = self.incoming, pending.token == token, let map = self.map {
-                    for (key, image) in images { self.addTileLayer(key, image, to: pending.layer, visible: map.visibleMapRect) }
-                }
                 for key in images.keys {
                     let r = TileMath.rect(key)
                     self.renderers[0]?.setNeedsDisplay(MKMapRect(x: r.x, y: r.y, width: r.width, height: r.height))
@@ -1581,32 +1357,9 @@ final class RadarLayerView: NSView {
     }
     private var ringWork: DispatchWorkItem?
 
-    /// Calls `done` once MapKit has drawn after `since` and gone quiet for two display frames (its
-    /// redraw is asynchronous and piecewise), or after 0.5 s (nothing visible to draw).
-    private func awaitDraw(since: Int, started: CFTimeInterval = CACurrentMediaTime(), _ done: @escaping () -> Void) {
-        let now = CACurrentMediaTime()
-        let drew = states[0].drawCount > since && now - states[0].lastDraw > 0.05
-        if drew || now - started > 0.5 { done(); return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 120) { [weak self] in
-            self?.awaitDraw(since: since, started: started, done)
-        }
-    }
-
-    private func removeCopies() {
-        fadeSerial += 1
-        guard !fadeLayers.isEmpty else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        fadeLayers.forEach { $0.removeFromSuperlayer() }
-        CATransaction.commit()
-        fadeLayers = []
-    }
-
-    /// Resize, full screen, zoom or overscan change: the copies can't follow a re-tiled frame, so MapKit
-    /// takes the frame back as after a gesture (copies stay until it has drawn; review M1, build 56).
+    /// A resize asks MapKit to redraw, and paints the sweep again at the new device-pixel size.
     func sizeDidChange() {
-        relayoutCopies()
-        revealIfHidden()
+        renderers[0]?.setNeedsDisplay()
         guard let g = active, let i = shownFrame, g.sweeps[i] != nil else { return }
         presentSweep(g, i)
     }
@@ -1624,15 +1377,13 @@ final class RadarLayerView: NSView {
         playback?.notePicture(source)
     }
 
-    private func revealIfHidden() {
-        if states[0].isHidden, !revealing { fadeSerial += 1; revealRenderer(serial: fadeSerial) }
-    }
-
-    /// Ends a fade now (close, no frames): MapKit draws the shown frame; the copies stay until it has.
+    /// Drops a frame-change in progress. The overlay is already the only thing drawing the radar.
     private func cancelFade() {
-        guard !fadeLayers.isEmpty || states[0].isHidden else { fade.finish(); return }
-        fadeSerial += 1
-        revealRenderer(serial: fadeSerial)
+        fade.finish()
+        if states[0].isHidden {
+            states[0].setHidden(false)
+            renderers[0]?.setNeedsDisplay()
+        }
     }
 
     // MARK: Expanding frames off the main thread (review M1/M3)
@@ -1696,33 +1447,17 @@ final class RadarLayerView: NSView {
 
     private func applyAlphas() {
         renderers[0]?.alpha = CGFloat(opacity)
-        for group in fadeLayers { group.sublayers?.forEach { $0.opacity = opacity } }
     }
 
     /// The frame on screen gained or lost tiles (loading, pruning, zoom change): redraw it in place.
-    /// A tile arriving for the frame still fading in is added to its copy as one layer (review L2).
     private func refreshShown(_ key: TileKey? = nil) {
         guard let g = active, let f = shownFrame, g.tiles.indices.contains(f), g.sweeps[f] == nil else { return }
         let token = Self.token(g, f)
-        if let pending = incoming, pending.token == token, let key, let image = g.tiles[f][key]?.image(), let map {
-            // The frame fading in gained a tile: into its copy and into MapKit's (hidden) frame.
-            incoming?.images[key] = image
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            addTileLayer(key, image, to: pending.layer, visible: map.visibleMapRect)
-            CATransaction.commit()
-            states[0].set(g.tiles[f], zoom: zoom, token: token, prebuilt: [key: image], expandMissing: false)
-            return
-        }
         if let key, let image = g.tiles[f][key]?.image() {
             // Only the arriving tile is expanded here; a ring still expanding in the background joins later.
             states[0].set(g.tiles[f], zoom: zoom, token: token, prebuilt: [key: image], expandMissing: false)
         } else {
-            // Zoom change or prune: the copy holds the old tiles, so MapKit takes the frame back, and
-            // missing tiles decode in the background instead of here.
             let missing = states[0].set(g.tiles[f], zoom: zoom, token: token, prebuilt: [:], expandMissing: false)
-            pruneCopies(keeping: Set(g.tiles[f].keys))
-            revealIfHidden()
             expandInBackground(missing, g, f, token: token)
         }
         if let key {
@@ -1759,10 +1494,7 @@ final class RadarLayerView: NSView {
     /// Mid-gesture: MapKit already moves the radar with the map. Edge loading is coalesced to at most
     /// one pass per 150 ms, and nothing is pruned until the gesture settles.
     func gestureMoved() {
-        // The copies are plain layers: move them with the map, and hand the frame back to MapKit (the
-        // copies stay, following the map, until MapKit has drawn).
-        relayoutCopies()
-        revealIfHidden()
+        // The overlay is in map points, so it moves with the map. Edge tiles load below; nothing is pruned.
         refreshSweepCoverage()
         guard !gestureWorkScheduled else { return }
         gestureWorkScheduled = true
@@ -1778,20 +1510,43 @@ final class RadarLayerView: NSView {
         let v = map.visibleMapRect
         guard v.size.width > 0 else { return }
         let visible = visibleRect(v)
-        let z = RadarPolicy.zoom(visible: visible, viewWidth: Double(max(bounds.width - 2 * horizontalInset, 1)), maxZ: maxZ,
-                                 perFrameBudget: Self.tileBudget)
-        let zoomChanged = (allowZoomChange || zoom == 0) && z != zoom
-        if allowZoomChange || zoom == 0 { zoom = z }
-        desired = TileMath.tiles(covering: visible, z: zoom, margin: 0)
-        let ring = TileMath.tiles(covering: visible, z: zoom, margin: 1)
-        keep = Set(ring)
-        var shownChanged = zoomChanged
+        let proposed = RadarPolicy.zoom(visible: visible, viewWidth: Double(max(bounds.width - 2 * horizontalInset, 1)), maxZ: maxZ,
+                                        perFrameBudget: Self.tileBudget)
+        let before = zoom
+        let sweepShown: Bool = {
+            guard let g = active, let i = shownFrame, g.sweeps.indices.contains(i) else { return false }
+            return g.sweeps[i] != nil
+        }()
+        func commitProposed() {
+            if self.zoom == 0 { self.zoom = proposed; return }
+            guard allowZoomChange, proposed != self.zoom else { return }
+            if sweepShown { self.zoom = proposed; return }
+            let proposedVisible = TileMath.tiles(covering: visible, z: proposed, margin: 0)
+            self.zoom = RadarPolicy.commitZoom(shown: self.zoom, proposed: proposed, have: self.shownTileKeys(),
+                                               resolved: self.shownResolved(), visible: proposedVisible)
+        }
+        commitProposed()
+        func stageRings() -> (ring: [TileKey], preload: [TileKey]) {
+            self.pendingZoom = proposed == self.zoom ? 0 : proposed
+            self.desired = TileMath.tiles(covering: visible, z: self.zoom, margin: 0)
+            let ring = TileMath.tiles(covering: visible, z: self.zoom, margin: 1)
+            let preload = self.pendingZoom == 0 ? [] : TileMath.tiles(covering: visible, z: self.pendingZoom, margin: 1)
+            self.keep = Set(ring)
+            self.proposedKeep = Set(preload)
+            return (ring, preload)
+        }
+        let staged = stageRings()
         for g in [active, pending].compactMap({ $0 }) {
-            let needed = neededFrames(g)
-            // Every needed frame keeps the one-tile edge ring (build 42).
-            request(ring, in: g, frames: needed)
-            if doPrune {
-                let neededSet = Set(needed)
+            // The drawn ring, plus the next zoom's ring so a settled pan can switch without a hole.
+            request(staged.ring + staged.preload, in: g, frames: neededFrames(g))
+        }
+        // Cache hits land during request. Commit once those tiles are actually held, then prune.
+        commitProposed()
+        _ = stageRings()
+        var shownChanged = zoom != before
+        if doPrune {
+            for g in [active, pending].compactMap({ $0 }) {
+                let neededSet = Set(neededFrames(g))
                 for i in g.frames.indices where prune(g, i, needed: neededSet.contains(i)) && g === active && i == shownFrame {
                     shownChanged = true
                 }
@@ -1824,7 +1579,8 @@ final class RadarLayerView: NSView {
                     g.requested[i].insert(key)
                     RadarImageCache.shared.load(url, wanted: { [weak self, weak g] in
                         guard let self, let g, self.active === g || self.pending === g else { return false }
-                        return key.z == self.zoom && self.neededFrames(g).contains(i)
+                        let zoomOK = key.z == self.zoom || key.z == self.pendingZoom
+                        return zoomOK && self.neededFrames(g).contains(i)
                     }, cancelled: { [weak g] in
                         g?.requested[i].remove(key)
                     }) { [weak self, weak g] image in
@@ -1833,6 +1589,7 @@ final class RadarLayerView: NSView {
                         if let image {
                             self.addTile(image, key: key, frame: i, in: g, provisional: RadarImageCache.shared.isProvisional(url))
                         } else if g.tiles[i][key] == nil { g.missing[i].insert(key) }
+                        if key.z == self.pendingZoom { self.updateTiles(allowZoomChange: true) }
                         self.promotePendingIfReady()
                         // The playback's frame may have become complete: show it now.
                         if g === self.active, i == self.shownIndex(g), self.shownFrame != i { self.showTarget(animated: false) }
@@ -1846,7 +1603,8 @@ final class RadarLayerView: NSView {
     private func addTile(_ image: RadarTile, key: TileKey, frame i: Int, in g: Generation, provisional: Bool = false) {
         if g.sweeps[i] != nil { return }
         let replacing = g.tiles[i][key] != nil
-        guard !replacing || g.provisional[i].contains(key), key.z == zoom else { return }
+        let acceptedZoom = key.z == zoom || key.z == pendingZoom
+        guard (!replacing || g.provisional[i].contains(key)) && acceptedZoom else { return }
         if provisional { g.provisional[i].insert(key) } else { g.provisional[i].remove(key) }
         g.tiles[i][key] = image
         if !replacing { Self.liveTiles += 1 }
@@ -1854,16 +1612,17 @@ final class RadarLayerView: NSView {
         if g === active, i == shownFrame { refreshShown(key) }
     }
 
-    /// Drops tiles outside the ring, frames no longer needed, and other-zoom placeholders once the
-    /// current zoom is complete. Only runs once a gesture settles. Returns whether anything went.
+    /// Drops tiles outside the drawn ring and the preloaded next-zoom ring, and frames no longer
+    /// needed. Only runs once a gesture settles. Returns whether anything went.
     @discardableResult
     private func prune(_ g: Generation, _ i: Int, needed: Bool) -> Bool {
         // Never empty the frame on screen (or fading in): it stays until its replacement shows.
         let onScreen = g === active && i == shownFrame
-        let complete = g.isComplete(i, desired: desired)
+        let held = keep.union(proposedKeep)
         var removed = 0
         for key in Array(g.tiles[i].keys) {
-            let stale = (!needed && !onScreen) || (key.z == zoom ? !keep.contains(key) : complete)
+            // Keep the drawn ring and the preloaded next-zoom ring. Drop anything else once settled.
+            let stale = (!needed && !onScreen) || !held.contains(key)
             if stale { g.tiles[i][key] = nil; g.provisional[i].remove(key); removed += 1 }
         }
         Self.liveTiles -= removed
