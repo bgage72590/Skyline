@@ -25,9 +25,9 @@ final class AskSkylineTests: XCTestCase {
             XCTAssertEqual(QuestionSketchParser.sketch(question, now: now, timeZone: tz).tool, tool, question)
         }
         let rain = QuestionSketchParser.sketch(AskSkylinePresets.questions[0], now: now, timeZone: tz)
-        XCTAssertEqual(rain, QuestionSketch(tool: .rainTiming, dayOffset: 0, startHour: 15, hours: 2, dayCount: 1, focus: .rain))
+        XCTAssertEqual(rain, QuestionSketch(tool: .rainTiming, dayOffset: 0, startHour: 15, hours: 2, dayCount: 1, focus: .rain, form: .yesNo))
         let jacket = QuestionSketchParser.sketch(AskSkylinePresets.questions[1], now: now, timeZone: tz)
-        XCTAssertEqual(jacket, QuestionSketch(tool: .hourlyWindow, dayOffset: 0, startHour: 18, hours: 6, dayCount: 1, focus: .jacket))
+        XCTAssertEqual(jacket, QuestionSketch(tool: .hourlyWindow, dayOffset: 0, startHour: 18, hours: 6, dayCount: 1, focus: .jacket, form: .yesNo))
         let yard = QuestionSketchParser.sketch(AskSkylinePresets.questions[2], now: now, timeZone: tz)
         XCTAssertEqual(yard.dayOffset, 0)
         XCTAssertEqual(yard.dayCount, 7)
@@ -49,8 +49,9 @@ final class AskSkylineTests: XCTestCase {
         XCTAssertEqual(tonight.startHour, 21)
         XCTAssertEqual(tonight.hours, 3)
         let week = QuestionSketchParser.sketch("Will it rain this week?", now: now, timeZone: tz)
-        XCTAssertEqual(week.tool, .dailySummary)
+        XCTAssertEqual(week.tool, .rainTiming)
         XCTAssertEqual(week.dayCount, 7)
+        XCTAssertEqual(week.form, .yesNo)
     }
 
     func testRainWindowUsesOnlyThoseHours() {

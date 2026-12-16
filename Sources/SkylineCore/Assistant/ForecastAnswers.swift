@@ -10,13 +10,20 @@ public struct ForecastAnswerDraft: Sendable, Equatable {
     public var anchors: [Double]
     /// Set for a yes/no decision (jacket, rain). Nil for everything else.
     public var expectsYes: Bool?
+    /// The question's shape. A model sentence that doesn't match is dropped.
+    public var form: QuestionForm
+    /// Words the phrasing has to keep, usually the day the fact is about.
+    public var mustMention: [String]
 
-    public init(toolText: String, spoken: String, canAnswer: Bool, anchors: [Double], expectsYes: Bool?) {
+    public init(toolText: String, spoken: String, canAnswer: Bool, anchors: [Double], expectsYes: Bool?,
+                form: QuestionForm = .describe, mustMention: [String] = []) {
         self.toolText = toolText
         self.spoken = spoken
         self.canAnswer = canAnswer
         self.anchors = anchors
         self.expectsYes = expectsYes
+        self.form = form
+        self.mustMention = mustMention
     }
 }
 
@@ -25,25 +32,35 @@ public enum ForecastAnswers {
     public static func draft(question: String, snapshot: ForecastGroundingSnapshot) -> ForecastAnswerDraft {
         let sketch = QuestionSketchParser.sketch(question, now: snapshot.now, timeZone: snapshot.report.timeZone)
         let args = sketch.arguments
-        switch sketch.focus {
-        case .overnightLow: return overnight(question, args, snapshot)
-        case .jacket: return jacket(args, snapshot)
-        case .rain: return rain(args, snapshot)
-        case .outdoor:
-            switch sketch.detail {
-            case "weekend": return weekend(args, snapshot)
-            case "nicest": return nicest(args, snapshot)
-            case "overview": return overview(args, snapshot)
-            default: return outdoor(args, snapshot)
+        let built: ForecastAnswerDraft
+        if let formed = ForecastAnswerForms.answer(question: question, sketch: sketch, snapshot: snapshot) {
+            built = formed
+        } else {
+            switch sketch.focus {
+            case .overnightLow: built = overnight(question, args, snapshot)
+            case .jacket: built = jacket(args, snapshot)
+            case .rain: built = rain(args, snapshot)
+            case .outdoor:
+                switch sketch.detail {
+                case "weekend": built = weekend(args, snapshot)
+                case "nicest": built = nicest(args, snapshot)
+                case "overview": built = overview(args, snapshot)
+                default: built = outdoor(args, snapshot)
+                }
+            case .confidence: built = confidence(args, snapshot)
+            case .hourly: built = hourly(args, snapshot)
+            case .sky, .wind, .snowIce, .humidity, .daylight, .uv:
+                built = topic(sketch.tool, args, snapshot)
+            case .conditions, .comparison, .explanation:
+                built = missing(.hourly, "That part of the forecast isn't available.")
+            case .unsupported:
+                let text = ForecastAssistantCopy.uncovered()
+                built = ForecastAnswerDraft(toolText: text, spoken: text, canAnswer: true, anchors: [], expectsYes: nil)
             }
-        case .confidence: return confidence(args, snapshot)
-        case .hourly: return hourly(args, snapshot)
-        case .sky, .wind, .snowIce, .humidity, .daylight, .uv:
-            return topic(sketch.tool, args, snapshot)
-        case .unsupported:
-            let text = ForecastAssistantCopy.uncovered()
-            return ForecastAnswerDraft(toolText: text, spoken: text, canAnswer: true, anchors: [], expectsYes: nil)
         }
+        var copy = built
+        copy.form = sketch.form
+        return copy
     }
 
     /// Sky, wind, snow, humidity, sunrise, and UV already come back as the sentence to say.
@@ -324,6 +341,12 @@ public enum ForecastAnswers {
             "I don't have sunrise or sunset in this forecast."
         case .uv:
             "UV isn't in this forecast."
+        case .conditions:
+            "I don't have that condition in this forecast."
+        case .comparison:
+            "I can't compare those from this forecast."
+        case .explanation:
+            "The forecast doesn't say why."
         case .unsupported:
             ForecastAssistantCopy.uncovered()
         }
@@ -355,12 +378,15 @@ public enum ForecastAnswerComposer {
         if lower.hasPrefix("low confidence") || lower.hasPrefix("medium confidence") || lower.hasPrefix("high confidence") {
             return false
         }
-        if text.filter({ $0 == "." || $0 == "!" }).count > 3 { return false }
+        if text.filter({ $0 == "." || $0 == "!" }).count > 4 { return false }
+        if !formMatches(lower, draft.form) { return false }
+        for phrase in draft.mustMention where !lower.contains(phrase.lowercased()) { return false }
         let padded = " \(lower) "
         let verbs = [" is ", " are ", " feels ", " feel ", " looks ", " look ", " will ", " won't ",
                      " should ", " need ", " needs ", " skip ", " stays ", " gets ", " drops ",
                      " differ ", " differs ", " agree ", " agrees ", " likely ", " want ", " wants ",
-                     " it's ", " there's ", " don't ", " have ", " run ", " runs "]
+                     " it's ", " there's ", " don't ", " doesn't ", " won't ", " isn't ", " have ", " run ", " runs ",
+                     " reaches ", " lasts ", " brings ", " continues ", " makes ", " worth "]
         let opens = lower.hasPrefix("yes") || lower.hasPrefix("no") || lower.hasPrefix("it ")
         guard opens || verbs.contains(where: { padded.contains($0) }) else { return false }
         guard ForecastAnswerGuard.measuresAreInToolText(answer: text, toolText: draft.toolText) else { return false }
@@ -376,5 +402,56 @@ public enum ForecastAnswerComposer {
             if !expects && saysYes && !saysNo { return false }
         }
         return true
+    }
+
+    /// A when answer names a time. A yes/no answer opens with yes or no. A which answer names a choice.
+    /// "No." is a yes/no answer. "No rain shows up" is a timing answer that the event never arrives.
+    static func formMatches(_ lower: String, _ form: QuestionForm) -> Bool {
+        let decision = lower.range(of: #"^(yes|no)\b\s*[.!:]"#, options: .regularExpression) != nil
+        switch form {
+        case .when:
+            if decision { return false }
+            return hasTimeCue(lower) || hasDenial(lower)
+        case .yesNo:
+            if lower.range(of: #"^(yes|no)\b"#, options: .regularExpression) != nil { return true }
+            let gaps = ["can't tell", "can't say", "cannot tell", "cannot say", "don't have", "do not have"]
+            return gaps.contains { lower.contains($0) }
+        case .which:
+            if decision { return false }
+            return hasChoice(lower)
+        case .comparison:
+            let words = ["than", "same", "warmer", "cooler", "colder", "hotter", "wetter", "drier", "windier", "nicer",
+                         "doesn't include", "does not include", "can't compare", "cannot compare", "versus"]
+            return words.contains { lower.contains($0) }
+        case .amount:
+            return !decision
+        case .explanation:
+            let words = ["doesn't say why", "does not say why", "can't say why", "cannot say why",
+                         "dew point", "wind chill", "means", "is the temperature", "ultraviolet", "pollen isn't"]
+            return words.contains { lower.contains($0) } || hasDenial(lower)
+        case .describe, .unsupported:
+            return true
+        }
+    }
+
+    private static func hasTimeCue(_ lower: String) -> Bool {
+        let cues = ["today", "tonight", "tomorrow", "morning", "afternoon", "evening", "night", "now",
+                    " am", " pm", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+                    "through", "until", "from ", "hour", "weekend", "week"]
+        return cues.contains { lower.contains($0) }
+    }
+
+    private static func hasDenial(_ lower: String) -> Bool {
+        let cues = ["doesn't", "does not", "don't", "do not", "isn't", "is not", "won't", "will not",
+                    "never", "not in", "no rain", "no snow", "no ice", "no freeze", "no thunder", "no fog",
+                    "no sunny", "no clear", "no wind", "shows up", "in this forecast", "isn't in"]
+        return cues.contains { lower.contains($0) }
+    }
+
+    private static func hasChoice(_ lower: String) -> Bool {
+        if hasTimeCue(lower) { return true }
+        let cues = ["no day", "no time", "none", "doesn't", "isn't a", "not a",
+                    "don't have", "do not have", "can't pick", "cannot pick", "can't say", "can't tell"]
+        return cues.contains { lower.contains($0) }
     }
 }
