@@ -1310,6 +1310,7 @@ final class RadarLayerView: NSView {
                     return
                 }
                 SkylineLog.radarLevel2("radar level2 site=USCOMP index=\(i) source=mrms draw=field")
+                self.publish(.mrms)
                 self.states[0].setSweep(rendered.image, rect: rendered.rect, token: token)
                 self.renderers[0]?.setNeedsDisplay()
             }
@@ -1717,7 +1718,8 @@ final class RadarLayerView: NSView {
     private func promotePendingIfReady() {
         guard let p = pending, p.isComplete(shownIndex(p), desired: desired) else { return }
         let shown = shownIndex(p)
-        guard RadarPolicy.hasDrawable(tiles: p.tiles[shown].count, grid: p.sweeps[shown] != nil) else { return }
+        let grid = p.sweeps[shown] != nil || p.mrms[shown] != nil
+        guard RadarPolicy.hasDrawable(tiles: p.tiles[shown].count, grid: grid) else { return }
         // Swap: the old set is released here, then the new one fills the rest of its loop.
         // A1b: a new scan or newest-frame upgrade bypasses `RadarPlayback.crossfade`. While the
         // loop is playing the swap is a hard cut; when it is not, one fade then the hand-back.
