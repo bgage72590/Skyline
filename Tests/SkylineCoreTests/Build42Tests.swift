@@ -46,16 +46,23 @@ final class Build42RadarPolicyTests: XCTestCase {
                           "a swap adds at most 4 frames, not a second loop")
     }
 
-    // 5. Draw order: current zoom last on zoom in and out.
+    // 5. One zoom per frame, and a zoom change waits until that zoom's visible tiles exist.
     func testCurrentZoomTilesAreDrawnLast() {
         let keys = [TileKey(z: 8, x: 1, y: 1), TileKey(z: 6, x: 0, y: 0), TileKey(z: 7, x: 0, y: 0), TileKey(z: 9, x: 2, y: 2)]
-        XCTAssertEqual(RadarPolicy.drawOrder(keys, currentZoom: 7).last?.z, 7, "zoom-out: finer z8/z9 leftovers drawn before")
-        XCTAssertEqual(RadarPolicy.drawOrder(keys, currentZoom: 9).last?.z, 9)
-        XCTAssertEqual(RadarPolicy.drawOrder(keys, currentZoom: 7).map(\.z), [6, 8, 9, 7])
+        XCTAssertEqual(RadarPolicy.drawOrder(keys, currentZoom: 7).map(\.z), [7])
+        XCTAssertEqual(RadarPolicy.drawOrder(keys, currentZoom: 9).map(\.z), [9])
+        let only = RadarPolicy.drawOrder(keys, currentZoom: 7)
+        XCTAssertEqual(only.count, 1)
+        XCTAssertEqual(only.first?.x, 0)
+        XCTAssertEqual(only.first?.y, 0)
         // Frame switch: showable only when every on-screen tile is resolved (no mixing of two frames).
         let d = [TileKey(z: 7, x: 0, y: 0), TileKey(z: 7, x: 1, y: 0)]
         XCTAssertFalse(RadarPolicy.isShowable(have: [d[0]], resolved: [], desired: d))
         XCTAssertTrue(RadarPolicy.isShowable(have: [d[0]], resolved: [d[1]], desired: d))
+        XCTAssertEqual(RadarPolicy.commitZoom(shown: 0, proposed: 8, have: [], resolved: [], visible: d), 8)
+        XCTAssertEqual(RadarPolicy.commitZoom(shown: 7, proposed: 8, have: [], resolved: [], visible: d), 7)
+        XCTAssertEqual(RadarPolicy.commitZoom(shown: 7, proposed: 8, have: [d[0]], resolved: [d[1]], visible: d), 8)
+        XCTAssertEqual(RadarPolicy.commitZoom(shown: 7, proposed: 7, have: [], resolved: [], visible: d), 7)
         XCTAssertFalse(RadarPolicy.hasDrawable(tiles: 0, grid: false))
         XCTAssertTrue(RadarPolicy.hasDrawable(tiles: 0, grid: true))
         XCTAssertTrue(RadarPolicy.hasDrawable(tiles: 2, grid: false))

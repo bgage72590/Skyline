@@ -40,15 +40,17 @@ public enum RadarPolicy {
         TileMath.zoom(fitting: visible, viewWidth: viewWidth, maxZ: maxZ, frames: 1, tileBudget: perFrameBudget)
     }
 
-    /// Draw order for one frame: other zooms first (coarser before finer), current zoom last, so a
-    /// leftover finer tile after a zoom-out never paints over the current tiles (review L5).
+    /// Tiles to draw for one frame: the current zoom only, in x/y order. A leftover from another zoom
+    /// is never painted, so one frame cannot mix resolutions.
     public static func drawOrder(_ keys: [TileKey], currentZoom: Int) -> [TileKey] {
-        keys.sorted { a, b in
-            let ac = a.z == currentZoom, bc = b.z == currentZoom
-            if ac != bc { return bc }
-            if a.z != b.z { return a.z < b.z }
-            return (a.x, a.y) < (b.x, b.y)
-        }
+        keys.filter { $0.z == currentZoom }.sorted { ($0.x, $0.y) < ($1.x, $1.y) }
+    }
+
+    /// Zoom actually drawn. Stay on `shown` until every visible tile of `proposed` is loaded or known
+    /// missing, and keep drawing `shown` in the meantime. `shown == 0` means nothing is committed yet.
+    public static func commitZoom(shown: Int, proposed: Int, have: Set<TileKey>, resolved: Set<TileKey>, visible: [TileKey]) -> Int {
+        if shown == 0 || proposed == shown { return proposed }
+        return isShowable(have: have, resolved: resolved, desired: visible) ? proposed : shown
     }
 
     /// Tiles a frame is allowed to show for the current view: only the current zoom's tiles, and only
