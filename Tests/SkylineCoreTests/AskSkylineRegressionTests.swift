@@ -173,6 +173,12 @@ final class AskSkylineRegressionTests: XCTestCase {
         XCTAssertTrue(cover.hasPrefix("Yes"), cover)
         XCTAssertTrue(cover.contains("28"), cover)
         XCTAssertTrue(cover.contains("Thursday"), cover)
+        XCTAssertTrue(cover.lowercased().contains("cover"), cover)
+
+        let inside = answer("should I bring the plants inside?", coldSnap())
+        XCTAssertTrue(inside.hasPrefix("Yes"), inside)
+        XCTAssertTrue(inside.lowercased().contains("inside"), inside)
+        XCTAssertFalse(inside.lowercased().contains("cover"), inside)
 
         let mild = answer("should I cover the plants for frost?", heatWave())
         XCTAssertTrue(mild.hasPrefix("No"), mild)
@@ -200,6 +206,13 @@ final class AskSkylineRegressionTests: XCTestCase {
         let none = answer("should I buy a snowblower?", calm())
         XCTAssertTrue(none.hasPrefix("No"), none)
         XCTAssertTrue(none.lowercased().contains("snow"), none)
+        XCTAssertTrue(none.lowercased().contains("week"), none)
+        XCTAssertTrue(none.lowercased().contains("winter"), none)
+
+        let swim = answer("can I swim tomorrow?", calm())
+        XCTAssertTrue(swim.hasPrefix("No"), swim)
+        XCTAssertTrue(swim.lowercased().contains("cool"), swim)
+        XCTAssertFalse(swim.contains("%"), swim)
 
         let salted = answer("is the road salted?", calm())
         XCTAssertTrue(salted.lowercased().contains("can't say"), salted)
@@ -208,6 +221,18 @@ final class AskSkylineRegressionTests: XCTestCase {
         let wear = answer("what should I wear to the wedding?", coldSnap())
         XCTAssertFalse(wear.contains("can't answer"), wear)
         XCTAssertTrue(wear.lowercased().contains("jacket") || wear.lowercased().contains("coat"), wear)
+    }
+
+    func testTheStatedReasonSupportsTheVerdict() {
+        for forecast in forecasts {
+            for item in Self.catalog {
+                let spoken = answer(item.question, forecast.snapshot)
+                XCTAssertTrue(
+                    ForecastAnswerForms.reasonSupportsVerdict(question: item.question, spoken: spoken),
+                    "\(forecast.name): \(item.question) → \(spoken)"
+                )
+            }
+        }
     }
 
     func testYesterdayIsNotInventedFromAnEarlierForecast() {

@@ -610,6 +610,41 @@ final class AskSkylineTests: XCTestCase {
         XCTAssertEqual(tomorrow.tool, .dailySummary)
     }
 
+    func testTodayActivitiesNameTheDryWindow() {
+        let snapshot = fixture()
+        let dog = ForecastAnswers.draft(question: "should I walk the dog?", snapshot: snapshot).spoken
+        XCTAssertTrue(dog.hasPrefix("Yes"), dog)
+        XCTAssertTrue(dog.lowercased().contains("dog"), dog)
+        XCTAssertTrue(dog.lowercased().contains("now"), dog)
+        XCTAssertTrue(dog.contains("3 PM"), dog)
+        XCTAssertTrue(dog.contains("4 PM"), dog)
+        XCTAssertTrue(ForecastAnswerForms.reasonSupportsVerdict(question: "should I walk the dog?", spoken: dog), dog)
+
+        let run = ForecastAnswers.draft(question: "should I go for a run this afternoon", snapshot: snapshot).spoken
+        XCTAssertTrue(run.hasPrefix("Yes"), run)
+        XCTAssertTrue(run.lowercased().contains("now"), run)
+        XCTAssertTrue(run.contains("3 PM"), run)
+        XCTAssertTrue(run.contains("4 PM"), run)
+
+        let swim = ForecastAnswers.draft(question: "can I swim tomorrow?", snapshot: snapshot).spoken
+        XCTAssertTrue(swim.hasPrefix("No"), swim)
+        XCTAssertTrue(swim.lowercased().contains("cool"), swim)
+        XCTAssertFalse(swim.contains("5%"), swim)
+        XCTAssertTrue(ForecastAnswerForms.reasonSupportsVerdict(question: "can I swim tomorrow?", spoken: swim), swim)
+
+        let inside = ForecastAnswers.draft(question: "should I bring the plants inside?", snapshot: snapshot).spoken
+        XCTAssertFalse(inside.lowercased().contains("cover"), inside)
+        XCTAssertTrue(inside.lowercased().contains("outside") || inside.lowercased().contains("inside"), inside)
+
+        let cover = ForecastAnswers.draft(question: "should I cover the plants for frost?", snapshot: snapshot).spoken
+        XCTAssertTrue(cover.lowercased().contains("cover"), cover)
+
+        let blower = ForecastAnswers.draft(question: "should I buy a snowblower?", snapshot: snapshot).spoken
+        XCTAssertTrue(blower.hasPrefix("No"), blower)
+        XCTAssertTrue(blower.lowercased().contains("week"), blower)
+        XCTAssertTrue(blower.lowercased().contains("winter"), blower)
+    }
+
     // MARK: Fixture
 
     /// Tuesday 2 PM, cloudy until Thursday morning, the shape of the Fairfield screenshot.

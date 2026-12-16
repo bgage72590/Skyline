@@ -553,12 +553,15 @@ public enum QuestionSketchParser {
             else if tokens.contains("until") || tokens.contains("till") { detail = "until" }
         }
 
-        // A "should I" with no day named means the hours still ahead, not the daily high that may already have passed.
-        let restOfToday = clock == nil && !daypart && explicitDay == nil
-            && !tokens.contains("tomorrow") && !tokens.contains("week") && !tokens.contains("weekend") && !tokens.contains("day")
-        if restOfToday && ((detail == "wear" || detail == "windows")
-            || (focus == .outdoor && form == .yesNo && !detail.isEmpty
-                && !["water", "cover", "snowblower", "roads", "windows", "wear"].contains(detail))) {
+        // A "should I" with no clock named means the hours still ahead, not the daily high that may already have passed.
+        // "is it a good day for a bike ride?" is still about today, so a shower at one hour is not a flat no.
+        let unscheduled = clock == nil && !daypart && explicitDay == nil
+            && !tokens.contains("tomorrow") && !tokens.contains("week") && !tokens.contains("weekend")
+        let restOfToday = unscheduled && !tokens.contains("day")
+        let todayActivity = unscheduled
+            && focus == .outdoor && form == .yesNo && !detail.isEmpty
+            && !["water", "cover", "snowblower", "roads", "windows", "wear"].contains(detail)
+        if (restOfToday && (detail == "wear" || detail == "windows")) || todayActivity {
             startHour = cal.component(.hour, from: now)
             hours = max(6, 24 - startHour)
             dayCount = 1
@@ -569,6 +572,13 @@ public enum QuestionSketchParser {
         if householdSpan && !scoped && dayCount < 4 {
             dayOffset = 0
             dayCount = 4
+            startHour = 0
+            hours = 24
+        }
+        // Buying a snowblower is a winter decision. Look at the whole week we actually have, and say so.
+        if detail == "snowblower" && !scoped {
+            dayOffset = 0
+            dayCount = 7
             startHour = 0
             hours = 24
         }
