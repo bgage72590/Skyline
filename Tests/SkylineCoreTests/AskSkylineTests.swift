@@ -25,9 +25,9 @@ final class AskSkylineTests: XCTestCase {
             XCTAssertEqual(QuestionSketchParser.sketch(question, now: now, timeZone: tz).tool, tool, question)
         }
         let rain = QuestionSketchParser.sketch(AskSkylinePresets.questions[0], now: now, timeZone: tz)
-        XCTAssertEqual(rain, QuestionSketch(tool: .rainTiming, dayOffset: 0, startHour: 15, hours: 2, dayCount: 1, focus: .rain))
+        XCTAssertEqual(rain, QuestionSketch(tool: .rainTiming, dayOffset: 0, startHour: 15, hours: 2, dayCount: 1, focus: .rain, form: .yesNo))
         let jacket = QuestionSketchParser.sketch(AskSkylinePresets.questions[1], now: now, timeZone: tz)
-        XCTAssertEqual(jacket, QuestionSketch(tool: .hourlyWindow, dayOffset: 0, startHour: 18, hours: 6, dayCount: 1, focus: .jacket))
+        XCTAssertEqual(jacket, QuestionSketch(tool: .hourlyWindow, dayOffset: 0, startHour: 18, hours: 6, dayCount: 1, focus: .jacket, form: .yesNo))
         let yard = QuestionSketchParser.sketch(AskSkylinePresets.questions[2], now: now, timeZone: tz)
         XCTAssertEqual(yard.dayOffset, 0)
         XCTAssertEqual(yard.dayCount, 7)
@@ -49,8 +49,9 @@ final class AskSkylineTests: XCTestCase {
         XCTAssertEqual(tonight.startHour, 21)
         XCTAssertEqual(tonight.hours, 3)
         let week = QuestionSketchParser.sketch("Will it rain this week?", now: now, timeZone: tz)
-        XCTAssertEqual(week.tool, .dailySummary)
+        XCTAssertEqual(week.tool, .rainTiming)
         XCTAssertEqual(week.dayCount, 7)
+        XCTAssertEqual(week.form, .yesNo)
     }
 
     func testRainWindowUsesOnlyThoseHours() {
@@ -550,7 +551,7 @@ final class AskSkylineTests: XCTestCase {
     }
 
     func testUncoveredQuestionsDoNotQuoteAnotherFact() async {
-        let question = "Should I water the plants?"
+        let question = "will my flight be on time?"
         let sketch = QuestionSketchParser.sketch(question, now: now, timeZone: tz)
         XCTAssertEqual(sketch.tool, .unsupported)
         let direct = ForecastGrounding.call(tool: .unsupported, arguments: sketch.arguments, snapshot: fixture())
@@ -589,14 +590,59 @@ final class AskSkylineTests: XCTestCase {
             ("How sure are you about Saturday?", .confidence),
             ("what's the temperature?", .hourlyWindow),
             ("what's the weather tomorrow?", .dailySummary),
-            ("Should I water the plants?", .unsupported)
+            ("will my flight be on time?", .unsupported),
+            ("Should I water the plants?", .dailySummary)
         ]
         for (question, tool) in routes {
             XCTAssertEqual(QuestionSketchParser.sketch(question, now: now, timeZone: tz).tool, tool, question)
         }
+        let watering = ForecastAnswers.draft(question: "Should I water the plants?", snapshot: fixture())
+        XCTAssertTrue(watering.spoken.hasPrefix("No"), watering.spoken)
+        XCTAssertTrue(watering.spoken.contains("0.20"), watering.spoken)
+        XCTAssertTrue(watering.spoken.contains("80"), watering.spoken)
+        let wedding = ForecastAnswers.draft(question: "what should I wear to the wedding?", snapshot: fixture())
+        XCTAssertTrue(wedding.spoken.lowercased().contains("coat"), wedding.spoken)
+        XCTAssertTrue(wedding.spoken.contains("45"), wedding.spoken)
+        XCTAssertFalse(wedding.spoken.contains("can't answer"), wedding.spoken)
+
         let tomorrow = QuestionSketchParser.sketch("what's the weather tomorrow?", now: now, timeZone: tz)
         XCTAssertEqual(tomorrow.dayOffset, 1)
         XCTAssertEqual(tomorrow.tool, .dailySummary)
+    }
+
+    func testTodayActivitiesNameTheDryWindow() {
+        let snapshot = fixture()
+        let dog = ForecastAnswers.draft(question: "should I walk the dog?", snapshot: snapshot).spoken
+        XCTAssertTrue(dog.hasPrefix("Yes"), dog)
+        XCTAssertTrue(dog.lowercased().contains("dog"), dog)
+        XCTAssertTrue(dog.lowercased().contains("now"), dog)
+        XCTAssertTrue(dog.contains("3 PM"), dog)
+        XCTAssertTrue(dog.contains("4 PM"), dog)
+        XCTAssertTrue(ForecastAnswerForms.reasonSupportsVerdict(question: "should I walk the dog?", spoken: dog), dog)
+
+        let run = ForecastAnswers.draft(question: "should I go for a run this afternoon", snapshot: snapshot).spoken
+        XCTAssertTrue(run.hasPrefix("Yes"), run)
+        XCTAssertTrue(run.lowercased().contains("now"), run)
+        XCTAssertTrue(run.contains("3 PM"), run)
+        XCTAssertTrue(run.contains("4 PM"), run)
+
+        let swim = ForecastAnswers.draft(question: "can I swim tomorrow?", snapshot: snapshot).spoken
+        XCTAssertTrue(swim.hasPrefix("No"), swim)
+        XCTAssertTrue(swim.lowercased().contains("cool"), swim)
+        XCTAssertFalse(swim.contains("5%"), swim)
+        XCTAssertTrue(ForecastAnswerForms.reasonSupportsVerdict(question: "can I swim tomorrow?", spoken: swim), swim)
+
+        let inside = ForecastAnswers.draft(question: "should I bring the plants inside?", snapshot: snapshot).spoken
+        XCTAssertFalse(inside.lowercased().contains("cover"), inside)
+        XCTAssertTrue(inside.lowercased().contains("outside") || inside.lowercased().contains("inside"), inside)
+
+        let cover = ForecastAnswers.draft(question: "should I cover the plants for frost?", snapshot: snapshot).spoken
+        XCTAssertTrue(cover.lowercased().contains("cover"), cover)
+
+        let blower = ForecastAnswers.draft(question: "should I buy a snowblower?", snapshot: snapshot).spoken
+        XCTAssertTrue(blower.hasPrefix("No"), blower)
+        XCTAssertTrue(blower.lowercased().contains("week"), blower)
+        XCTAssertTrue(blower.lowercased().contains("winter"), blower)
     }
 
     // MARK: Fixture
