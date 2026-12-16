@@ -913,6 +913,8 @@ final class RadarLayerView: NSView {
     private var renderers: [RadarOverlayRenderer?] = [nil]
     /// Frame index (in `active`) on screen; may lag `index` while the target frame is still loading.
     private var shownFrame: Int?
+    /// Frame the playback is waiting on, and when that wait started. Nil once that frame is shown.
+    private var waitTarget: (token: AnyHashable, since: CFTimeInterval)?
     private var fade = RadarCrossfade(shown: 0)
 
     /// One prefetched set of frames. A fresh-scan set loads as `pending` (shown frame + next 3 only,
@@ -1284,9 +1286,9 @@ final class RadarLayerView: NSView {
                                      waited: CACurrentMediaTime() - waitTarget!.since) else {
             // Review L2: a tile stuck neither loaded nor missing must not freeze the display while the
             // index moves on. Show the frame anyway after a short wait (its missing tiles fill in).
-            DispatchQueue.main.asyncAfter(deadline: .now() + RadarPolicy.incompleteTimeout + 0.05) { [weak self] in
-                guard let self, self.waitTarget?.token == token0 else { return }
-                self.showTarget(animated: true)
+            let retryAfter = RadarPolicy.incompleteTimeout + 0.05
+            DispatchQueue.main.asyncAfter(deadline: .now() + retryAfter) { [weak self] in
+                self?.showTargetIfStillWaiting(token0)
             }
             return
         }
@@ -1309,6 +1311,12 @@ final class RadarLayerView: NSView {
         commit(g, target, token: token, images: images)
         fade.finish()
         expandAhead()
+    }
+
+    /// Shows the waited frame again only while `token` is still the one being waited on.
+    private func showTargetIfStillWaiting(_ token: AnyHashable) {
+        guard waitTarget?.token == token else { return }
+        showTarget(animated: true)
     }
 
     /// Hands a frame to the overlay renderer. One zoom, in map space, so a pan cannot shift it.
