@@ -929,10 +929,13 @@ final class RadarLayerView: NSView {
         var provisional: [Set<TileKey>]
         let level2ID = UUID()
         var sweeps: [Level2Sweep?]
+        var mrms: [MRMSField?]
         var level2Task: Task<Void, Never>?
+        var mrmsTask: Task<Void, Never>?
 
         deinit {
             level2Task?.cancel()
+            mrmsTask?.cancel()
             RadarLayerView.liveTiles -= tiles.reduce(0) { $0 + $1.count }
         }
 
@@ -943,16 +946,18 @@ final class RadarLayerView: NSView {
             missing = Array(repeating: [], count: frames.count)
             provisional = Array(repeating: [], count: frames.count)
             sweeps = Array(repeating: nil, count: frames.count)
+            mrms = Array(repeating: nil, count: frames.count)
         }
 
-        /// A decoded Level II sweep stands in for the tiles that were cleared to show it.
-        func hasDecodedGrid(_ i: Int) -> Bool {
-            sweeps.indices.contains(i) && sweeps[i] != nil
+        /// A Level II sweep or an MRMS field replaces that frame's tiles. The two are never drawn together.
+        func hasGrid(_ i: Int) -> Bool {
+            guard sweeps.indices.contains(i) else { return false }
+            return sweeps[i] != nil || mrms[i] != nil
         }
 
         func isComplete(_ i: Int, desired: [TileKey]) -> Bool {
             guard tiles.indices.contains(i) else { return true }
-            if sweeps[i] != nil { return true }
+            if hasGrid(i) { return true }
             return RadarPolicy.isShowable(have: Set(tiles[i].keys), resolved: missing[i], desired: desired)
         }
     }
@@ -1039,6 +1044,7 @@ final class RadarLayerView: NSView {
         }
         if changed { updateTiles(allowZoomChange: false) }
         if let g = active, let i = shownFrame, g.sweeps[i] != nil { presentSweep(g, i) }
+        else if let g = active, let i = shownFrame, g.mrms[i] != nil { presentMRMS(g, i) }
     }
 
     /// Playback started/stopped needing the whole loop. The zoom is kept (playing never drops resolution).
@@ -1117,6 +1123,7 @@ final class RadarLayerView: NSView {
     private func applyShownFilter() {
         if let g = active, let i = shownFrame, g.frames.indices.contains(i) {
             states[0].setPrefersNearest(filterIsRaw(g.frames[i]))
+            if g.mrms[i] != nil { presentMRMS(g, i) }
         }
         renderers[0]?.setNeedsDisplay()
     }
@@ -1147,6 +1154,7 @@ final class RadarLayerView: NSView {
         updateTiles(allowZoomChange: true)
         showTarget(animated: false)
         startLevel2(generation)
+        startMRMS(generation)
     }
 
     /// Site frames decode Level II in the background. Tiles stay up until a sweep arrives, and stay up
@@ -1233,9 +1241,80 @@ final class RadarLayerView: NSView {
 
     /// The cached image already covers a screen past the edges. Rasterize again only once a pan leaves it.
     private func refreshSweepCoverage() {
-        guard let g = active, let i = shownFrame, g.sweeps[i] != nil, states[0].isSweep, let map else { return }
+        guard let g = active, let i = shownFrame, states[0].isSweep, let map else { return }
         if states[0].sweepContains(map.visibleMapRect) { return }
-        presentSweep(g, i)
+        if g.sweeps[i] != nil { presentSweep(g, i) }
+        else if g.mrms[i] != nil { presentMRMS(g, i) }
+    }
+
+    /// National frames decode MRMS in the background. The IEM composite stays up until a field arrives.
+    private func startMRMS(_ g: Generation) {
+        guard g.frames.contains(where: { MRMSFrameLoader.isComposite($0.urlTemplate) }) else { return }
+        let frames = g.frames
+        let shown = shownIndex(g)
+        let id = g.level2ID
+        g.mrmsTask = Task { [weak self] in
+            let stream = MRMSFrameLoader.fields(frames: frames, shown: shown)
+            for await loaded in stream {
+                let index = loaded.index
+                let field = loaded.field
+                DispatchQueue.main.async { [weak self] in
+                    self?.installMRMS(field, frame: index, generation: id)
+                }
+            }
+        }
+    }
+
+    private func installMRMS(_ field: MRMSField, frame i: Int, generation id: UUID) {
+        guard let g = [active, pending].compactMap({ $0 }).first(where: { $0.level2ID == id }),
+              g.mrms.indices.contains(i), g.mrms[i] == nil, g.sweeps[i] == nil else { return }
+        g.mrms[i] = field
+        let removed = g.tiles[i].count
+        g.tiles[i] = [:]
+        g.requested[i] = []
+        g.missing[i] = []
+        g.provisional[i] = []
+        Self.liveTiles -= removed
+        scheduleProgressReport()
+        guard g === active else { return }
+        if shownFrame == i || (shownFrame == nil && shownIndex(g) == i) { presentMRMS(g, i) }
+    }
+
+    /// Rasterize the composite off the main thread, then hard-cut. Nothing is added above the map.
+    private func presentMRMS(_ g: Generation, _ i: Int) {
+        guard let field = g.mrms[i], let map else { return }
+        states[0].setHidden(false)
+        fade.show(i, at: CACurrentMediaTime(), animated: false)
+        shownFrame = i
+        fade.finish()
+        sweepSerial += 1
+        let serial = sweepSerial
+        let visible = map.visibleMapRect
+        let template = g.frames[i].urlTemplate
+        let smooth = !filterIsRaw(g.frames[i])
+        let token = Self.token(g, i)
+        Task { [weak self, weak g] in
+            let precip: PrecipFlagField?
+            if let url = URL(string: template), let slot = RadarPrecipTag.slot(in: url) {
+                let store = await MainActor.run { RadarImageCache.shared.precipStore }
+                await store.demand(slot: slot)
+                precip = await store.fieldIfReady(slot: slot)
+            } else {
+                precip = nil
+            }
+            let rendered = MRMSFrameLoader.raster(field: field, visible: visible, precip: precip, smooth: smooth)
+            DispatchQueue.main.async { [weak self, weak g] in
+                guard let self, let g, self.sweepSerial == serial, self.active === g, self.shownFrame == i else { return }
+                guard let rendered else {
+                    SkylineLog.radarLevel2("radar level2 site=USCOMP index=\(i) source=mrms draw=failed")
+                    return
+                }
+                SkylineLog.radarLevel2("radar level2 site=USCOMP index=\(i) source=mrms draw=field")
+                self.publish(.mrms)
+                self.states[0].setSweep(rendered.image, rect: rendered.rect, token: token)
+                self.renderers[0]?.setNeedsDisplay()
+            }
+        }
     }
 
     private var sweepSerial = 0
@@ -1272,11 +1351,17 @@ final class RadarLayerView: NSView {
         let target = shownIndex(g)
         if target == shownFrame {
             if g.sweeps[target] != nil, !states[0].isSweep { presentSweep(g, target) }
+            else if g.mrms[target] != nil, !states[0].isSweep { presentMRMS(g, target) }
             waitTarget = nil
             return
         }
         if g.sweeps[target] != nil {
             presentSweep(g, target)
+            waitTarget = nil
+            return
+        }
+        if g.mrms[target] != nil {
+            presentMRMS(g, target)
             waitTarget = nil
             return
         }
@@ -1451,7 +1536,7 @@ final class RadarLayerView: NSView {
 
     /// The frame on screen gained or lost tiles (loading, pruning, zoom change): redraw it in place.
     private func refreshShown(_ key: TileKey? = nil) {
-        guard let g = active, let f = shownFrame, g.tiles.indices.contains(f), g.sweeps[f] == nil else { return }
+        guard let g = active, let f = shownFrame, g.tiles.indices.contains(f), !g.hasGrid(f) else { return }
         let token = Self.token(g, f)
         if let key, let image = g.tiles[f][key]?.image() {
             // Only the arriving tile is expanded here; a ring still expanding in the background joins later.
@@ -1513,14 +1598,14 @@ final class RadarLayerView: NSView {
         let proposed = RadarPolicy.zoom(visible: visible, viewWidth: Double(max(bounds.width - 2 * horizontalInset, 1)), maxZ: maxZ,
                                         perFrameBudget: Self.tileBudget)
         let before = zoom
-        let sweepShown: Bool = {
-            guard let g = active, let i = shownFrame, g.sweeps.indices.contains(i) else { return false }
-            return g.sweeps[i] != nil
+        let gridShown: Bool = {
+            guard let g = active, let i = shownFrame else { return false }
+            return g.hasGrid(i)
         }()
         func commitProposed() {
             if self.zoom == 0 { self.zoom = proposed; return }
             guard allowZoomChange, proposed != self.zoom else { return }
-            if sweepShown { self.zoom = proposed; return }
+            if gridShown { self.zoom = proposed; return }
             let proposedVisible = TileMath.tiles(covering: visible, z: proposed, margin: 0)
             self.zoom = RadarPolicy.commitZoom(shown: self.zoom, proposed: proposed, have: self.shownTileKeys(),
                                                resolved: self.shownResolved(), visible: proposedVisible)
@@ -1562,7 +1647,7 @@ final class RadarLayerView: NSView {
     private func request(_ keys: [TileKey], in g: Generation?, frames: [Int]) {
         guard let g else { return }
         for i in frames where g.frames.indices.contains(i) {
-            if g.sweeps[i] != nil { continue }
+            if g.hasGrid(i) { continue }
             let frame = g.frames[i]
             for key in keys where (g.tiles[i][key] == nil || g.provisional[i].contains(key))
                 && !g.missing[i].contains(key) && !g.requested[i].contains(key) {
@@ -1601,7 +1686,7 @@ final class RadarLayerView: NSView {
     }
 
     private func addTile(_ image: RadarTile, key: TileKey, frame i: Int, in g: Generation, provisional: Bool = false) {
-        if g.sweeps[i] != nil { return }
+        if g.hasGrid(i) { return }
         let replacing = g.tiles[i][key] != nil
         let acceptedZoom = key.z == zoom || key.z == pendingZoom
         guard (!replacing || g.provisional[i].contains(key)) && acceptedZoom else { return }
@@ -1633,7 +1718,8 @@ final class RadarLayerView: NSView {
     private func promotePendingIfReady() {
         guard let p = pending, p.isComplete(shownIndex(p), desired: desired) else { return }
         let shown = shownIndex(p)
-        guard RadarPolicy.hasDrawable(tiles: p.tiles[shown].count, grid: p.sweeps[shown] != nil) else { return }
+        let grid = p.sweeps[shown] != nil || p.mrms[shown] != nil
+        guard RadarPolicy.hasDrawable(tiles: p.tiles[shown].count, grid: grid) else { return }
         // Swap: the old set is released here, then the new one fills the rest of its loop.
         // A1b: a new scan or newest-frame upgrade bypasses `RadarPlayback.crossfade`. While the
         // loop is playing the swap is a hard cut; when it is not, one fade then the hand-back.
@@ -1690,7 +1776,7 @@ final class RadarLayerView: NSView {
         guard !needed.isEmpty else { return nil }
         var resolved = 0
         for i in needed {
-            if g.hasDecodedGrid(i) {
+            if g.hasGrid(i) {
                 resolved += desired.count
             } else {
                 resolved += desired.reduce(0) { $0 + ((g.tiles[i][$1] != nil || g.missing[i].contains($1)) ? 1 : 0) }
