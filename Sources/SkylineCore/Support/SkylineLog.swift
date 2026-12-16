@@ -12,6 +12,7 @@ public enum SkylineLog {
     public static let refresh = Logger(subsystem: subsystem, category: "refresh")
     public static let quota = Logger(subsystem: subsystem, category: "quota")
     public static let wintergrid = Logger(subsystem: subsystem, category: "wintergrid")
+    public static let radar = Logger(subsystem: subsystem, category: "radar")
     #endif
 
     public static func refreshSummary(dueFresh: Int, dueBackground: Int, windowVisible: Bool) {
@@ -76,6 +77,13 @@ public enum SkylineLog {
     public static func winterGridPublish(keyHash: String) {
         #if canImport(os)
         wintergrid.info("overlay key=\(keyHash, privacy: .public)")
+        #endif
+    }
+
+    /// One public line, already formatted (`radar level2 site=KOKX ...`). Nothing in it is redacted.
+    public static func radarLevel2(_ message: String) {
+        #if canImport(os)
+        radar.info("\(message, privacy: .public)")
         #endif
     }
 

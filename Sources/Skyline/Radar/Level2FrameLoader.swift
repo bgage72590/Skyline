@@ -52,9 +52,11 @@ enum Level2FrameLoader {
         let volumes = await Level2Index.shared.volumes(icao: icao)
         if Task.isCancelled { return }
         let matched = Level2Catalog.match(times: frames.map(\.time), volumes: volumes)
+        SkylineLog.radarLevel2("radar level2 site=\(icao) frames=\(frames.count) volumes=\(volumes.count) matched=\(matched.count)")
         var order: [Int] = []
         if frames.indices.contains(shown) { order.append(shown) }
         for i in frames.indices where i != shown && !frames[i].isForecast { order.append(i) }
+        let cache = SweepCache()
         await withTaskGroup(of: Loaded?.self) { group in
             var cursor = 0
             var inflight = 0
@@ -66,7 +68,21 @@ enum Level2FrameLoader {
                     let frame = frames[index]
                     let volume = matched[frame.time]
                     group.addTask {
-                        guard let volume, let sweep = await load(volume: volume, latitude: latitude, longitude: longitude, qc: qcTemplate(frame)) else { return nil }
+                        guard let volume else {
+                            let delta = volumes.map { Int(abs($0.time.timeIntervalSince(frame.time))) }.min() ?? -1
+                            SkylineLog.radarLevel2("radar level2 site=\(icao) index=\(index) source=iem reason=no-volume delta=\(delta)")
+                            return nil
+                        }
+                        if let hit = await cache.get(volume.prefix) {
+                            SkylineLog.radarLevel2("radar level2 site=\(icao) index=\(index) source=level2 volume=\(volume.prefix)")
+                            return Loaded(index: index, sweep: hit)
+                        }
+                        guard let sweep = await load(volume: volume, latitude: latitude, longitude: longitude, qc: qcTemplate(frame)) else {
+                            SkylineLog.radarLevel2("radar level2 site=\(icao) index=\(index) source=iem reason=decode-failed volume=\(volume.prefix)")
+                            return nil
+                        }
+                        await cache.set(volume.prefix, sweep)
+                        SkylineLog.radarLevel2("radar level2 site=\(icao) index=\(index) source=level2 volume=\(volume.prefix) radials=\(sweep.radialCount)")
                         return Loaded(index: index, sweep: sweep)
                     }
                 }
@@ -79,6 +95,12 @@ enum Level2FrameLoader {
                 pump()
             }
         }
+    }
+
+    private actor SweepCache {
+        private var sweeps: [String: Level2Sweep] = [:]
+        func get(_ prefix: String) -> Level2Sweep? { sweeps[prefix] }
+        func set(_ prefix: String, _ sweep: Level2Sweep) { sweeps[prefix] = sweep }
     }
 
     private static func qcTemplate(_ frame: RadarFrame) -> String? {

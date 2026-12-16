@@ -207,10 +207,49 @@ struct Level2Tests {
         let frames = [RadarFrame(time: scan, urlTemplate: "https://mesonet.agron.iastate.edu/tile/{z}/{x}/{y}.png#raw=abc")]
         let attached = Level2Catalog.attach(frames, volumes: volumes)
         #expect(attached[0].urlTemplate.hasSuffix("&l2=KOKX/384/20261216-022426"))
+        // A product minute a few minutes into the scan still belongs to that volume. 90 s did not.
+        let later = [RadarFrame(time: scan.addingTimeInterval(150), urlTemplate: frames[0].urlTemplate)]
+        #expect(Level2Catalog.attach(later, volumes: volumes)[0].urlTemplate.hasSuffix("&l2=KOKX/384/20261216-022426"))
+        let shared = Level2Catalog.match(times: [scan, scan.addingTimeInterval(150)], volumes: volumes)
+        #expect(shared.count == 2)
         let far = [RadarFrame(time: scan.addingTimeInterval(600), urlTemplate: frames[0].urlTemplate)]
         #expect(Level2Catalog.attach(far, volumes: volumes)[0].urlTemplate == frames[0].urlTemplate)
         let forecast = [RadarFrame(time: scan, urlTemplate: frames[0].urlTemplate, isForecast: true)]
         #expect(Level2Catalog.attach(forecast, volumes: volumes)[0].urlTemplate == frames[0].urlTemplate)
+    }
+
+    @Test func listingEncodesContinuationTokensAndFindsTheNewestWrappedId() throws {
+        let token = "a+b/c d&e"
+        let url = try #require(Level2Client.listURL(prefix: "KOKX/", token: token, maxKeys: 2, delimiter: "/"))
+        let text = url.absoluteString
+        #expect(text.contains("prefix=KOKX%2F"))
+        #expect(text.contains("continuation-token=a%2Bb%2Fc%20d%26e"))
+        #expect(text.contains("delimiter=%2F"))
+        #expect(!text.contains("+"))
+        let object = try #require(Level2Client.objectURL(key: "KOKX/398/20261216-034033-001-S"))
+        #expect(object.absoluteString.hasSuffix("/KOKX/398/20261216-034033-001-S"))
+        let ids = Level2Catalog.volumeIDs(site: "KOKX", prefixes: ["KOKX/", "KOKX/10/", "KOKX/2/", "KOKX/1/"])
+        #expect(ids == [1, 2, 10])
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let times = [0, 100, 500, 10, 20, 90].map { base.addingTimeInterval(TimeInterval($0)) }
+        #expect(Level2Catalog.indexOfNewest(times) == 2)
+        #expect(Level2Catalog.indexOfNewest([base.addingTimeInterval(500), base.addingTimeInterval(10)]) == 0)
+        #expect(Level2Catalog.indexOfNewest([base, base.addingTimeInterval(10), base.addingTimeInterval(20)]) == 2)
+        #expect(Level2Catalog.recentIDs([1, 2, 3, 10], newestIndex: 2, limit: 3) == [3, 2, 1])
+        #expect(Level2Catalog.recentIDs([1, 2, 3, 10], newestIndex: 0, limit: 3) == [1, 10, 3])
+    }
+
+    /// Opt-in: `SKYLINE_LEVEL2_LIVE=1 swift test --filter liveCatalog`. Confirms the bucket listing
+    /// reaches a volume from the last few minutes instead of dying on the second page.
+    @Test func liveCatalogFindsARecentVolume() async {
+        guard ProcessInfo.processInfo.environment["SKYLINE_LEVEL2_LIVE"] == "1" else { return }
+        let volumes = await Level2Index(ttl: 0).volumes(icao: "KOKX")
+        #expect(!volumes.isEmpty)
+        let newest = volumes.max { $0.time < $1.time }
+        #expect(newest != nil)
+        if let newest {
+            #expect(Date().timeIntervalSince(newest.time) < 20 * 60)
+        }
     }
 
     @Test func chunkBucketIsNotTheSharedClientAllowList() {

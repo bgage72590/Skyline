@@ -947,6 +947,11 @@ final class RadarLayerView: NSView {
             sweeps = Array(repeating: nil, count: frames.count)
         }
 
+        /// A decoded Level II sweep stands in for the tiles that were cleared to show it.
+        func hasDecodedGrid(_ i: Int) -> Bool {
+            sweeps.indices.contains(i) && sweeps[i] != nil
+        }
+
         func isComplete(_ i: Int, desired: [TileKey]) -> Bool {
             guard tiles.indices.contains(i) else { return true }
             if sweeps[i] != nil { return true }
@@ -1149,8 +1154,16 @@ final class RadarLayerView: NSView {
     /// Site frames decode Level II in the background. Tiles stay up until a sweep arrives, and stay up
     /// if the volume is gone or the decode fails.
     private func startLevel2(_ g: Generation) {
-        guard let site = g.frames.lazy.compactMap({ Level2FrameLoader.siteID($0.urlTemplate) }).first,
-              let station = NexradStation.station(id: site) else { return }
+        guard let site = g.frames.lazy.compactMap({ Level2FrameLoader.siteID($0.urlTemplate) }).first else {
+            let composite = g.frames.contains { $0.urlTemplate.contains("USCOMP") }
+            SkylineLog.radarLevel2("radar level2 source=iem reason=\(composite ? "composite" : "no-site")")
+            return
+        }
+        guard let station = NexradStation.station(id: site) else {
+            SkylineLog.radarLevel2("radar level2 site=\(site) source=iem reason=unknown-site")
+            return
+        }
+        SkylineLog.radarLevel2("radar level2 site=\(station.icao) reason=start frames=\(g.frames.count)")
         let frames = g.frames
         let shown = shownIndex(g)
         let id = g.level2ID
@@ -1177,6 +1190,7 @@ final class RadarLayerView: NSView {
         g.missing[i] = []
         g.provisional[i] = []
         Self.liveTiles -= removed
+        scheduleProgressReport()
         guard g === active else { return }
         if shownFrame == i || (shownFrame == nil && shownIndex(g) == i) { presentSweep(g, i) }
     }
@@ -1205,8 +1219,12 @@ final class RadarLayerView: NSView {
             }
             let rendered = Level2FrameLoader.raster(sweep: sweep, visible: visible, precip: precip)
             DispatchQueue.main.async { [weak self, weak g] in
-                guard let self, let g, self.sweepSerial == serial, self.active === g, self.shownFrame == i,
-                      let rendered else { return }
+                guard let self, let g, self.sweepSerial == serial, self.active === g, self.shownFrame == i else { return }
+                guard let rendered else {
+                    SkylineLog.radarLevel2("radar level2 site=\(sweep.site) index=\(i) source=level2 draw=failed")
+                    return
+                }
+                SkylineLog.radarLevel2("radar level2 site=\(sweep.site) index=\(i) source=level2 draw=sweep")
                 self.states[0].setSweep(rendered.image, rect: rendered.rect, token: token)
                 self.renderers[0]?.setNeedsDisplay()
             }
@@ -1514,6 +1532,10 @@ final class RadarLayerView: NSView {
     /// it would otherwise draw the new frame under the old copy for a moment).
     private func commit(_ g: Generation, _ i: Int, token: AnyHashable, images: [TileKey: CGImage], hidden: Bool = false,
                         redraw: Bool = true) {
+        if !hidden, g.frames.indices.contains(i), let site = Level2FrameLoader.siteID(g.frames[i].urlTemplate) {
+            let label = NexradStation.station(id: site)?.icao ?? site
+            SkylineLog.radarLevel2("radar level2 site=\(label) index=\(i) source=iem draw=tiles")
+        }
         if !hidden, redraw, incoming?.token == token { incoming = nil }
         states[0].setHidden(hidden)
         let nearest = g.frames.indices.contains(i) && filterIsRaw(g.frames[i])
@@ -1856,7 +1878,8 @@ final class RadarLayerView: NSView {
             guard let self else { return }
             self.progressScheduled = false
             guard self.reportsProgress, let playback = self.playback else { return }
-            playback.reportProgress(self.currentProgress())
+            guard let value = self.currentProgress() else { return }
+            playback.reportProgress(value)
         }
     }
 
@@ -1872,12 +1895,19 @@ final class RadarLayerView: NSView {
         return pending ?? active
     }
 
-    private func currentProgress() -> Double {
-        guard let g = progressGeneration(), !g.frames.isEmpty, !desired.isEmpty else { return 0 }
+    /// Nil when this map has no tile list yet, so it does not overwrite a loop another map already loaded.
+    /// A frame with a decoded sweep counts as finished: its tiles were cleared on purpose.
+    private func currentProgress() -> Double? {
+        guard let g = progressGeneration(), !g.frames.isEmpty, !desired.isEmpty else { return nil }
         let needed = neededFrames(g)
+        guard !needed.isEmpty else { return nil }
         var resolved = 0
         for i in needed {
-            resolved += desired.reduce(0) { $0 + ((g.tiles[i][$1] != nil || g.missing[i].contains($1)) ? 1 : 0) }
+            if g.hasDecodedGrid(i) {
+                resolved += desired.count
+            } else {
+                resolved += desired.reduce(0) { $0 + ((g.tiles[i][$1] != nil || g.missing[i].contains($1)) ? 1 : 0) }
+            }
         }
         return Double(resolved) / Double(needed.count * desired.count)
     }

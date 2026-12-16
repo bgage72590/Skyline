@@ -57,24 +57,28 @@ public enum Level2Catalog {
         return seen.values.sorted { $0.time < $1.time }
     }
 
-    /// Closest volume within `tolerance` (IEM scan times are whole minutes). A volume is used once.
-    public static func match(times: [Date], volumes: [Volume], tolerance: TimeInterval = 90) -> [Date: Volume] {
-        var used: Set<String> = []
+    /// One volume scan. IEM's product minute can land several minutes after the volume opens.
+    public static let matchTolerance: TimeInterval = 360
+
+    /// Closest volume that has already started (within 30 s of clock skew), else the closest start
+    /// inside `tolerance`. A 90 s window misses N0B minutes that fall in the middle of a 4–6 min scan.
+    /// Several frames may share one volume.
+    public static func match(times: [Date], volumes: [Volume], tolerance: TimeInterval = matchTolerance) -> [Date: Volume] {
         var out: [Date: Volume] = [:]
         for time in times {
-            guard let best = volumes
-                .filter({ !used.contains($0.prefix) && abs($0.time.timeIntervalSince(time)) <= tolerance })
-                .min(by: { abs($0.time.timeIntervalSince(time)) < abs($1.time.timeIntervalSince(time)) })
-            else { continue }
-            used.insert(best.prefix)
-            out[time] = best
+            let ranked = volumes.map { (volume: $0, delta: $0.time.timeIntervalSince(time)) }
+                .filter { abs($0.delta) <= tolerance }
+            let started = ranked.filter { $0.delta <= 30 }
+            let pool = started.isEmpty ? ranked : started
+            guard let best = pool.min(by: { abs($0.delta) < abs($1.delta) }) else { continue }
+            out[time] = best.volume
         }
         return out
     }
 
     /// Appends `#l2=` / `&l2=` on observed frames that have a volume. Forecast frames are unchanged.
     /// The fragment is never sent to IEM (`RadarQC.fragment` strips it). Unknown keys already survive retag.
-    public static func attach(_ frames: [RadarFrame], volumes: [Volume], tolerance: TimeInterval = 90) -> [RadarFrame] {
+    public static func attach(_ frames: [RadarFrame], volumes: [Volume], tolerance: TimeInterval = matchTolerance) -> [RadarFrame] {
         let hits = match(times: frames.map(\.time), volumes: volumes, tolerance: tolerance)
         return frames.map { frame in
             guard !frame.isForecast, let volume = hits[frame.time], !frame.urlTemplate.contains("l2=") else { return frame }
@@ -86,6 +90,7 @@ public enum Level2Catalog {
 
     public struct ListPage: Equatable, Sendable {
         public var keys: [String]
+        public var prefixes: [String]
         public var truncated: Bool
         public var token: String?
     }
@@ -93,8 +98,64 @@ public enum Level2Catalog {
     /// S3 ListObjectsV2. A small scanner, not a general XML parser: only `<Key>`, `<IsTruncated>` and
     /// `<NextContinuationToken>` are read.
     public static func parseList(_ xml: String) -> ListPage {
-        ListPage(keys: values("Key", in: xml), truncated: values("IsTruncated", in: xml).last == "true",
+        ListPage(keys: values("Key", in: xml), prefixes: values("Prefix", in: xml),
+                 truncated: values("IsTruncated", in: xml).last == "true",
                  token: values("NextContinuationToken", in: xml).last)
+    }
+
+    /// Volume ids from a delimiter listing (`KOKX/398/`). The search prefix itself (`KOKX/`) is skipped.
+    /// Ids increase with time and wrap (999 → 1); callers sort numerically, not lexicographically.
+    public static func volumeIDs(site: String, prefixes: [String]) -> [Int] {
+        let head = site.uppercased() + "/"
+        var seen: Set<Int> = []
+        var ids: [Int] = []
+        for raw in prefixes {
+            guard raw.uppercased().hasPrefix(head) else { continue }
+            var rest = raw.dropFirst(head.count)
+            if rest.hasSuffix("/") { rest = rest.dropLast() }
+            guard !rest.isEmpty, rest.allSatisfy(\.isNumber), let id = Int(rest), seen.insert(id).inserted else { continue }
+            ids.append(id)
+        }
+        ids.sort()
+        return ids
+    }
+
+    /// Index of the newest time. Numeric volume order is increasing, then drops once where the id wraps.
+    public static func indexOfNewest(_ times: [Date]) -> Int? {
+        guard let first = times.first else { return nil }
+        var lo = 0
+        var hi = times.count - 1
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let next = mid + 1 <= hi ? times[mid + 1] : nil
+            switch newestClimb(first: first, mid: mid, hi: hi, midTime: times[mid], nextTime: next) {
+            case .low(let value): lo = value
+            case .high(let value): hi = value
+            }
+        }
+        return lo
+    }
+
+    enum Climb { case low(Int), high(Int) }
+
+    static func newestClimb(first: Date, mid: Int, hi: Int, midTime: Date, nextTime: Date?) -> Climb {
+        if mid != 0, midTime < first { return .high(mid) }
+        if mid + 1 <= hi, let nextTime, midTime <= nextTime { return .low(mid + 1) }
+        return .high(mid)
+    }
+
+    /// `limit` ids beginning at `newestIndex`, walking backward through numeric order and wrapping once.
+    public static func recentIDs(_ ids: [Int], newestIndex: Int, limit: Int) -> [Int] {
+        guard ids.indices.contains(newestIndex), limit > 0 else { return [] }
+        var out: [Int] = []
+        var i = newestIndex
+        while out.count < limit && out.count < ids.count {
+            out.append(ids[i])
+            let prev = i == 0 ? ids.count - 1 : i - 1
+            if prev == newestIndex { break }
+            i = prev
+        }
+        return out
     }
 
     static func date(_ stamp: String) -> Date? {
