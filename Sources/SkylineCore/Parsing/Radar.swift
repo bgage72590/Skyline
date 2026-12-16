@@ -38,6 +38,24 @@ public enum RadarProvider: String, CaseIterable, Codable, Sendable, Identifiable
     }
 }
 
+/// What the map actually painted for the frame on screen. The provider string stays the IEM line,
+/// because a site frame can still fall back to those tiles.
+public enum RadarPictureSource: String, Sendable, Equatable {
+    case level2
+    case mrms
+    case iem
+    case rainViewer
+
+    public var attribution: String {
+        switch self {
+        case .level2: "Radar: NOAA NEXRAD Level II"
+        case .mrms: "Radar: NOAA MRMS"
+        case .iem: "Radar: NOAA NEXRAD via Iowa Environmental Mesonet"
+        case .rainViewer: "Radar: RainViewer"
+        }
+    }
+}
+
 /// One animation frame: a timestamp and an XYZ tile URL template with `{z}`, `{x}`, `{y}`.
 public struct RadarFrame: Hashable, Sendable, Identifiable {
     public var time: Date

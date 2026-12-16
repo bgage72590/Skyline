@@ -56,6 +56,9 @@ final class Build42RadarPolicyTests: XCTestCase {
         let d = [TileKey(z: 7, x: 0, y: 0), TileKey(z: 7, x: 1, y: 0)]
         XCTAssertFalse(RadarPolicy.isShowable(have: [d[0]], resolved: [], desired: d))
         XCTAssertTrue(RadarPolicy.isShowable(have: [d[0]], resolved: [d[1]], desired: d))
+        XCTAssertFalse(RadarPolicy.hasDrawable(tiles: 0, grid: false))
+        XCTAssertTrue(RadarPolicy.hasDrawable(tiles: 0, grid: true))
+        XCTAssertTrue(RadarPolicy.hasDrawable(tiles: 2, grid: false))
     }
 
     // 6. Crossfade state machine.

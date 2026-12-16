@@ -134,7 +134,7 @@ struct ExpandedRadarView: View {
                 .padding(12)
                 Spacer()
                 HStack(alignment: .bottom) {
-                    RadarLegend(provider: radar.provider, layer: radar.layer,
+                    RadarLegend(provider: radar.provider, picture: radar.pictureSource, layer: radar.layer,
                                 showsForecastNote: radar.hasForecastFrames,
                                 showingForecastFrame: radar.currentFrame?.isForecast == true,
                                 showsPrecipType: radar.showsPrecipTypeToggle && radar.precipType)
@@ -642,6 +642,8 @@ private struct ForecastHatch: View {
 /// labelled in dBZ with plain-English intensity. Forecast frames switch to the HRRR REFP precip-type ramp.
 struct RadarLegend: View {
     let provider: RadarProvider
+    /// The source that painted the frame on screen. Nil uses the provider line.
+    var picture: RadarPictureSource? = nil
     var layer: RadarLayer = .reflectivity
     var showsForecastNote = false
     /// When true, show REFP rain/snow/mix colours instead of the dBZ ramp.
@@ -746,7 +748,8 @@ struct RadarLegend: View {
                 HStack { Text("Light"); Spacer(); Text("Heavy") }
                     .font(.caption2).frame(width: 196).foregroundStyle(Glass.secondaryText)
             }
-            Text(provider.attribution).font(.system(size: 10)).foregroundStyle(Glass.secondaryText)
+            Text((picture ?? (provider == .rainViewer ? RadarPictureSource.rainViewer : .iem)).attribution)
+                .font(.system(size: 10)).foregroundStyle(Glass.secondaryText)
             if showsForecastNote, provider == .nexrad {
                 Text("After “Now”: NOAA HRRR precip-type forecast via IEM")
                     .font(.system(size: 10, weight: .semibold))
