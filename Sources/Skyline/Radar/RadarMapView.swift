@@ -955,11 +955,6 @@ final class RadarLayerView: NSView {
             return sweeps[i] != nil || mrms[i] != nil
         }
 
-        /// A decoded Level II sweep stands in for the tiles that were cleared to show it.
-        func hasDecodedGrid(_ i: Int) -> Bool {
-            sweeps.indices.contains(i) && sweeps[i] != nil
-        }
-
         func isComplete(_ i: Int, desired: [TileKey]) -> Bool {
             guard tiles.indices.contains(i) else { return true }
             if hasGrid(i) { return true }
@@ -1280,6 +1275,7 @@ final class RadarLayerView: NSView {
         g.missing[i] = []
         g.provisional[i] = []
         Self.liveTiles -= removed
+        scheduleProgressReport()
         guard g === active else { return }
         if shownFrame == i || (shownFrame == nil && shownIndex(g) == i) { presentMRMS(g, i) }
     }
@@ -1308,8 +1304,12 @@ final class RadarLayerView: NSView {
             }
             let rendered = MRMSFrameLoader.raster(field: field, visible: visible, precip: precip, smooth: smooth)
             DispatchQueue.main.async { [weak self, weak g] in
-                guard let self, let g, self.sweepSerial == serial, self.active === g, self.shownFrame == i,
-                      let rendered else { return }
+                guard let self, let g, self.sweepSerial == serial, self.active === g, self.shownFrame == i else { return }
+                guard let rendered else {
+                    SkylineLog.radarLevel2("radar level2 site=USCOMP index=\(i) source=mrms draw=failed")
+                    return
+                }
+                SkylineLog.radarLevel2("radar level2 site=USCOMP index=\(i) source=mrms draw=field")
                 self.states[0].setSweep(rendered.image, rect: rendered.rect, token: token)
                 self.renderers[0]?.setNeedsDisplay()
             }
@@ -1774,7 +1774,7 @@ final class RadarLayerView: NSView {
         guard !needed.isEmpty else { return nil }
         var resolved = 0
         for i in needed {
-            if g.hasDecodedGrid(i) {
+            if g.hasGrid(i) {
                 resolved += desired.count
             } else {
                 resolved += desired.reduce(0) { $0 + ((g.tiles[i][$1] != nil || g.missing[i].contains($1)) ? 1 : 0) }
