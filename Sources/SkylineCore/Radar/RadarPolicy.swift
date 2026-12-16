@@ -57,6 +57,12 @@ public enum RadarPolicy {
     public static func isShowable(have: Set<TileKey>, resolved: Set<TileKey>, desired: [TileKey]) -> Bool {
         desired.allSatisfy { have.contains($0) || resolved.contains($0) }
     }
+
+    /// A refresh may replace the picture on screen only when the new frame has a decoded grid or at
+    /// least one tile. An all-missing frame (a reset connection) is not a picture.
+    public static func hasDrawable(tiles: Int, grid: Bool) -> Bool {
+        grid || tiles > 0
+    }
 }
 
 /// Decoded-tile memory, for the 350 MB ceiling (review test 7, QA R1).

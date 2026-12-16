@@ -7,7 +7,7 @@ public enum RadarPrecipTag {
     public static let launchArgument = "SkylinePrecipType"
     public static let toggleTitle = "Precipitation type (rain / snow / hail)"
     public static let toggleHelp = "Colours snow blue and hail pink using NOAA MRMS. Rain keeps the usual colours. Freezing rain and sleet aren't identified."
-    public static let legendCaption = "Precip type: NOAA MRMS"
+    public static let legendCaption = "Snow and hail: NOAA MRMS"
     public static let caveat = "Freezing rain and sleet aren't identified."
     public static let snowLabel = "Snow"
     public static let hailLabel = "Hail"

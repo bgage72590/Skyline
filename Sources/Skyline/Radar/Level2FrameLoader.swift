@@ -31,16 +31,26 @@ enum Level2FrameLoader {
         }
     }
 
-    /// One image for the visible map plus a screen of margin, in map points, nearest-gate.
-    static func raster(sweep: Level2Sweep, visible: MKMapRect, precip: PrecipFlagField?) -> (image: CGImage, rect: MKMapRect)? {
+    /// One image for the visible map plus a margin, in the view's device pixels. Each gate is painted
+    /// as its wedge, so a 250 m gate that covers several screen pixels keeps a polar edge.
+    /// `pixelWidth` and `pixelHeight` are the visible map's device pixels (points × backing scale).
+    static func raster(sweep: Level2Sweep, visible: MKMapRect, precip: PrecipFlagField?,
+                       pixelWidth: Int, pixelHeight: Int) -> (image: CGImage, rect: MKMapRect)? {
         guard visible.size.width > 0, visible.size.height > 0 else { return nil }
-        let padded = MKMapRect(x: visible.origin.x - visible.size.width, y: visible.origin.y - visible.size.height,
-                               width: visible.size.width * 3, height: visible.size.height * 3)
+        let margin = 0.2
+        let factor = 1 + margin * 2
+        let padded = MKMapRect(x: visible.origin.x - visible.size.width * margin,
+                               y: visible.origin.y - visible.size.height * margin,
+                               width: visible.size.width * factor, height: visible.size.height * factor)
         let northWest = MKMapPoint(x: padded.minX, y: padded.minY).coordinate
         let southEast = MKMapPoint(x: padded.maxX, y: padded.maxY).coordinate
+        let fitted = Level2Rasterizer.fittedPixels(
+            width: Int((Double(max(pixelWidth, 1)) * factor).rounded()),
+            height: Int((Double(max(pixelHeight, 1)) * factor).rounded()))
         guard let rendered = Level2Rasterizer.render(
             sweep: sweep, north: northWest.latitude, west: northWest.longitude,
-            south: southEast.latitude, east: southEast.longitude, precip: precip)
+            south: southEast.latitude, east: southEast.longitude, precip: precip,
+            pixelWidth: fitted.0, pixelHeight: fitted.1)
         else { return nil }
         guard let image = cgImage(rendered) else { return nil }
         let rect = MKMapRect(x: rendered.mapX, y: rendered.mapY, width: rendered.mapWidth, height: rendered.mapHeight)

@@ -78,6 +78,13 @@ final class RadarPlayback {
     private(set) var progress: Double = 0
     private(set) var isLoadingIndex = false
     private(set) var errorMessage: String?
+    /// The source of the frame the following map last painted. Nil until that paint, so the legend
+    /// keeps the provider line while IEM tiles are still the picture.
+    private(set) var pictureSource: RadarPictureSource?
+
+    func notePicture(_ source: RadarPictureSource) {
+        if pictureSource != source { pictureSource = source }
+    }
     /// While the user drags the scrubber, frames switch without cross-fading.
     @ObservationIgnored var crossfade = true
     @ObservationIgnored private let sinks = NSHashTable<AnyObject>.weakObjects()
@@ -287,6 +294,10 @@ final class RadarPlayback {
             guard generation.isCurrent(token), requested == provider, requestedRange == range, requestedLayer == layer,
                   requestedStation == station else { return }
             loadedAt = Date()
+            if new.isEmpty, !frames.isEmpty {
+                errorMessage = "Radar unavailable."
+                return
+            }
             errorMessage = new.isEmpty ? "No radar frames available." : nil
             // Retag / RainViewer option before the upgrade check and the id compare (A4a). A same-level
             // refresh is not a new set. The masked blocky→smooth case still resets, matching today.

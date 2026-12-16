@@ -130,6 +130,18 @@ struct Level2Tests {
         let elapsed = start.duration(to: clock.now)
         let image = sharp!
         #expect(image.width <= 768 && image.height <= 768)
+        let wedge = Level2Rasterizer.render(sweep: sweep, north: center.latitude + window, west: center.longitude - window,
+                                            south: center.latitude - window, east: center.longitude + window,
+                                            pixelWidth: 320, pixelHeight: 320)
+        let painted = wedge!
+        #expect(painted.width == 320 && painted.height == 320)
+        let box = Self.opaqueBox(painted.rgba, width: painted.width)
+        #expect(box.area > box.count, "a diagonal gate is a wedge, not a filled rectangle")
+        #expect(RadarPictureSource.level2.attribution == "Radar: NOAA NEXRAD Level II")
+        #expect(RadarPictureSource.mrms.attribution == "Radar: NOAA MRMS")
+        #expect(RadarPictureSource.iem.attribution == RadarProvider.nexrad.attribution)
+        let fitted = Level2Rasterizer.fittedPixels(width: 8000, height: 5000)
+        #expect(fitted.0 <= 4096 && fitted.0 * fitted.1 <= 10_000_000)
         #expect(image.rgba.contains { $0 != 0 })
         let blocky = Level2Rasterizer.render(sweep: sweep, north: center.latitude + window, west: center.longitude - window,
                                              south: center.latitude - window, east: center.longitude + window,
@@ -368,6 +380,28 @@ struct Level2Tests {
         var i = 3
         while i < rgba.count { if rgba[i] > 0 { n += 1 }; i += 4 }
         return n
+    }
+
+    /// Opaque pixels and their bounding box. `area` is the box; a filled rectangle has `count == area`.
+    private static func opaqueBox(_ rgba: [UInt8], width: Int) -> (count: Int, area: Int) {
+        var count = 0
+        var minX = width
+        var maxX = 0
+        var minY = rgba.count
+        var maxY = 0
+        let height = width > 0 ? rgba.count / (width * 4) : 0
+        for y in 0..<height {
+            for x in 0..<width {
+                if rgba[(y * width + x) * 4 + 3] == 0 { continue }
+                count += 1
+                minX = min(minX, x)
+                maxX = max(maxX, x)
+                minY = min(minY, y)
+                maxY = max(maxY, y)
+            }
+        }
+        guard count > 0 else { return (0, 0) }
+        return (count, (maxX - minX + 1) * (maxY - minY + 1))
     }
 
     private static func writePPM(_ path: String, _ image: Level2Raster) {
