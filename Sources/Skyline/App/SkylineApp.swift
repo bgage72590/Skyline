@@ -10,13 +10,14 @@ struct SkylineApp: App {
     @State private var updates = UpdateActivity.shared
     /// Present only long enough for MenuBarLabel to capture openWindow and openSettings.
     /// The dropdown itself is an NSPanel owned by MenuBarController.
-    @State private var swiftUIMenuBarInstalled = true
+    @State private var swiftUIMenuBarInstalled: Bool
 
     init() {
         if CommandLine.arguments.contains("-SkylineStartProbe") {
             StartProbeRunner.exit()
         }
         // L23: start the request-rate clock at launch, not at the first request.
+        _swiftUIMenuBarInstalled = State(initialValue: true)
         _ = RequestStats.shared
         let created = WeatherStore.forApp()
         _store = State(initialValue: created)
