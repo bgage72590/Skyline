@@ -9,6 +9,7 @@ struct RadarCard: View {
     var namespace: Namespace.ID
     @Environment(WeatherStore.self) private var store
     @AppStorage(RadarOpacity.key) private var opacity = RadarOpacity.defaultValue
+    @AppStorage(RadarMapStyle.key) private var mapStyle = RadarMapStyle.defaultStyle
 
     var body: some View {
         let radar = store.radar
@@ -19,6 +20,7 @@ struct RadarCard: View {
                              smoothing: radar.smoothing,
                              maxNativeZoom: radar.provider.maximumNativeZoom, interactive: false,
                              spanDegrees: 3.2, opacity: opacity, pinText: pinText,
+                             mapStyle: mapStyle,
                              followsPlayback: !expanded, reportsProgress: !expanded,
                              alerts: alerts, focusedAlertID: nil)
                     .allowsHitTesting(false)
@@ -31,6 +33,7 @@ struct RadarCard: View {
                         // Badge on the leading edge so it never sits on top of the expand control.
                         if radar.currentFrame?.isForecast == true { ForecastHRRRBadge() }
                         Spacer(minLength: 8)
+                        RadarMapStyleControl(compact: true)
                         CircleButton(systemImage: "arrow.up.left.and.arrow.down.right", help: "Expand map") { expand() }
                     }
                     Spacer()
@@ -86,6 +89,7 @@ struct ExpandedRadarView: View {
     var mapOverscan: CGFloat = 0
     @Environment(WeatherStore.self) private var store
     @AppStorage(RadarOpacity.key) private var opacity = RadarOpacity.defaultValue
+    @AppStorage(RadarMapStyle.key) private var mapStyle = RadarMapStyle.defaultStyle
     @State private var selectedAlert: WeatherAlert?
     @State private var recenterToken = 0
 
@@ -154,7 +158,8 @@ struct ExpandedRadarView: View {
                          smoothing: radar.smoothing,
                          maxNativeZoom: radar.provider.maximumNativeZoom, interactive: true,
                          spanDegrees: radar.provider == .nexrad ? 5 : 9, opacity: opacity,
-                         pinText: pinText, followsPlayback: true, reportsProgress: true,
+                         pinText: pinText, mapStyle: mapStyle,
+                         followsPlayback: true, reportsProgress: true,
                          alerts: alerts, focusedAlertID: store.focusedAlertID,
                          horizontalOverscan: mapOverscan,
                          onAlertSelect: { id in
@@ -363,6 +368,26 @@ struct RadarOpacityControl: View {
     }
 }
 
+/// Dark or light basemap. Compact on the forecast card; labelled next to opacity on the expanded map.
+struct RadarMapStyleControl: View {
+    var compact = false
+    @AppStorage(RadarMapStyle.key) private var mapStyle = RadarMapStyle.defaultStyle
+
+    var body: some View {
+        Picker("Map", selection: $mapStyle) {
+            ForEach(RadarMapStyle.allCases) { style in
+                Text(style.label).tag(style)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .controlSize(compact ? .mini : .small)
+        .frame(width: compact ? 108 : 160)
+        .accessibilityLabel("Map")
+        .help("Dark or light base map under the radar")
+    }
+}
+
 struct RadarOptions: View {
     let radar: RadarPlayback
     @Binding var opacity: Double
@@ -419,6 +444,10 @@ struct RadarOptions: View {
                     .frame(width: 160)
                 }
                 .help("How far back the radar loop goes")
+            }
+            VStack(alignment: .trailing, spacing: 2) {
+                Text("Map").font(.caption2.weight(.semibold)).opacity(0.75)
+                RadarMapStyleControl()
             }
             VStack(alignment: .trailing, spacing: 2) {
                 Text("Radar opacity").font(.caption2.weight(.semibold)).opacity(0.75)
@@ -653,10 +682,18 @@ struct RadarLegend: View {
     @Environment(WeatherStore.self) private var store
 
     /// The ramp the map paints with (`RadarPalette`), so the legend always matches the radar.
-    static let nexradGradient: [Color] = RadarPalette.legendColors().map {
-        Color(red: Double($0.0) / 255, green: Double($0.1) / 255, blue: Double($0.2) / 255)
-    }
+    @AppStorage(RadarMapStyle.key) private var mapStyle = RadarMapStyle.defaultStyle
     static let nexradBarWidth: CGFloat = 196
+
+    private var nexradGradient: [Color] {
+        RadarPalette.legendColors(style: mapStyle).map {
+            Color(red: Double($0.0) / 255, green: Double($0.1) / 255, blue: Double($0.2) / 255)
+        }
+    }
+
+    private var snowSwatches: [(UInt8, UInt8, UInt8)] {
+        RadarPalette.legendColors(RadarPalette.snowStops(for: mapStyle), count: 5, range: 5...35)
+    }
 
     /// Horizontal position of `dbz` on the NEXRAD bar.
     static func nexradX(_ dbz: Double) -> CGFloat {
@@ -724,7 +761,7 @@ struct RadarLegend: View {
             Text(provider == .nexrad ? "REFLECTIVITY (dBZ)" : "PRECIPITATION")
                 .font(.caption2.weight(.semibold)).foregroundStyle(Glass.secondaryText)
             if provider == .nexrad {
-                LinearGradient(colors: Self.nexradGradient, startPoint: .leading, endPoint: .trailing)
+                LinearGradient(colors: nexradGradient, startPoint: .leading, endPoint: .trailing)
                     .frame(width: Self.nexradBarWidth, height: 8)
                     .clipShape(Capsule())
                 ZStack(alignment: .topLeading) {
@@ -763,8 +800,8 @@ struct RadarLegend: View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 8) {
                 HStack(spacing: 2) {
-                    ForEach(0..<RadarPrecipTag.legendSnow.count, id: \.self) { i in
-                        swatch(RadarPrecipTag.legendSnow[i])
+                    ForEach(0..<snowSwatches.count, id: \.self) { i in
+                        swatch(snowSwatches[i])
                     }
                     Text(RadarPrecipTag.snowLabel).font(.system(size: 10, weight: .medium))
                 }
