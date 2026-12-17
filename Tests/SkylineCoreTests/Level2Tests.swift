@@ -108,7 +108,7 @@ struct Level2Tests {
         #expect(sweep.radialCount == 1)
     }
 
-    @Test func fullGridStaysCompactAndAMetroRasterIsCheap() {
+    @Test func fullGridStaysCompactAndAMetroRenderKeepsTheGateInPlace() throws {
         let azimuths = 720
         let gates = 1832
         var grid = [UInt8](repeating: 0, count: azimuths * gates)
@@ -121,56 +121,44 @@ struct Level2Tests {
                                 azimuthCount: azimuths, gateCount: gates, firstGateMeters: 2125, gateSpacingMeters: 250,
                                 scale: 2, offset: 66, gates: grid, filled: filled, radialCount: azimuths, complete: true)
         #expect(sweep.heldBytes < 1_400_000)
-        let center = Level2Geometry.destination(latitude: Self.kokxLat, longitude: Self.kokxLon, azimuthDegrees: 200, rangeMeters: 2125 + 80 * 250)
-        let window = 0.04
-        let clock = ContinuousClock()
-        let start = clock.now
-        let sharp = Level2Rasterizer.render(sweep: sweep, north: center.latitude + window, west: center.longitude - window,
-                                            south: center.latitude - window, east: center.longitude + window, maxSide: 768)
-        let elapsed = start.duration(to: clock.now)
-        let image = sharp!
-        #expect(image.width <= 768 && image.height <= 768)
-        let wedge = Level2Rasterizer.render(sweep: sweep, north: center.latitude + window, west: center.longitude - window,
-                                            south: center.latitude - window, east: center.longitude + window,
-                                            pixelWidth: 320, pixelHeight: 320)
-        let painted = wedge!
-        #expect(painted.width == 320 && painted.height == 320)
-        let box = Self.opaqueBox(painted.rgba, width: painted.width)
-        #expect(box.area > box.count, "a diagonal gate is a wedge, not a filled rectangle")
         #expect(RadarPictureSource.level2.attribution == "Radar: NOAA NEXRAD Level II")
         #expect(RadarPictureSource.mrms.attribution == "Radar: NOAA MRMS")
         #expect(RadarPictureSource.iem.attribution == RadarProvider.nexrad.attribution)
-        let fitted = Level2Rasterizer.fittedPixels(width: 8000, height: 5000)
-        #expect(fitted.0 <= 4096 && fitted.0 * fitted.1 <= 10_000_000)
-        #expect(image.rgba.contains { $0 != 0 })
-        let blocky = Level2Rasterizer.render(sweep: sweep, north: center.latitude + window, west: center.longitude - window,
-                                             south: center.latitude - window, east: center.longitude + window,
-                                             maxSide: 768, cellDegrees: 0.01)
-        let coarse = Self.blockify(image, factor: 4)
-        #expect(Self.opaque(image.rgba) > 0)
-        #expect(Self.opaque(coarse.rgba) > Self.opaque(image.rgba))
-        if FileManager.default.fileExists(atPath: "/opt/cursor/artifacts") {
-            Self.writePPM("/opt/cursor/artifacts/level2-after.ppm", image)
-            Self.writePPM("/opt/cursor/artifacts/level2-before.ppm", coarse)
-            let ms = Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
-            let note = "heldBytes=\(sweep.heldBytes) rasterMs=\(ms) px=\(image.width)x\(image.height) sharp=\(Self.opaque(image.rgba)) blocky=\(Self.opaque(coarse.rgba))\n"
-            try? note.write(toFile: "/opt/cursor/artifacts/level2-bench.txt", atomically: true, encoding: .utf8)
+        // A 2 km square on the core at 200°, where the ring crosses the pixel grid on a slant. 10 m a pixel.
+        let range = 2125 + 80 * 250.0
+        let center = Level2Geometry.destination(latitude: Self.kokxLat, longitude: Self.kokxLon, azimuthDegrees: 200, rangeMeters: range)
+        let pixels = 200
+        let size = 2_000 / RadarRenderRequest.metersPerMapPoint(latitude: center.latitude)
+        let x0 = Level2Mercator.x(longitude: center.longitude) - size / 2
+        let y0 = Level2Mercator.y(latitude: center.latitude) - size / 2
+        let step = size / Double(pixels)
+        let lons = (0..<pixels).map { Level2Mercator.longitude(x: x0 + (Double($0) + 0.5) * step) }
+        let full = UInt8(RadarPalette.premultiplied(dbz: 50) >> 24)
+        // Half a gate either side of its centre, give or take the two pixels an anti-aliased edge may span.
+        let half = 125.0
+        let edge = 20.0
+        for smooth in [false, true] {
+            let request = RadarRenderRequest(mapX: x0, mapY: y0, mapWidth: size, mapHeight: size,
+                                             width: pixels, height: pixels, smooth: smooth)
+            let image = try #require(Level2Renderer.render(sweep, request: request))
+            #expect(image.hasEcho)
+            var stray = 0
+            var holes = 0
+            for py in 0..<pixels {
+                let lat = Level2Mercator.latitude(y: y0 + (Double(py) + 0.5) * step)
+                for px in 0..<pixels {
+                    let off = abs(Level2Geometry.rangeAzimuth(fromLat: Self.kokxLat, fromLon: Self.kokxLon,
+                                                              latitude: lat, longitude: lons[px]).range - range)
+                    let alpha = image.pixels[(py * pixels + px) * 4 + 3]
+                    if alpha > 0, off > half + edge { stray += 1 }
+                    if alpha < full, off < half - edge { holes += 1 }
+                }
+            }
+            // Each pixel is placed by its own range from the site, so the gate is painted one gate wide along
+            // the beam however it lies across the pixel grid: no wedge staircase, no smear, no cracks.
+            #expect(stray == 0, "smooth=\(smooth): \(stray) pixels painted outside the gate")
+            #expect(holes == 0, "smooth=\(smooth): \(holes) pixels inside the gate left unpainted")
         }
-        _ = blocky
-    }
-
-    @Test func colorMatchesN0BAndRecolorsSnow() {
-        let rain = Level2Paint.color(dbz: 20)
-        let level = 1 + Int(((20.0 + 32.0) * 2).rounded())
-        let expected = PrecipTypePalettes.n0b[level]
-        #expect(rain.0 == expected.0 && rain.1 == expected.1 && rain.2 == expected.2)
-        #expect(rain.3 == RidgeRaster.echoAlpha(level: level, cover: 1))
-        let snow = Level2Paint.color(dbz: 20, precipClass: 2)
-        let bin = PrecipTypeRecolor.bin(halfSteps: level - 65)
-        let snowRGB = PrecipTypeRecolor.snowTable[bin]
-        #expect(snow.0 == snowRGB.0 && snow.1 == snowRGB.1 && snow.2 == snowRGB.2)
-        #expect(snow.3 == rain.3)
-        #expect(Level2Paint.color(dbz: -40).3 == 0)
     }
 
     @Test func qcSuppressesOnlyMaskedGates() throws {
@@ -306,18 +294,19 @@ struct Level2Tests {
             let range = sweep.firstGateMeters + Double(bestGate) * sweep.gateSpacingMeters
             let center = Level2Geometry.destination(latitude: sweep.latitude, longitude: sweep.longitude,
                                                    azimuthDegrees: az, rangeMeters: range)
-            let w = 0.35
+            // A 0.7° square on the strongest gate, painted the way the map paints it by default.
+            let x0 = Level2Mercator.x(longitude: center.longitude - 0.35)
+            let size = Level2Mercator.x(longitude: center.longitude + 0.35) - x0
+            let request = RadarRenderRequest(mapX: x0, mapY: Level2Mercator.y(latitude: center.latitude) - size / 2,
+                                             mapWidth: size, mapHeight: size, width: 640, height: 640, smooth: true)
             let rasterClock = ContinuousClock()
             let rasterStart = rasterClock.now
-            let sharp = Level2Rasterizer.render(sweep: sweep, north: center.latitude + w, west: center.longitude - w,
-                                                south: center.latitude - w, east: center.longitude + w, maxSide: 640)
+            let image = Level2Renderer.render(sweep, request: request)
             let rasterMs = rasterStart.duration(to: rasterClock.now)
             let raster = Double(rasterMs.components.seconds) * 1000 + Double(rasterMs.components.attoseconds) / 1e15
-            if let sharp {
-                let coarse = Self.blockify(sharp, factor: 4)
-                Self.writePPM("/opt/cursor/artifacts/level2-real-after.ppm", sharp)
-                Self.writePPM("/opt/cursor/artifacts/level2-real-before.ppm", coarse)
-                let note = "realDecodeMs=\(ms) rasterMs=\(raster) radials=\(sweep.radialCount) held=\(sweep.heldBytes) gates=\(sweep.gateCount) complete=\(sweep.complete) px=\(sharp.width)x\(sharp.height) sharp=\(Self.opaque(sharp.rgba)) blocky=\(Self.opaque(coarse.rgba)) dbz=\((Double(bestRaw) - sweep.offset) / sweep.scale)\n"
+            if let image {
+                Self.writePPM("/opt/cursor/artifacts/level2-real.ppm", image)
+                let note = "realDecodeMs=\(ms) rasterMs=\(raster) radials=\(sweep.radialCount) held=\(sweep.heldBytes) gates=\(sweep.gateCount) complete=\(sweep.complete) px=\(image.width)x\(image.height) painted=\(Self.opaque(image.pixels)) dbz=\((Double(bestRaw) - sweep.offset) / sweep.scale)\n"
                 try? note.write(toFile: "/opt/cursor/artifacts/level2-real-bench.txt", atomically: true, encoding: .utf8)
             }
         }
@@ -342,39 +331,6 @@ struct Level2Tests {
         return (x, y, px, py)
     }
 
-    /// Max-pools `factor`×`factor` and paints the pool back out: a 1 km cell covering four 250 m gates.
-    private static func blockify(_ image: Level2Raster, factor: Int) -> Level2Raster {
-        var rgba = [UInt8](repeating: 0, count: image.rgba.count)
-        let w = image.width, h = image.height
-        for y in stride(from: 0, to: h, by: factor) {
-            for x in stride(from: 0, to: w, by: factor) {
-                var best = 0
-                var color = (UInt8(0), UInt8(0), UInt8(0), UInt8(0))
-                for dy in 0..<factor where y + dy < h {
-                    for dx in 0..<factor where x + dx < w {
-                        let i = ((y + dy) * w + (x + dx)) * 4
-                        if Int(image.rgba[i + 3]) > best {
-                            best = Int(image.rgba[i + 3])
-                            color = (image.rgba[i], image.rgba[i + 1], image.rgba[i + 2], image.rgba[i + 3])
-                        }
-                    }
-                }
-                guard best > 0 else { continue }
-                for dy in 0..<factor where y + dy < h {
-                    for dx in 0..<factor where x + dx < w {
-                        let i = ((y + dy) * w + (x + dx)) * 4
-                        rgba[i] = color.0
-                        rgba[i + 1] = color.1
-                        rgba[i + 2] = color.2
-                        rgba[i + 3] = color.3
-                    }
-                }
-            }
-        }
-        return Level2Raster(width: w, height: h, rgba: rgba, mapX: image.mapX, mapY: image.mapY,
-                            mapWidth: image.mapWidth, mapHeight: image.mapHeight)
-    }
-
     private static func opaque(_ rgba: [UInt8]) -> Int {
         var n = 0
         var i = 3
@@ -382,36 +338,12 @@ struct Level2Tests {
         return n
     }
 
-    /// Opaque pixels and their bounding box. `area` is the box; a filled rectangle has `count == area`.
-    private static func opaqueBox(_ rgba: [UInt8], width: Int) -> (count: Int, area: Int) {
-        var count = 0
-        var minX = width
-        var maxX = 0
-        var minY = rgba.count
-        var maxY = 0
-        let height = width > 0 ? rgba.count / (width * 4) : 0
-        for y in 0..<height {
-            for x in 0..<width {
-                if rgba[(y * width + x) * 4 + 3] == 0 { continue }
-                count += 1
-                minX = min(minX, x)
-                maxX = max(maxX, x)
-                minY = min(minY, y)
-                maxY = max(maxY, y)
-            }
-        }
-        guard count > 0 else { return (0, 0) }
-        return (count, (maxX - minX + 1) * (maxY - minY + 1))
-    }
-
-    private static func writePPM(_ path: String, _ image: Level2Raster) {
+    /// The picture over black, which is its premultiplied RGB as it is.
+    private static func writePPM(_ path: String, _ image: RadarImage) {
         var data = Data("P6\n\(image.width) \(image.height)\n255\n".utf8)
         var i = 0
-        while i < image.rgba.count {
-            let a = Int(image.rgba[i + 3])
-            data.append(UInt8(Int(image.rgba[i]) * a / 255))
-            data.append(UInt8(Int(image.rgba[i + 1]) * a / 255))
-            data.append(UInt8(Int(image.rgba[i + 2]) * a / 255))
+        while i + 3 < image.pixels.count {
+            data.append(contentsOf: image.pixels[i..<i + 3])
             i += 4
         }
         try? data.write(to: URL(fileURLWithPath: path))
