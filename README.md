@@ -177,6 +177,37 @@ one `CALayer` per frame (tile sublayers positioned in MapKit map points). On pan
 layers just move; on zoom the old zoom level's tiles stay up (scaled) until the new level is complete.
 A new set of scans (every ~5 min) is built hidden and swapped in only once loaded.
 
+### How the radar is painted
+
+In the US the picture is drawn on device from the radar data itself, not from pre-coloured tiles:
+the nearest site's NEXRAD Level II lowest tilt (250 m gates) and, for the national view, the NOAA MRMS
+0.01° composite. `Level2Renderer` and `MRMSRenderer` (`SkylineCore/Radar/RadarFieldRenderer.swift`)
+paint one bitmap for the visible map plus a 20 % margin:
+
+* **Every pixel is filtered over its own footprint.** Smooth (the default) weighs nearby gates or
+  cells with a tent kernel: bilinear interpolation when zoomed in, an alias-free average when zoomed
+  out. Raw uses each gate's exact coverage of the pixel, so gates keep their own values with
+  anti-aliased edges. Echo coverage is tracked apart from intensity, so the edge of the rain is
+  anti-aliased at about one pixel instead of blurred.
+* **Level II noise is evened out before interpolation** (smooth only): each gate is averaged along the
+  beam over about one azimuth-bin width, then 1-2-1 across radials, so gate noise doesn't stretch into
+  streaks. A narrow beam blockage (a run of radials 15 dB+ under their neighbourhood, at most 4° wide;
+  KOKX loses about 305.5°–307.5°, straight over Fairfield County) is filled across from both sides.
+* **Resolution follows the zoom.** The bitmap uses the screen's backing scale while the data is finer
+  than a point, and one pixel per point once a gate or cell is bigger than a point. A settled zoom
+  that changes the needed resolution, or a pan past the margin, paints again; a pinch scales the
+  current picture with linear filtering until it settles.
+* **Off the main thread.** Rows are painted on every core (Level II about 80 ms for a full Retina
+  window on a 4-core Linux VM; the MRMS regional view about 15 ms). While the loop plays, the next
+  frame is painted ahead for the same view, so each step is a swap.
+* **One colour ramp** (`RadarPalette`) for Level II, MRMS, the legend and the IEM placeholder tiles,
+  made for the dark map: echo under 5 dBZ (clear air, clutter) stays off the map, light rain fades in
+  through alpha, and a heavier echo is never darker or fainter than a lighter one. Snow (MRMS
+  PrecipFlag) has its own ramp that starts lower and turns white rather than dark blue.
+
+IEM tiles remain the placeholder until a sweep or field decodes, and the fallback when one doesn't;
+they are repainted into the same ramp. Smoothing is saved as `radarSmoothing.v2` (default Smooth).
+
 
 ## Radar and forecast extras (batch 5)
 
@@ -316,8 +347,8 @@ Radar stress test (in-process, no synthetic input): `-SkylineOpenRadar YES -Skyl
 -SkylineStressQuit YES` expands/collapses, plays/pauses, scrubs, zooms and changes opacity, logging
 `[stress]` progress and memory to stdout. Overscan hit-test: `-SkylineHitTest YES` (wide layout)
 checks the map ignores scroll over the forecast column (`[hittest] … PASS|FAIL`). The radar opacity slider (card and expanded map) is saved
-as `radarOpacity.v2` (default 60 %, adjustable 5–100 %); the radar is drawn with normal (source-over) compositing over a
-full-emphasis dark map, so roads and town names read through the rain. The idle radar keeps only the shown frame in
+as `radarOpacity.v3` (default 80 %, adjustable 5–100 %; light echoes are already translucent in the colour ramp); the
+radar is drawn with normal (source-over) compositing under MapKit's place names on a muted dark map. The idle radar keeps only the shown frame in
 memory; the whole loop is loaded when you press Play or scrub (Play during loading is queued: "starts at 100 %").
 Failed radar tiles are retried after a back-off, after wake and when the network returns. With the main window closed,
 its content (map, radar, background) is torn down and only the menu-bar location refreshes, every 30 min or more.

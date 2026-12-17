@@ -1,9 +1,7 @@
-import CoreGraphics
 import Foundation
-import MapKit
 import SkylineCore
 
-/// Loads NOAA MRMS composite reflectivity for national frames and rasterizes the visible map rect.
+/// Loads NOAA MRMS composite reflectivity for national frames. `RadarGridJob` paints it for the visible map.
 /// IEM `USCOMP-N0Q` tiles stay up until a field arrives, and stay up if the listing or the decode fails.
 enum MRMSFrameLoader {
     struct Loaded: Sendable {
@@ -25,22 +23,6 @@ enum MRMSFrameLoader {
             }
             continuation.onTermination = { _ in task.cancel() }
         }
-    }
-
-    /// One image for the visible map plus a screen of margin, in map points.
-    static func raster(field: MRMSField, visible: MKMapRect, precip: PrecipFlagField?, smooth: Bool) -> (image: CGImage, rect: MKMapRect)? {
-        guard visible.size.width > 0, visible.size.height > 0 else { return nil }
-        let padded = MKMapRect(x: visible.origin.x - visible.size.width, y: visible.origin.y - visible.size.height,
-                               width: visible.size.width * 3, height: visible.size.height * 3)
-        let northWest = MKMapPoint(x: padded.minX, y: padded.minY).coordinate
-        let southEast = MKMapPoint(x: padded.maxX, y: padded.maxY).coordinate
-        guard let rendered = MRMSRasterizer.render(
-            field: field, north: northWest.latitude, west: northWest.longitude,
-            south: southEast.latitude, east: southEast.longitude, precip: precip, smooth: smooth)
-        else { return nil }
-        guard let image = cgImage(rendered) else { return nil }
-        let rect = MKMapRect(x: rendered.mapX, y: rendered.mapY, width: rendered.mapWidth, height: rendered.mapHeight)
-        return (image, rect)
     }
 
     private static func produce(frames: [RadarFrame], shown: Int, continuation: AsyncStream<Loaded>.Continuation) async {
@@ -123,26 +105,5 @@ enum MRMSFrameLoader {
         let month = parts.month ?? 0
         let day = parts.day ?? 0
         return String(format: "%04d%02d%02d", year, month, day)
-    }
-
-    private static func cgImage(_ raster: Level2Raster) -> CGImage? {
-        let count = raster.width * raster.height
-        guard raster.width > 0, raster.height > 0, raster.rgba.count == count * 4 else { return nil }
-        var premul = [UInt8](repeating: 0, count: raster.rgba.count)
-        var i = 0
-        while i < raster.rgba.count {
-            let a = Int(raster.rgba[i + 3])
-            premul[i] = UInt8(Int(raster.rgba[i]) * a / 255)
-            premul[i + 1] = UInt8(Int(raster.rgba[i + 1]) * a / 255)
-            premul[i + 2] = UInt8(Int(raster.rgba[i + 2]) * a / 255)
-            premul[i + 3] = raster.rgba[i + 3]
-            i += 4
-        }
-        guard let provider = CGDataProvider(data: Data(premul) as CFData),
-              let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        return CGImage(width: raster.width, height: raster.height, bitsPerComponent: 8, bitsPerPixel: 32,
-                       bytesPerRow: raster.width * 4, space: space,
-                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 }

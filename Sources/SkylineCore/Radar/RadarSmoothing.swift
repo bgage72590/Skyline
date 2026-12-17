@@ -1,16 +1,17 @@
 import Foundation
 
-/// How smooth already-fetched radar looks. New key `radarSmoothing.v1` (nothing migrates).
-/// 0 is Raw, 1 is today's full smooth. The slider steps by 0.1, and tiles are rendered at that
-/// quantized `q` — never at a live in-between value.
+/// How smooth already-fetched radar looks. 0 is Raw (each gate or cell as measured), 1 is full smooth
+/// (interpolated, the default). The slider steps by 0.1, and tiles are rendered at that quantized `q`
+/// — never at a live in-between value. Level II sweeps and the MRMS composite are painted smooth at
+/// any `q` above 0. Key v2 moved the default from Raw to Smooth for everyone once.
 ///
 /// Local single-site N0B carries `q` in the fragment (`#raw=…&sm=N&qc=…`), which is never sent to
 /// the server. The national composite and a site that fell back to it change no URLs: only the
 /// display filter, and only at 0. RainViewer flips `0_1` / `1_1` in the path. HRRR and MRMS totals
 /// stay on today's smooth path at every `q`.
 public enum RadarSmoothing {
-    public static let key = "radarSmoothing.v1"
-    public static let defaultValue = 0.0
+    public static let key = "radarSmoothing.v2"
+    public static let defaultValue = 1.0
     public static let range: ClosedRange<Double> = 0...1
     public static let step = 0.1
     /// Slider drags wait this long after the last notch before any frame is rebuilt (80…100 ms).
@@ -27,7 +28,7 @@ public enum RadarSmoothing {
         case smooth
     }
 
-    /// Clamp into `0...1`, then snap to the nearest tenth (11 levels). Non-finite values are Raw.
+    /// Clamp into `0...1`, then snap to the nearest tenth (11 levels). Non-finite values are the default.
     public static func quantize(_ t: Double) -> Double {
         guard t.isFinite else { return defaultValue }
         let clamped = min(range.upperBound, max(range.lowerBound, t))
@@ -39,7 +40,7 @@ public enum RadarSmoothing {
         Int((quantize(q) * 10).rounded())
     }
 
-    /// Stored level, quantized and clamped. Missing key → Raw. Does not write.
+    /// Stored level, quantized and clamped. Missing key → the default (Smooth). Does not write.
     public static func stored(in defaults: UserDefaults = .standard) -> Double {
         guard defaults.object(forKey: key) != nil else { return defaultValue }
         return quantize(defaults.double(forKey: key))

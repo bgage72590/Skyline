@@ -7,8 +7,8 @@ struct Level2Tests {
     private static let kokxLat = 40.865528
     private static let kokxLon = -72.863914
 
-    @Test func smoothingDefaultStaysRaw() {
-        #expect(RadarSmoothing.defaultValue == 0)
+    @Test func smoothingDefaultIsSmooth() {
+        #expect(RadarSmoothing.defaultValue == 1)
     }
 
     @Test func gateCenterRoundTrips() {

@@ -329,12 +329,12 @@ struct RadarTimeLabel: View {
     }
 }
 
-/// Persisted radar-layer opacity. Default 60 % (normal source-over compositing since batch 2, so the
-/// old screen-blend value doesn't carry over: a new key gives everyone the new default once), and it
-/// goes down to 5 % to check a road or town under heavy rain.
+/// Persisted radar-layer opacity, down to 5 % to check a road or town under heavy rain. Default 80 %:
+/// light echoes are already translucent in `RadarPalette`, and at 60 % every colour washed out to khaki
+/// on the dark map. A new key (v3) gives everyone the new default once.
 enum RadarOpacity {
-    static let key = "radarOpacity.v2"
-    static let defaultValue = 0.6
+    static let key = "radarOpacity.v3"
+    static let defaultValue = 0.8
     static let range: ClosedRange<Double> = 0.05...1.0
 }
 
@@ -652,15 +652,17 @@ struct RadarLegend: View {
     var showsPrecipType = false
     @Environment(WeatherStore.self) private var store
 
-    static let nexradStops: [(dbz: Int, color: Color)] = [
-        (5, Color(red: 0.25, green: 0.91, blue: 0.91)), (10, Color(red: 0.0, green: 0.62, blue: 0.96)),
-        (15, Color(red: 0.0, green: 0.0, blue: 0.96)), (20, Color(red: 0.0, green: 0.96, blue: 0.0)),
-        (25, Color(red: 0.0, green: 0.78, blue: 0.0)), (30, Color(red: 0.0, green: 0.56, blue: 0.0)),
-        (35, Color(red: 1.0, green: 1.0, blue: 0.0)), (40, Color(red: 0.91, green: 0.75, blue: 0.0)),
-        (45, Color(red: 1.0, green: 0.56, blue: 0.0)), (50, Color(red: 1.0, green: 0.0, blue: 0.0)),
-        (55, Color(red: 0.84, green: 0.0, blue: 0.0)), (60, Color(red: 0.75, green: 0.0, blue: 0.0)),
-        (65, Color(red: 1.0, green: 0.0, blue: 1.0)), (70, Color(red: 0.6, green: 0.33, blue: 0.79)),
-    ]
+    /// The ramp the map paints with (`RadarPalette`), so the legend always matches the radar.
+    static let nexradGradient: [Color] = RadarPalette.legendColors().map {
+        Color(red: Double($0.0) / 255, green: Double($0.1) / 255, blue: Double($0.2) / 255)
+    }
+    static let nexradBarWidth: CGFloat = 196
+
+    /// Horizontal position of `dbz` on the NEXRAD bar.
+    static func nexradX(_ dbz: Double) -> CGFloat {
+        let range = RadarPalette.legendRange
+        return CGFloat((dbz - range.lowerBound) / (range.upperBound - range.lowerBound)) * nexradBarWidth
+    }
 
     var body: some View {
         if layer.isRainfallTotal { rainfallLegend }
@@ -722,23 +724,22 @@ struct RadarLegend: View {
             Text(provider == .nexrad ? "REFLECTIVITY (dBZ)" : "PRECIPITATION")
                 .font(.caption2.weight(.semibold)).foregroundStyle(Glass.secondaryText)
             if provider == .nexrad {
-                HStack(spacing: 0) {
-                    ForEach(Self.nexradStops, id: \.dbz) { stop in
-                        Rectangle().fill(stop.color).frame(width: 14, height: 8)
+                LinearGradient(colors: Self.nexradGradient, startPoint: .leading, endPoint: .trailing)
+                    .frame(width: Self.nexradBarWidth, height: 8)
+                    .clipShape(Capsule())
+                ZStack(alignment: .topLeading) {
+                    ForEach(RadarPalette.legendTicks, id: \.self) { v in
+                        Text("\(v)").fixedSize().offset(x: Self.nexradX(Double(v)) - 6)
                     }
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 2))
-                HStack(spacing: 0) {
-                    ForEach([5, 20, 35, 50, 65], id: \.self) { v in
-                        Text("\(v)").frame(width: 42, alignment: .leading)
-                    }
-                }
+                .frame(width: Self.nexradBarWidth, height: 12, alignment: .topLeading)
                 .font(.system(size: 10, weight: .medium)).monospacedDigit()
-                HStack(spacing: 0) {
-                    Text("Light").frame(width: 70, alignment: .leading)
-                    Text("Moderate").frame(width: 56, alignment: .leading)
-                    Text("Heavy · hail").frame(width: 70, alignment: .leading)
+                ZStack(alignment: .topLeading) {
+                    Text("Light").fixedSize()
+                    Text("Moderate").fixedSize().offset(x: Self.nexradX(30))
+                    Text("Heavy · hail").fixedSize().offset(x: Self.nexradX(47))
                 }
+                .frame(width: Self.nexradBarWidth, height: 12, alignment: .topLeading)
                 .font(.system(size: 10)).foregroundStyle(Glass.secondaryText)
                 if showsPrecipType { precipTypeRow }
             } else {

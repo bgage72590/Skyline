@@ -1,0 +1,187 @@
+import Foundation
+
+/// Reflectivity colours for the dark base map. Level II, the MRMS composite, the NEXRAD legend and
+/// the IEM placeholder tiles all paint from this one ramp, so a loop never changes colour scheme
+/// when a frame's source changes.
+///
+/// The NWS N0B table it replaces was made for a light map: on the dark map its moderate rain went
+/// darker as it got heavier (dark green at 35 dBZ, maroon at 60 dBZ), and every bin down to −31.5 dBZ
+/// was painted as grey fog. Here a heavier echo is never less visible than a lighter one, colours
+/// blend continuously between stops, and light echoes fade in through alpha instead of greys.
+public enum RadarPalette {
+    /// One colour stop. RGB is straight (not premultiplied); `alpha` is 0…1.
+    public struct Stop: Sendable, Equatable {
+        public var dbz: Double
+        public var red: UInt8
+        public var green: UInt8
+        public var blue: UInt8
+        public var alpha: Double
+
+        public init(_ dbz: Double, _ red: UInt8, _ green: UInt8, _ blue: UInt8, _ alpha: Double = 1) {
+            self.dbz = dbz
+            self.red = red
+            self.green = green
+            self.blue = blue
+            self.alpha = alpha
+        }
+    }
+
+    /// Rain (and untyped echo). Transparent at 5 dBZ, so clear-air return and clutter stay off the map.
+    public static let rain: [Stop] = [
+        Stop(5, 80, 180, 160, 0),
+        Stop(10, 78, 186, 150, 0.38),
+        Stop(15, 66, 196, 118, 0.60),
+        Stop(20, 56, 206, 86, 0.78),
+        Stop(25, 48, 214, 64, 0.90),
+        Stop(30, 70, 226, 52, 0.97),
+        Stop(35, 180, 230, 40),
+        Stop(38, 248, 228, 40),
+        Stop(42, 255, 196, 32),
+        Stop(46, 255, 138, 32),
+        Stop(50, 244, 64, 42),
+        Stop(55, 210, 24, 64),
+        Stop(60, 224, 52, 172),
+        Stop(65, 176, 92, 240),
+        Stop(70, 228, 200, 255),
+        Stop(75, 255, 255, 255),
+    ]
+
+    /// Snow returns less power than rain at the same rate, so the ramp starts lower and is opaque by
+    /// 25 dBZ. Heavy snow turns white rather than dark blue, which the dark map would swallow.
+    public static let snow: [Stop] = [
+        Stop(0, 180, 210, 255, 0),
+        Stop(5, 170, 205, 255, 0.45),
+        Stop(10, 145, 190, 255, 0.65),
+        Stop(15, 115, 172, 255, 0.80),
+        Stop(20, 88, 150, 255, 0.90),
+        Stop(25, 70, 128, 252),
+        Stop(30, 120, 150, 255),
+        Stop(35, 200, 215, 255),
+        Stop(45, 255, 255, 255),
+    ]
+
+    /// Hail keeps the committed pink ramp (`PrecipTypeRecolor.hailTable`, 2.5 dBZ bins), opaque.
+    public static let hail: [Stop] = PrecipTypeRecolor.hailTable.enumerated().map { i, c in
+        Stop(Double(i) * 2.5, c.0, c.1, c.2, 1)
+    }
+
+    /// Echo below this is treated as no echo by the renderers (both ramps are transparent there).
+    public static let echoFloorDBZ = 0.0
+
+    /// Straight RGBA for a reflectivity. `precipClass` is the MRMS PrecipFlag class: 2 snow, 3 hail,
+    /// anything else rain.
+    public static func color(dbz: Double, precipClass: UInt8 = 0) -> (UInt8, UInt8, UInt8, UInt8) {
+        let p = premultiplied(dbz: dbz, precipClass: precipClass)
+        let a = Int(p >> 24)
+        guard a > 0 else { return (0, 0, 0, 0) }
+        func un(_ v: UInt32) -> UInt8 { UInt8(min(255, (Int(v & 0xFF) * 255 + a / 2) / a)) }
+        return (un(p), un(p >> 8), un(p >> 16), UInt8(a))
+    }
+
+    /// Premultiplied RGBA packed little-endian (R in the low byte), for writing straight into a
+    /// premultiplied-last bitmap. Looked up in 0.1 dBZ steps.
+    @inline(__always)
+    public static func premultiplied(dbz: Double, precipClass: UInt8 = 0) -> UInt32 {
+        guard dbz.isFinite else { return 0 }
+        let index = Int(((dbz - lutMinDBZ) * lutStepsPerDBZ).rounded())
+        let clamped = min(max(index, 0), lutCount - 1)
+        switch precipClass {
+        case 2: return snowLUT[clamped]
+        case 3: return hailLUT[clamped]
+        default: return rainLUT[clamped]
+        }
+    }
+
+    /// Straight colour of a ramp at `dbz`, interpolated between stops (linear in sRGB, which is close
+    /// enough with stops this near each other). Below the first stop it is transparent; above the
+    /// last it holds the last colour.
+    public static func interpolate(_ stops: [Stop], dbz: Double) -> (r: Double, g: Double, b: Double, a: Double) {
+        guard let first = stops.first, let last = stops.last, dbz.isFinite else { return (0, 0, 0, 0) }
+        if dbz <= first.dbz { return (Double(first.red), Double(first.green), Double(first.blue), 0) }
+        if dbz >= last.dbz { return (Double(last.red), Double(last.green), Double(last.blue), last.alpha) }
+        for i in 1..<stops.count where dbz <= stops[i].dbz {
+            let a = stops[i - 1], b = stops[i]
+            let t = (dbz - a.dbz) / max(b.dbz - a.dbz, 1e-9)
+            func mix(_ x: UInt8, _ y: UInt8) -> Double { Double(x) + (Double(y) - Double(x)) * t }
+            return (mix(a.red, b.red), mix(a.green, b.green), mix(a.blue, b.blue), a.alpha + (b.alpha - a.alpha) * t)
+        }
+        return (Double(last.red), Double(last.green), Double(last.blue), last.alpha)
+    }
+
+    // MARK: Lookup tables
+
+    static let lutMinDBZ = -10.0
+    static let lutMaxDBZ = 90.0
+    static let lutStepsPerDBZ = 10.0
+    static let lutCount = Int(((lutMaxDBZ - lutMinDBZ) * lutStepsPerDBZ).rounded()) + 1
+
+    static let rainLUT = table(rain)
+    static let snowLUT = table(snow)
+    static let hailLUT = table(hail)
+
+    private static func table(_ stops: [Stop]) -> [UInt32] {
+        (0..<lutCount).map { i in
+            let dbz = lutMinDBZ + Double(i) / lutStepsPerDBZ
+            let c = interpolate(stops, dbz: dbz)
+            let a = (c.a * 255).rounded()
+            guard a >= 1 else { return 0 }
+            func pre(_ v: Double) -> UInt32 { UInt32(min(255, max(0, (v * a / 255).rounded()))) }
+            return pre(c.r) | pre(c.g) << 8 | pre(c.b) << 16 | UInt32(a) << 24
+        }
+    }
+
+    // MARK: Legend
+
+    /// Ticks under the NEXRAD legend bar, and the range the bar spans.
+    public static let legendRange: ClosedRange<Double> = 5...75
+    public static let legendTicks: [Int] = [10, 20, 30, 40, 50, 60, 70]
+
+    /// Evenly spaced opaque colours for a gradient bar (the map's alpha ramp is left out so light
+    /// echoes stay readable on the legend chip).
+    public static func legendColors(_ stops: [Stop] = rain, count: Int = 29,
+                                    range: ClosedRange<Double> = legendRange) -> [(UInt8, UInt8, UInt8)] {
+        guard count > 1 else { return [] }
+        return (0..<count).map { i in
+            let dbz = range.lowerBound + (range.upperBound - range.lowerBound) * Double(i) / Double(count - 1)
+            let c = interpolate(stops, dbz: max(dbz, (stops.first?.dbz ?? 0) + 0.01))
+            return (UInt8(c.r.rounded()), UInt8(c.g.rounded()), UInt8(c.b.rounded()))
+        }
+    }
+
+    // MARK: Placeholder tiles
+
+    /// Repaints an IEM N0Q/N0B tile (8-bit RGBA) from its palette colours into this ramp, so the
+    /// placeholder shown before a Level II sweep or MRMS field, or for a frame that never gets one,
+    /// matches them. Pixels whose colour is not an IEM reflectivity colour (snow and hail recolours)
+    /// keep theirs. `premultiplied` buffers are repainted where alpha is 255, the only place their
+    /// palette colour is exact (a QC-mask edge keeps its colour). Returns the pixels repainted.
+    @discardableResult
+    public static func repaintIEM(rgba: inout [UInt8], premultiplied: Bool = false) -> Int {
+        var changed = 0
+        var i = 0
+        while i + 3 < rgba.count {
+            defer { i += 4 }
+            let alpha = Int(rgba[i + 3])
+            guard alpha > 0, !premultiplied || alpha == 255,
+                  let half = PrecipTypeRecolor.halfSteps(r: rgba[i], g: rgba[i + 1], b: rgba[i + 2]) else { continue }
+            let c = color(dbz: Double(half) / 2)
+            // The tile's alpha is the N0B light-echo ramp times its edge coverage and QC mask. Keep
+            // the coverage, and let this ramp's alpha replace the N0B one.
+            let interior = max(1, Int(RidgeRaster.echoAlpha(level: half + 65, cover: 1)))
+            let cover = min(255, alpha * 255 / interior)
+            let a = (cover * Int(c.3) + 127) / 255
+            if premultiplied {
+                rgba[i] = UInt8((Int(c.0) * a + 127) / 255)
+                rgba[i + 1] = UInt8((Int(c.1) * a + 127) / 255)
+                rgba[i + 2] = UInt8((Int(c.2) * a + 127) / 255)
+            } else {
+                rgba[i] = c.0
+                rgba[i + 1] = c.1
+                rgba[i + 2] = c.2
+            }
+            rgba[i + 3] = UInt8(a)
+            changed += 1
+        }
+        return changed
+    }
+}
