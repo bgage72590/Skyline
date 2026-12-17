@@ -60,17 +60,36 @@ struct MRMSTests {
     @Test func rasterPaintsTheEchoAndLeavesTheGap() throws {
         let field = try #require(MRMSDecoder.decode(Data(synthetic())))
         let spec = field.spec
-        let north = spec.lat0 + spec.delta
-        let south = spec.lat0 - 2 * spec.delta
-        let west = spec.lon0 - spec.delta
-        let east = spec.lon0 + 5 * spec.delta
-        let raw = try #require(MRMSRasterizer.render(field: field, north: north, west: west, south: south, east: east))
-        let smooth = try #require(MRMSRasterizer.render(field: field, north: north, west: west, south: south, east: east, smooth: true))
-        let rawOpaque = opaque(raw)
-        let smoothOpaque = opaque(smooth)
-        #expect(rawOpaque > 0)
-        #expect(smoothOpaque > rawOpaque)
-        #expect(raw.rgba.contains { $0 != 0 })
+        // A square over the 4×2 grid and its edge, 20 pixels to a cell across.
+        let x0 = Level2Mercator.x(longitude: spec.lon0 - 1.5 * spec.delta)
+        let size = Level2Mercator.x(longitude: spec.lon0 + 4.5 * spec.delta) - x0
+        let y0 = Level2Mercator.y(latitude: spec.lat0 - 0.5 * spec.delta) - size / 2
+        // The pixel holding the centre of grid cell (row, col).
+        func cell(_ image: RadarImage, _ row: Int, _ col: Int) -> [UInt8] {
+            let x = Int((Level2Mercator.x(longitude: spec.lon0 + Double(col) * spec.delta) - x0) / size * Double(image.width))
+            let y = Int((Level2Mercator.y(latitude: spec.lat0 - Double(row) * spec.delta) - y0) / size * Double(image.height))
+            let i = (y * image.width + x) * 4
+            return Array(image.pixels[i..<i + 4])
+        }
+        func rgba(_ c: UInt32) -> [UInt8] { [UInt8(c & 0xFF), UInt8((c >> 8) & 0xFF), UInt8((c >> 16) & 0xFF), UInt8(c >> 24)] }
+        for smooth in [false, true] {
+            let request = RadarRenderRequest(mapX: x0, mapY: y0, mapWidth: size, mapHeight: size,
+                                             width: 120, height: 120, smooth: smooth)
+            let image = try #require(MRMSRenderer.render(field, request: request))
+            #expect(image.hasEcho)
+            // Each row's strongest echo lands on its own cell (row 1 is the Sub-filtered one).
+            #expect(cell(image, 0, 1)[3] > 0, "smooth=\(smooth)")
+            #expect(cell(image, 1, 3)[3] > 0, "smooth=\(smooth)")
+            // The cells with no echo stay clear: the corner, the gap after the echo, and the gap in row 1.
+            #expect(cell(image, 0, 0)[3] == 0, "smooth=\(smooth)")
+            #expect(cell(image, 0, 2)[3] == 0, "smooth=\(smooth)")
+            #expect(cell(image, 1, 2)[3] == 0, "smooth=\(smooth)")
+            if !smooth {
+                // Raw paints a cell in its own colour.
+                #expect(cell(image, 0, 1) == rgba(RadarPalette.premultiplied(dbz: 11.5)))
+                #expect(cell(image, 1, 3) == rgba(RadarPalette.premultiplied(dbz: 10.1)))
+            }
+        }
     }
 
     @Test func gzipWrapperRoundTrips() throws {
@@ -124,19 +143,18 @@ struct MRMSTests {
         let lat = field.spec.lat0 - Double(maxRow) * field.spec.delta
         let lon = field.spec.lon0 + Double(maxCol) * field.spec.delta
         #expect(field.reflectivity(latitude: lat, longitude: lon) == dbz)
-        let span = 0.4
+        // A 0.8° square on the strongest cell, painted the way the map paints it by default.
+        let x0 = Level2Mercator.x(longitude: lon - 0.4)
+        let size = Level2Mercator.x(longitude: lon + 0.4) - x0
+        let request = RadarRenderRequest(mapX: x0, mapY: Level2Mercator.y(latitude: lat) - size / 2,
+                                         mapWidth: size, mapHeight: size, width: 640, height: 640, smooth: true)
         let rasterStarted = Date()
-        let raster = try #require(MRMSRasterizer.render(
-            field: field, north: lat + span, west: lon - span, south: lat - span, east: lon + span))
+        let image = try #require(MRMSRenderer.render(field, request: request))
         let rasterMs = Date().timeIntervalSince(rasterStarted) * 1000
-        let sharp = opaque(raster)
-        let blocky = opaque(blockify(raster, factor: 4))
-        #expect(sharp > 0)
-        #expect(blocky >= sharp)
-        let bench = "decodeMs=\(decodeMs) rasterMs=\(rasterMs) runs=\(field.runCount) held=\(field.heldBytes) dbz=\(dbz) px=\(raster.width)x\(raster.height) sharp=\(sharp) blocky=\(blocky) lat=\(lat) lon=\(lon)\n"
+        #expect(image.hasEcho)
+        let bench = "decodeMs=\(decodeMs) rasterMs=\(rasterMs) runs=\(field.runCount) held=\(field.heldBytes) dbz=\(dbz) px=\(image.width)x\(image.height) painted=\(opaque(image)) lat=\(lat) lon=\(lon)\n"
         try? bench.write(toFile: "/opt/cursor/artifacts/mrms-bench.txt", atomically: true, encoding: .utf8)
-        writePPM(raster, "/opt/cursor/artifacts/mrms-after.ppm")
-        writePPM(blockify(raster, factor: 4), "/opt/cursor/artifacts/mrms-before.ppm")
+        writePPM(image, "/opt/cursor/artifacts/mrms.ppm")
     }
 
     private func volume(_ stamp: String) -> MRMSCatalog.Volume {
@@ -295,54 +313,22 @@ struct MRMSTests {
         be32(UInt32(v >> 32)) + be32(UInt32(v & 0xffff_ffff))
     }
 
-    private func opaque(_ raster: Level2Raster) -> Int {
+    private func opaque(_ image: RadarImage) -> Int {
         var n = 0
         var i = 3
-        while i < raster.rgba.count {
-            if raster.rgba[i] > 0 { n += 1 }
+        while i < image.pixels.count {
+            if image.pixels[i] > 0 { n += 1 }
             i += 4
         }
         return n
     }
 
-    private func blockify(_ raster: Level2Raster, factor: Int) -> Level2Raster {
-        var out = raster
-        let w = raster.width, h = raster.height
-        for y in stride(from: 0, to: h, by: factor) {
-            for x in stride(from: 0, to: w, by: factor) {
-                var best = 0
-                var color = (UInt8(0), UInt8(0), UInt8(0), UInt8(0))
-                for dy in 0..<factor where y + dy < h {
-                    for dx in 0..<factor where x + dx < w {
-                        let i = ((y + dy) * w + (x + dx)) * 4
-                        if Int(raster.rgba[i + 3]) > best {
-                            best = Int(raster.rgba[i + 3])
-                            color = (raster.rgba[i], raster.rgba[i + 1], raster.rgba[i + 2], raster.rgba[i + 3])
-                        }
-                    }
-                }
-                for dy in 0..<factor where y + dy < h {
-                    for dx in 0..<factor where x + dx < w {
-                        let i = ((y + dy) * w + (x + dx)) * 4
-                        out.rgba[i] = color.0
-                        out.rgba[i + 1] = color.1
-                        out.rgba[i + 2] = color.2
-                        out.rgba[i + 3] = color.3
-                    }
-                }
-            }
-        }
-        return out
-    }
-
-    private func writePPM(_ raster: Level2Raster, _ path: String) {
-        var data = Data("P6\n\(raster.width) \(raster.height)\n255\n".utf8)
+    /// The picture over black, which is its premultiplied RGB as it is.
+    private func writePPM(_ image: RadarImage, _ path: String) {
+        var data = Data("P6\n\(image.width) \(image.height)\n255\n".utf8)
         var i = 0
-        while i < raster.rgba.count {
-            let a = Int(raster.rgba[i + 3])
-            data.append(UInt8(Int(raster.rgba[i]) * a / 255))
-            data.append(UInt8(Int(raster.rgba[i + 1]) * a / 255))
-            data.append(UInt8(Int(raster.rgba[i + 2]) * a / 255))
+        while i + 3 < image.pixels.count {
+            data.append(contentsOf: image.pixels[i..<i + 3])
             i += 4
         }
         try? data.write(to: URL(fileURLWithPath: path))
