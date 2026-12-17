@@ -231,6 +231,20 @@ struct RadarRenderTests {
         #expect(Self.pixel(raw, 20, 20)[3] == 0, "Raw shows the radials as received")
     }
 
+    @Test func smoothClosesTheBlindZoneAtTheSite() throws {
+        let rain = Self.sweep { _, _ in 30 }
+        // 1 km around the radar itself, inside the first gate (2.1 km).
+        let size = 1_000 / RadarRenderRequest.metersPerMapPoint(latitude: Self.siteLat)
+        let x = Level2Mercator.x(longitude: Self.siteLon), y = Level2Mercator.y(latitude: Self.siteLat)
+        var request = RadarRenderRequest(mapX: x - size / 2, mapY: y - size / 2, mapWidth: size, mapHeight: size,
+                                         width: 20, height: 20, smooth: true)
+        let smooth = try #require(Level2Renderer.render(rain, request: request))
+        #expect(Self.pixel(smooth, 10, 10)[3] == RadarPalette.color(dbz: 30).3)
+        request.smooth = false
+        let raw = try #require(Level2Renderer.render(rain, request: request))
+        #expect(Self.pixel(raw, 10, 10)[3] == 0, "Raw shows the blind zone as received")
+    }
+
     @Test func realWeatherIsNotMistakenForBlockage() throws {
         // A 3° band of weaker rain is weather, not a blocked radial: no core 15 dB under its neighbours.
         let band = Self.sweep { b, _ in (612..<618).contains(b) ? 22 : 30 }
@@ -238,6 +252,52 @@ struct RadarRenderTests {
         let weak = RadarPalette.premultiplied(dbz: 22)
         let p = Self.pixel(image, 20, 20)
         #expect(abs(Int(p[1]) - Int((weak >> 8) & 0xFF)) <= 6 && abs(Int(p[3]) - Int(weak >> 24)) <= 6)
+    }
+
+    // MARK: Precipitation type
+
+    /// Snow (2) and hail (3) runs over a small grid, rain (1) elsewhere; some rows have more runs.
+    private static func precipField(lat0: Double, lon0: Double, width: Int = 200, height: Int = 100,
+                                    _ cuts: (Int) -> [(end: Int, cls: UInt8)]) -> PrecipFlagField {
+        let spec = PrecipGridSpec(width: width, height: height, lat0: lat0, lon0: lon0, delta: 0.01)
+        var rowStart: [UInt32] = [0], runEnd: [UInt16] = [], runClass: [UInt8] = []
+        for r in 0..<height {
+            for cut in cuts(r) {
+                runEnd.append(UInt16(cut.end))
+                runClass.append(cut.cls)
+            }
+            rowStart.append(UInt32(runClass.count))
+        }
+        return PrecipFlagField(valid: Date(timeIntervalSince1970: 0), spec: spec, rowStart: rowStart,
+                               runEnd: runEnd, runClass: runClass)
+    }
+
+    @Test func precipRowWalkMatchesPointSamples() {
+        let field = Self.precipField(lat0: 41.995, lon0: -73.995) { r in
+            r % 7 == 0 ? [(30, 0), (90, 2), (140, 3), (200, 1)] : [(60, 2), (61, 0), (200, 1)]
+        }
+        // Wider than the grid on both sides, so off-grid columns are covered too.
+        let lons = (0..<300).map { -74.2 + Double($0) * 0.0083 }
+        let cols = lons.map { field.gridColumn(longitude: $0) }
+        let out = UnsafeMutablePointer<UInt8>.allocate(capacity: lons.count)
+        defer { out.deallocate() }
+        for lat in stride(from: 40.9, through: 42.1, by: 0.0137) {
+            field.classes(latitude: lat, cols: cols, into: out)
+            for (i, lon) in lons.enumerated() where out[i] != field.sample(latitude: lat, longitude: lon) {
+                Issue.record("lat \(lat) lon \(lon): row walk \(out[i]), point \(field.sample(latitude: lat, longitude: lon))")
+            }
+        }
+    }
+
+    @Test func snowPaintsWithTheSnowRamp() throws {
+        let rain = Self.sweep { _, _ in 30 }
+        let snow = Self.precipField(lat0: 41.5, lon0: -73.5, width: 120, height: 120) { _ in [(120, 2)] }
+        let request = Self.request(azimuth: 307, gate: 240, meters: 2_000, pixels: 20, smooth: true)
+        let image = try #require(Level2Renderer.render(rain, request: request, precip: snow))
+        let want = RadarPalette.premultiplied(dbz: 30, precipClass: 2)
+        let p = Self.pixel(image, 10, 10)
+        #expect(p == [UInt8(want & 0xFF), UInt8((want >> 8) & 0xFF), UInt8((want >> 16) & 0xFF), UInt8(want >> 24)])
+        #expect(want != RadarPalette.premultiplied(dbz: 30))
     }
 
     // MARK: MRMS

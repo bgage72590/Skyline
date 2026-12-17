@@ -145,12 +145,15 @@ enum RadarPixel {
         return (lo, n)
     }
 
-    /// Scratch weights for one band's two axes.
-    static func withTapBuffers<T>(_ body: (UnsafeMutablePointer<Double>, UnsafeMutablePointer<Double>) -> T) -> T {
+    /// Scratch for one band: weights for the two axes, and one row of precipitation classes.
+    static func withBandScratch<T>(width: Int, _ body: (UnsafeMutablePointer<Double>, UnsafeMutablePointer<Double>,
+                                                        UnsafeMutablePointer<UInt8>) -> T) -> T {
         let first = UnsafeMutablePointer<Double>.allocate(capacity: tapCapacity)
         let second = UnsafeMutablePointer<Double>.allocate(capacity: tapCapacity)
-        defer { first.deallocate(); second.deallocate() }
-        return body(first, second)
+        let classes = UnsafeMutablePointer<UInt8>.allocate(capacity: max(width, 1))
+        classes.initialize(repeating: 0, count: max(width, 1))
+        defer { first.deallocate(); second.deallocate(); classes.deallocate() }
+        return body(first, second, classes)
     }
 
     /// `cover` is the echo fraction of the pixel (0…1), `dbz` the mean over its echo, `edge` how much
@@ -268,13 +271,15 @@ public enum Level2Renderer {
         let pixelMeters = cosPhi2.map { stepX / TileMath.worldSize * 2 * .pi * earth * $0 }
         let grid = displayGrid(sweep, smooth: r.smooth)
         let smooth = r.smooth
+        let precipCols = precip.map { field in lons.map { field.gridColumn(longitude: $0) } }
 
         let painted = RadarPixel.paintBands(width: width, height: height) { rows, image in
             let gp = grid.values
-            return RadarPixel.withTapBuffers { wg, wa in
+            return RadarPixel.withBandScratch(width: width) { wg, wa, classes in
                 var any = false
                 for py in rows {
                     let row = image + py * width * 4
+                    if let precip, let precipCols { precip.classes(latitude: lats[py], cols: precipCols, into: classes) }
                     let cp2 = cosPhi2[py], sp2 = sinPhi2[py], hdp = havDP[py], meters = pixelMeters[py]
                     let footG = meters / spacing
                     for px in 0..<width {
@@ -295,16 +300,17 @@ public enum Level2Renderer {
                             for i in 0..<tg.count where wg[i] > 0 {
                                 let w = wg[i] * wa[j]
                                 total += w
-                                let k = tg.first + i
+                                // Smooth carries the first gate in over the 2 km blind zone at the site,
+                                // which would otherwise draw as a dark dot; Raw leaves it as received.
+                                let k = smooth ? max(tg.first + i, 0) : tg.first + i
                                 guard k >= 0, k < gateCount else { continue }
                                 let v = gp[base + k]
                                 if !v.isNaN { cover += w; sum += w * Double(v) }
                             }
                         }
                         guard cover > 0, total > 0 else { continue }
-                        let cls = precip?.sample(latitude: lats[py], longitude: lons[px]) ?? 0
                         let edge = smooth ? max(footG, footA) : 1
-                        if RadarPixel.write(row + px * 4, cover: cover / total, dbz: sum / cover, edge: edge, precipClass: cls) {
+                        if RadarPixel.write(row + px * 4, cover: cover / total, dbz: sum / cover, edge: edge, precipClass: classes[px]) {
                             any = true
                         }
                     }
@@ -502,6 +508,7 @@ public enum MRMSRenderer {
                               mapX: r.mapX, mapY: r.mapY, mapWidth: r.mapWidth, mapHeight: r.mapHeight, hasEcho: false)
         }
         let windowW = c1 - c0 + 1
+        let precipCols = precip.map { field in lons.map { field.gridColumn(longitude: $0) } }
 
         let painted = RadarPixel.paintBands(width: width, height: height) { band, image in
             guard let top = band.first, let bottom = band.last else { return false }
@@ -526,10 +533,11 @@ public enum MRMSRenderer {
             }
             guard anyCell else { return false }
             return cells.withUnsafeBufferPointer { wp in
-                RadarPixel.withTapBuffers { wr, wc in
+                RadarPixel.withBandScratch(width: width) { wr, wc, classes in
                     var any = false
                     for py in band {
                         let row = image + py * width * 4
+                        if let precip, let precipCols { precip.classes(latitude: lats[py], cols: precipCols, into: classes) }
                         let tr = RadarPixel.taps(rows[py], foot: footR[py], smooth: smooth, into: wr)
                         let edge = smooth ? max(footR[py], footC) : 1
                         for px in 0..<width {
@@ -547,8 +555,7 @@ public enum MRMSRenderer {
                                 }
                             }
                             guard cover > 0, total > 0 else { continue }
-                            let cls = precip?.sample(latitude: lats[py], longitude: lons[px]) ?? 0
-                            if RadarPixel.write(row + px * 4, cover: cover / total, dbz: sum / cover, edge: edge, precipClass: cls) {
+                            if RadarPixel.write(row + px * 4, cover: cover / total, dbz: sum / cover, edge: edge, precipClass: classes[px]) {
                                 any = true
                             }
                         }
