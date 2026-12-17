@@ -73,7 +73,8 @@ struct DropdownWindowConfigurator: NSViewRepresentable {
             guard abs(size.width - lastShadowSize.width) > 0.5 || abs(size.height - lastShadowSize.height) > 0.5 else { return }
             lastShadowSize = size
             window?.invalidateShadow()
-            onLayout?()
+            // layout() is not MainActor-isolated. The re-anchor touches the panel on the main actor.
+            MainActor.assumeIsolated { onLayout?() }
         }
 
         override func viewDidMoveToWindow() {

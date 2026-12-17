@@ -35,7 +35,7 @@ struct MenuBarLabel: View {
                 let showSettings = openSettings
                 AppActions.openSettings = { showSettings() }
                 // The extra can leave on the next turn. The actions above are values and stay.
-                DispatchQueue.main.async { onReady?() }
+                DispatchQueue.main.async { MainActor.assumeIsolated { onReady?() } }
             }
     }
 
