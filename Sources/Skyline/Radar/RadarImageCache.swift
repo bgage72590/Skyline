@@ -267,8 +267,9 @@ final class RadarImageCache {
         let key = url.absoluteString
         let session = self.session
         Task {
-            let outcome = await Self.fetchDecoded(session: session, url: url, masks: maskStore,
+            let fetched = await Self.fetchDecoded(session: session, url: url, masks: maskStore,
                                                   rasters: rasterStore.store, precip: precipStore)
+            let outcome = await Self.inMapColours(fetched, url: url)
             inFlight -= 1
             defer { pump() }
             var image: RadarTile?
@@ -342,6 +343,7 @@ final class RadarImageCache {
         let wantsMask = maskTemplate != nil
         let rendered: RadarTile? = await onDecodeQueue {
             var px = raster.renderTile(z: tile.z, x: tile.x, y: tile.y, t: smoothing ?? 1)
+            RadarPalette.repaintIEM(rgba: &px)
             // Straight legend RGB. Scale alpha only; RadarQC.image premultiplies once for Quartz.
             if let mask { RadarQCMask.apply(rgba: &px, tile: tile, mask: mask, straightAlpha: true) }
             guard px.contains(where: { $0 != 0 }) else { return nil }
@@ -376,6 +378,7 @@ final class RadarImageCache {
         let rendered: RadarTile? = await onDecodeQueue {
             var px = raster.renderTile(z: tile.z, x: tile.x, y: tile.y, t: smoothing ?? 1)
             _ = PrecipTypeRecolor.apply(rgba: &px, types: types, palette: .n0b)
+            RadarPalette.repaintIEM(rgba: &px) // snow and hail keep the colours just given
             if let mask { RadarQCMask.apply(rgba: &px, tile: tile, mask: mask, straightAlpha: true) }
             guard px.contains(where: { $0 != 0 }) else { return nil }
             guard let img = RadarQC.image(rgba: px), let png = RadarQC.png(img) else { return nil }
@@ -433,6 +436,36 @@ final class RadarImageCache {
         await precip.demand(slot: slot)
         if case .image(let tile) = today { return .provisional(tile) }
         return today
+    }
+
+    /// IEM reflectivity tiles (the national composite, and a site's own tile before its raster is
+    /// archived) stand in for the Level II or MRMS picture, so they are repainted in its colours
+    /// (`RadarPalette`). Site tiles rendered from the raster were repainted as they were rendered.
+    /// HRRR, rainfall totals and RainViewer keep their own.
+    nonisolated private static func inMapColours(_ outcome: Outcome, url: URL) async -> Outcome {
+        let text = url.absoluteString
+        guard text.contains("ridge::"), !text.contains("#raw=") else { return outcome }
+        switch outcome {
+        case .image(let tile): return .image(await repainted(tile))
+        case .provisional(let tile): return .provisional(await repainted(tile))
+        case .missing, .transientFailure: return outcome
+        }
+    }
+
+    nonisolated private static func repainted(_ tile: RadarTile) async -> RadarTile {
+        await onDecodeQueue {
+            guard let image = tile.image(), image.width > 0, image.height > 0 else { return tile }
+            let space = (image.colorSpace?.model == .rgb ? image.colorSpace : nil) ?? CGColorSpaceCreateDeviceRGB()
+            var px = RadarTilePacker.render(image, space: space)
+            guard RadarPalette.repaintIEM(rgba: &px, premultiplied: true) > 0,
+                  let provider = CGDataProvider(data: Data(px) as CFData),
+                  let out = CGImage(width: image.width, height: image.height, bitsPerComponent: 8, bitsPerPixel: 32,
+                                    bytesPerRow: image.width * 4, space: space,
+                                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                                    provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+            else { return tile }
+            return pack(out, encoded: RadarQC.png(out))
+        }
     }
 
     nonisolated private static func onDecodeQueue<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {

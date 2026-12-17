@@ -114,6 +114,28 @@ public struct PrecipFlagField: Sendable {
         return out
     }
 
+    /// Classes along one row of a Mercator picture, in one walk over the row's runs: a picture row is
+    /// one latitude, and its longitudes only increase. `cols` are this grid's columns (as from
+    /// `gridColumn`), left to right. Writes `cols.count` classes; outside the grid is untyped.
+    func classes(latitude: Double, cols: [Int], into out: UnsafeMutablePointer<UInt8>) {
+        out.initialize(repeating: 0, count: cols.count)
+        let row = Int(((spec.lat0 - latitude) / spec.delta).rounded(.toNearestOrEven))
+        guard row >= 0, row < height else { return }
+        var run = Int(rowStart[row])
+        let end = Int(rowStart[row + 1])
+        for (i, col) in cols.enumerated() where col >= 0 && col < width {
+            while run < end, Int(runEnd[run]) <= col { run += 1 }
+            guard run < end else { break }
+            out[i] = runClass[run]
+        }
+    }
+
+    /// The grid column of a longitude, banker's rounding like `gridIndex`. May be outside the grid.
+    func gridColumn(longitude: Double) -> Int {
+        let col = ((longitude - spec.lon0) / spec.delta).rounded(.toNearestOrEven)
+        return col.isFinite ? Int(max(-1, min(Double(width), col))) : -1
+    }
+
     public func containsSnowOrHail(z: Int, x: Int, y: Int, size: Int = 256) -> Bool {
         typeTile(z: z, x: x, y: y, size: size).contains { $0 >= 2 }
     }

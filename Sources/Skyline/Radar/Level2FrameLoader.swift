@@ -1,9 +1,7 @@
-import CoreGraphics
 import Foundation
-import MapKit
 import SkylineCore
 
-/// Loads the lowest tilt for one site loop and rasterizes the visible map rect.
+/// Loads the lowest tilt for one site loop. `RadarGridJob` paints it for the visible map.
 /// The IEM tiles stay the fallback: a missing volume, a short read, or a decode failure leaves them up.
 enum Level2FrameLoader {
     struct Loaded: Sendable {
@@ -29,32 +27,6 @@ enum Level2FrameLoader {
             }
             continuation.onTermination = { _ in task.cancel() }
         }
-    }
-
-    /// One image for the visible map plus a margin, in the view's device pixels. Each gate is painted
-    /// as its wedge, so a 250 m gate that covers several screen pixels keeps a polar edge.
-    /// `pixelWidth` and `pixelHeight` are the visible map's device pixels (points × backing scale).
-    static func raster(sweep: Level2Sweep, visible: MKMapRect, precip: PrecipFlagField?,
-                       pixelWidth: Int, pixelHeight: Int) -> (image: CGImage, rect: MKMapRect)? {
-        guard visible.size.width > 0, visible.size.height > 0 else { return nil }
-        let margin = 0.2
-        let factor = 1 + margin * 2
-        let padded = MKMapRect(x: visible.origin.x - visible.size.width * margin,
-                               y: visible.origin.y - visible.size.height * margin,
-                               width: visible.size.width * factor, height: visible.size.height * factor)
-        let northWest = MKMapPoint(x: padded.minX, y: padded.minY).coordinate
-        let southEast = MKMapPoint(x: padded.maxX, y: padded.maxY).coordinate
-        let fitted = Level2Rasterizer.fittedPixels(
-            width: Int((Double(max(pixelWidth, 1)) * factor).rounded()),
-            height: Int((Double(max(pixelHeight, 1)) * factor).rounded()))
-        guard let rendered = Level2Rasterizer.render(
-            sweep: sweep, north: northWest.latitude, west: northWest.longitude,
-            south: southEast.latitude, east: southEast.longitude, precip: precip,
-            pixelWidth: fitted.0, pixelHeight: fitted.1)
-        else { return nil }
-        guard let image = cgImage(rendered) else { return nil }
-        let rect = MKMapRect(x: rendered.mapX, y: rendered.mapY, width: rendered.mapWidth, height: rendered.mapHeight)
-        return (image, rect)
     }
 
     private static func produce(frames: [RadarFrame], icao: String, latitude: Double, longitude: Double,
@@ -152,26 +124,5 @@ enum Level2FrameLoader {
         }
         guard !masks.isEmpty else { return sweep }
         return Level2QC.suppress(sweep, masks: masks)
-    }
-
-    private static func cgImage(_ raster: Level2Raster) -> CGImage? {
-        let count = raster.width * raster.height
-        guard raster.width > 0, raster.height > 0, raster.rgba.count == count * 4 else { return nil }
-        var premul = [UInt8](repeating: 0, count: raster.rgba.count)
-        var i = 0
-        while i < raster.rgba.count {
-            let a = Int(raster.rgba[i + 3])
-            premul[i] = UInt8(Int(raster.rgba[i]) * a / 255)
-            premul[i + 1] = UInt8(Int(raster.rgba[i + 1]) * a / 255)
-            premul[i + 2] = UInt8(Int(raster.rgba[i + 2]) * a / 255)
-            premul[i + 3] = raster.rgba[i + 3]
-            i += 4
-        }
-        guard let provider = CGDataProvider(data: Data(premul) as CFData),
-              let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        return CGImage(width: raster.width, height: raster.height, bitsPerComponent: 8, bitsPerPixel: 32,
-                       bytesPerRow: raster.width * 4, space: space,
-                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 }

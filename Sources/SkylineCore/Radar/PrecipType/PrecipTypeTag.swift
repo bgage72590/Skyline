@@ -12,8 +12,9 @@ public enum RadarPrecipTag {
     public static let snowLabel = "Snow"
     public static let hailLabel = "Hail"
 
-    /// Five stops across the snow ramp, and one hail swatch, for the legend row.
-    public static let legendSnow: [(UInt8, UInt8, UInt8)] = [0, 6, 12, 18, 24].map { PrecipTypeRecolor.snowTable[$0] }
+    /// Five stops across the snow ramp the map paints (`RadarPalette.snow`, light to heavy snow), and
+    /// one hail swatch, for the legend row.
+    public static let legendSnow: [(UInt8, UInt8, UInt8)] = RadarPalette.legendColors(RadarPalette.snow, count: 5, range: 5...35)
     public static let legendHail: (UInt8, UInt8, UInt8) = PrecipTypeRecolor.hailTable[14]
 
     /// `nil` stored value is on. `forcedOff` (`-SkylinePrecipType NO`) wins and is not written back.
