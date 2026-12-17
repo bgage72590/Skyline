@@ -211,7 +211,7 @@ final class WalkForwardReplayTests: XCTestCase {
         }
         block("neutral m=1", neutral)
         block("tip eligibility 20/3 no rate limit", tip)
-        block("USA 40/7 + |Δm|≤0.25", usa)
+        block("USA 40/7 + daily multiplier step", usa)
 
         let nyc = usa.city["40.7128,-74.0060"] ?? [:]
         let sf = usa.city["37.7749,-122.4194"] ?? [:]

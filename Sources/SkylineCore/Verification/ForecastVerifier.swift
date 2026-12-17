@@ -88,6 +88,9 @@ public actor ForecastVerifier {
     /// Accuracy PR 2: corrections.json loaded eagerly in the background; never pulls large jsonl (B16).
     private var correctionsReady = false
     private var cachedOffsets: [String: [CorrectionTarget: Double]] = [:]
+    private var cachedTod: [String: [CorrectionTarget: [Int: Double]]] = [:]
+    /// One historical-RRFS attempt per city per process. A failed fetch stays quiet.
+    private var rrfsBackfillAttempted: Set<String> = []
     /// Last corrections kick per key. Actor-isolated, not written to disk.
     /// `shouldKickCorrections` reads and records it in the same call.
     private var lastCorrectionsKick: [String: Date] = [:]
@@ -311,7 +314,7 @@ public actor ForecastVerifier {
         pending = []; verified = []; meta = [:]; cachedScores = [:]; cachedWeights = [:]
         cachedWeightsMerged = [:]; cachedAppliedDay = [:]
         appliedTemperature = AppliedTemperatureWeightStore()
-        cachedOffsets = [:]; cachedStatuses = [:]; correctionsReady = false
+        cachedOffsets = [:]; cachedTod = [:]; cachedStatuses = [:]; correctionsReady = false
         lastCorrectionsKick = [:]
         metarWeightInputs = [:]; metarWeightEligible = []
         heldOutPools = [:]
@@ -436,9 +439,12 @@ public actor ForecastVerifier {
         if merge {
             records = AccuracySync.collapsedForScoring(records + extra)
         }
-        let learning = AccuracyScorer.score(records, now: now(), dedupe: false)
+        records = RRFSBackfill.merge(records, points: RRFSBackfillStore.points(in: directory, key: key))
+        let learning = AccuracyScorer.score(records, now: now(),
+                                           halfLifeDays: AdaptiveWeighting.weightHalfLifeDays, dedupe: false)
         var cfg = config
-        cfg.kinds = [.temperature]
+        cfg.kinds = [.temperature, .rain]
+        cfg.rrfsMinDays = AdaptiveWeighting.rrfsGraduateDays
         cfg.longLeadStricterGates = usa
         let proposal = AdaptiveWeighting.weights(from: learning, config: cfg)
         let w = usa ? rateLimitedUSAWeights(key: key, proposal: proposal, localDay: dayStamp) : proposal
@@ -446,6 +452,40 @@ public actor ForecastVerifier {
         cachedWeightsMerged[key] = merge
         cachedAppliedDay[key] = dayStamp
         return w
+    }
+
+    /// One quiet fetch of stitched historical RRFS for a US city that has not yet graduated.
+    /// The verification log is not rewritten. The result lands in `rrfs-backfill.json` and the
+    /// next weight computation merges it onto short-lead hours that have no RRFS of their own.
+    /// Unit tests load XCTest, so this returns without a network call.
+    public func backfillRRFSIfNeeded(key: String, coordinate: Coordinate) async {
+        guard RRFSBackfill.automaticallyFetch else { return }
+        guard AccuracyMeasurement.isEnabled() else { return }
+        guard AppliedTemperatureWeightStore.isUSALocationKey(key) else { return }
+        if rrfsBackfillAttempted.contains(key) { return }
+        let already = RRFSBackfillStore.points(in: directory, key: key)
+        if RRFSBackfillStore.isFresh(directory, now: now()), !already.isEmpty { return }
+        if rrfsDistinctDays(key) >= Int(AdaptiveWeighting.rrfsGraduateDays) { return }
+        rrfsBackfillAttempted.insert(key)
+        let end = now()
+        let start = end.addingTimeInterval(-14 * 86400)
+        do {
+            let points = try await RRFSBackfillClient().fetch(coordinate: coordinate, start: start, end: end)
+            guard !points.isEmpty else { return }
+            RRFSBackfillStore.save(points: points, key: key, directory: directory, now: now())
+            cachedWeights[key] = nil
+        } catch {
+            // The fixed RRFS base weight stays until a later launch.
+        }
+    }
+
+    private func rrfsDistinctDays(_ key: String) -> Int {
+        var days = Set<Int>()
+        for rec in verified where rec.r.loc == key {
+            guard rec.r.values(.rrfs)?.t != nil || rec.r.values(.rrfs)?.p != nil else { continue }
+            days.insert(Int(rec.r.valid.timeIntervalSince1970 / 86400))
+        }
+        return days.count
     }
 
     private func appliedLocalDay(for key: String) -> String {
@@ -469,17 +509,23 @@ public actor ForecastVerifier {
         let same = previous?.localDay == localDay
         let limited = AdaptiveWeighting.rateLimitedTemperatureWeights(
             proposal: proposal, previous: previous?.multipliers, sameLocalDay: same)
+        let rainLimited = AdaptiveWeighting.rateLimitedWeights(
+            proposal: proposal.multipliers[.rain] ?? [:],
+            previous: previous?.rainMultipliers, sameLocalDay: same)
         let tz = statusTimeZoneIdentifier[key] ?? appliedTemperature.locations[key]?.timeZoneIdentifier
             ?? AppliedTemperatureWeightStore.coordinate(fromLocationKey: key).map {
                 AppliedTemperatureWeightStore.inferredTimeZone(for: $0).identifier
             }
         let entry = AppliedTemperatureWeightStore.Entry(localDay: localDay, timeZoneIdentifier: tz,
-                                                        multipliers: limited)
+                                                        multipliers: limited,
+                                                        rainMultipliers: rainLimited.isEmpty ? nil : rainLimited)
         if appliedTemperature.locations[key] != entry {
             appliedTemperature.locations[key] = entry
             appliedTemperature.save(to: directory)
         }
-        return AdaptiveWeighting.blendWeights(temperature: limited)
+        var weights = AdaptiveWeighting.blendWeights(temperature: limited)
+        if !rainLimited.isEmpty { weights.multipliers[.rain] = rainLimited }
+        return weights
     }
 
     /// Same as `weightsIfLoaded` for correction offsets (B16). Nil until this key's offsets are in memory.
@@ -487,6 +533,13 @@ public actor ForecastVerifier {
     public func correctionIfLoaded(_ key: String) -> [CorrectionTarget: Double]? {
         guard correctionsReady, BiasCorrection.Switch.isEnabled(), AccuracyMeasurement.isEnabled() else { return nil }
         return cachedOffsets[key]
+    }
+
+    /// Time-of-day residuals already gated. Empty until corrections have loaded, or when the
+    /// kill switch is off, so the next report stays on the lead-bucket offset.
+    public func todCorrectionIfLoaded(_ key: String) -> [CorrectionTarget: [Int: Double]] {
+        guard correctionsReady, BiasCorrection.Switch.isEnabled(), AccuracyMeasurement.isEnabled() else { return [:] }
+        return cachedTod[key] ?? [:]
     }
 
     /// Whether "Why the forecast changed" may store this report (#12a).
@@ -558,6 +611,7 @@ public actor ForecastVerifier {
                                                          sitingOK: siting, qaOverrideC: qaOverrideC,
                                                          gradingErrors: grading)
         cachedOffsets[key] = offsets
+        cachedTod[key] = qaOverrideC != nil ? [:] : await benchmark.todOffsets(for: key)
         cachedStatuses[key] = await buildStatuses(key: key, timeZoneIdentifier: timeZoneIdentifier,
                                                  sitingOK: siting, offsets: offsets, isUS: isUS)
         return offsets
@@ -585,7 +639,7 @@ public actor ForecastVerifier {
         var out: [CorrectionStatus] = []
         for target in CorrectionTarget.allCases {
             let rows = await benchmark.trainingRows(for: key, target: target)
-                .filter { $0.localDay < localDay }
+                .filter { $0.localDay < localDay && $0.hourBlock == nil }
             let nDays = Set(rows.map { Int($0.localDay.timeIntervalSince1970) }).count
             var entry = await benchmark.correctionEntry(loc: key, target: target)
             // The line shows what is actually applied (QA override is never written to corrections.json).
@@ -624,7 +678,8 @@ public actor ForecastVerifier {
         let days = m?.firstIssued.map { t.timeIntervalSince($0) / 86400 } ?? 0
         // "Ready" means exactly "the learned weights are in use" (same thresholds, same weighted n).
         let w = weights(key)
-        return AccuracyReport(status: w.isNeutral ? .collecting : .ready, daysCollected: days, verifiedPairs: s.pairs,
+        let temperatureReady = w.multipliers[.temperature]?.values.contains { !$0.isEmpty } == true
+        return AccuracyReport(status: temperatureReady ? .ready : .collecting, daysCollected: days, verifiedPairs: s.pairs,
                               pendingForecasts: pending.filter { $0.loc == key }.count,
                               stationID: m?.stationID, stationName: m?.stationName,
                               overall: s.overall, byBucket: s.byBucket,
@@ -884,6 +939,7 @@ public actor ForecastVerifier {
             var day: Date
             var target: CorrectionTarget
             var error: Double
+            var block: Int
         }
         var seen = Set<Dedup>()
         var pairs: [Pair] = []
@@ -894,7 +950,9 @@ public actor ForecastVerifier {
             guard seen.insert(Dedup(issued: rec.r.issued, valid: rec.r.valid)).inserted else { continue }
             let day = cal.startOfDay(for: rec.r.valid)
             let target = CorrectionTarget(bucket: LeadBucket(leadHours: rec.r.leadHours))
-            pairs.append(Pair(issued: rec.r.issued, valid: rec.r.valid, day: day, target: target, error: bt - ot))
+            let block = BiasCorrection.localHourBlock(rec.r.valid, timeZone: tz)
+            pairs.append(Pair(issued: rec.r.issued, valid: rec.r.valid, day: day, target: target,
+                              error: bt - ot, block: block))
         }
         let earliest = now().addingTimeInterval((-Self.retentionDays + 1) * 86400)
         let recent = cal.date(byAdding: .day, value: -14, to: today) ?? today
@@ -921,6 +979,14 @@ public actor ForecastVerifier {
             let distinct = Set(sorted.map { Int($0.valid.timeIntervalSince1970 / 3600) }).count
             rows.append(TrainingRow(loc: key, localDay: first.day, target: first.target,
                                     sumE: sumE, n: sorted.count, distinct: distinct))
+            let byBlock = Dictionary(grouping: sorted, by: \.block)
+            for (block, blockRows) in byBlock {
+                let blockSum = blockRows.reduce(0.0) { $0 + $1.error }
+                let blockDistinct = Set(blockRows.map { Int($0.valid.timeIntervalSince1970 / 3600) }).count
+                rows.append(TrainingRow(loc: key, localDay: first.day, target: first.target,
+                                        sumE: blockSum, n: blockRows.count, distinct: blockDistinct,
+                                        hourBlock: block))
+            }
         }
         let cache = HeldOutPoolCache(timeZoneIdentifier: timeZoneIdentifier, localDay: today,
                                      qualifyingPairs: pairs.count, hourlyRows: rows, errors: errors)

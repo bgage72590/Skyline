@@ -601,10 +601,12 @@ final class OpenMeteoSourceFallbackTests: XCTestCase {
         process.currentDirectoryURL = repoRoot()
         let pipe = Pipe()
         process.standardOutput = pipe
-        process.standardError = Pipe()
+        process.standardError = FileHandle.nullDevice
         try process.run()
+        // Read while git runs. Waiting first deadlocks once the diff exceeds the pipe buffer.
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        return String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        return String(data: data, encoding: .utf8) ?? ""
     }
 
     /// `sha256sum` when it is on PATH, otherwise `shasum -a 256`. Throws when neither runs.

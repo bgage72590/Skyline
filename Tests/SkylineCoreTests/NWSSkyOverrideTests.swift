@@ -246,12 +246,14 @@ final class NWSSkyOverrideTests: XCTestCase {
         let enc = sortedEncoder()
         var overridden = pre.hourly
         ForecastBlender.applyNWSSky(hourly: &overridden, nwsHourly: pre.nwsHourly)
+        RainAmountAgreement.apply(hourly: &overridden)
         XCTAssertEqual(try enc.encode(report.hourly), try enc.encode(overridden))
         for (shown, raw) in zip(report.hourly, pre.hourly) {
             XCTAssertEqual(shown.time, raw.time)
             XCTAssertEqual(shown.temperature, raw.temperature, accuracy: 1e-9, "temp \(shown.time)")
             XCTAssertEqual(shown.precipitationProbability ?? -1, raw.precipitationProbability ?? -1, accuracy: 1e-6, "pop \(shown.time)")
-            XCTAssertEqual(shown.precipitation ?? -1, raw.precipitation ?? -1, accuracy: 1e-6, "precip \(shown.time)")
+            let agreed = RainAmountAgreement.adjusted(amount: raw.precipitation, chancePercent: raw.precipitationProbability)
+            XCTAssertEqual(shown.precipitation ?? -1, agreed ?? -1, accuracy: 1e-6, "precip \(shown.time)")
             XCTAssertEqual(shown.isDay, raw.isDay)
             if shown.weatherCode != raw.weatherCode {
                 XCTAssertTrue((0...3).contains(raw.weatherCode) && (0...3).contains(shown.weatherCode))
@@ -260,11 +262,11 @@ final class NWSSkyOverrideTests: XCTestCase {
         XCTAssertEqual(try enc.encode(report.daily), try enc.encode(pre.daily))
         XCTAssertEqual(try enc.encode(report.modelSeries), try enc.encode(pre.modelSeries))
         let issued = report.current.time
-        let fromRaw = ForecastSampler.records(location: "fairfield", issued: issued, openMeteo: pre.om,
-                                              nwsHourly: pre.nwsHourly, blended: pre.hourly)
+        let fromAgreed = ForecastSampler.records(location: "fairfield", issued: issued, openMeteo: pre.om,
+                                                 nwsHourly: pre.nwsHourly, blended: overridden)
         let fromShown = ForecastSampler.records(location: "fairfield", issued: issued, openMeteo: pre.om,
                                                 nwsHourly: pre.nwsHourly, blended: report.hourly)
-        XCTAssertEqual(try enc.encode(fromRaw), try enc.encode(fromShown))
+        XCTAssertEqual(try enc.encode(fromAgreed), try enc.encode(fromShown))
     }
 
     func testNonUSHourlyAndCurrentMatchBlendWithoutOverride() async throws {
@@ -325,7 +327,8 @@ final class NWSSkyOverrideTests: XCTestCase {
             XCTAssertEqual(shown.time, raw.time)
             XCTAssertEqual(shown.temperature, raw.temperature, accuracy: 1e-6, "temp \(shown.time)")
             XCTAssertEqual(shown.precipitationProbability ?? -1, raw.precipitationProbability ?? -1, accuracy: 1e-6, "pop \(shown.time)")
-            XCTAssertEqual(shown.precipitation ?? -1, raw.precipitation ?? -1, accuracy: 1e-6, "precip \(shown.time)")
+            let agreed = RainAmountAgreement.adjusted(amount: raw.precipitation, chancePercent: raw.precipitationProbability)
+            XCTAssertEqual(shown.precipitation ?? -1, agreed ?? -1, accuracy: 1e-6, "precip \(shown.time)")
             XCTAssertEqual(shown.isDay, raw.isDay)
         }
         for code in [61, 71, 95, 45, 48] {

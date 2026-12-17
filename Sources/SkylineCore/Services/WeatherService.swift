@@ -546,10 +546,13 @@ public actor WeatherService {
                     await verifier.refreshPopCalibration(key, timeZoneIdentifier: tzid)
                 }
             }
-            if let offsets = await verifier.correctionIfLoaded(key),
-               offsets.values.contains(where: { abs($0) > 1e-12 }) {
+            let offsets = await verifier.correctionIfLoaded(key) ?? [:]
+            let tod = await verifier.todCorrectionIfLoaded(key)
+            let hasLead = offsets.values.contains { abs($0) > 1e-12 }
+            let hasTod = tod.values.contains { blocks in blocks.values.contains { abs($0) > 1e-12 } }
+            if hasLead || hasTod {
                 BiasCorrection.apply(hourly: &hourly, daily: &daily, current: &current,
-                                     issued: issuedNow, timeZone: tz, offsets: offsets)
+                                     issued: issuedNow, timeZone: tz, offsets: offsets, todOffsets: tod)
                 corrected = true
             } else if await verifier.shouldKickCorrections(key, now: now()) {
                 Task.detached(priority: .utility) {
@@ -557,7 +560,17 @@ public actor WeatherService {
                                                    cityElevationM: om.elevation)
                 }
             }
+            if AppliedTemperatureWeightStore.isUSALocationKey(key) {
+                let backfillKey = key
+                let backfillCoord = coord
+                Task.detached(priority: .utility) {
+                    await verifier.backfillRRFSIfNeeded(key: backfillKey, coordinate: backfillCoord)
+                }
+            }
         }
+        // After calibration, before anything is recorded. A high chance with an empty amount
+        // becomes light rain; measurement still sees `rawHourly`.
+        RainAmountAgreement.apply(hourly: &hourly)
         // NWS sky wording on top of the blend, after calibration and after rawHourly is captured.
         applyNWSSkyOverride(&hourly, current: &current, nws: nws, location: location, currentOnly: false)
         let totalsOn = winterSettings.totalsEnabled

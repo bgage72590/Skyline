@@ -462,8 +462,10 @@ final class HeldOutBiasTests: XCTestCase {
         let store = BenchmarkStore(directory: dir.appendingPathComponent("benchmark"), client: PR1HTTPClient(),
                                    now: { clock.now })
         let loaded = await store.trainingRows(for: "load-me", target: .h0to6)
-        XCTAssertEqual(loaded.count, 1, "corrections() must load verified.jsonl before grading")
-        XCTAssertEqual(loaded.first?.sumE ?? -1, 2, accuracy: 1e-9)
+        let lead = loaded.filter { $0.hourBlock == nil }
+        XCTAssertEqual(lead.count, 1, "corrections() must load verified.jsonl before grading")
+        XCTAssertEqual(lead.first?.sumE ?? -1, 2, accuracy: 1e-9)
+        XCTAssertEqual(loaded.filter { $0.hourBlock != nil }.count, 1, "the same hour also files its local block")
 
         clock.now = t0.addingTimeInterval(86400)
         _ = await v.corrections("load-me", timeZoneIdentifier: "UTC")

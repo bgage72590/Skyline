@@ -10,7 +10,24 @@ public enum BiasCorrection {
     public static let clampC = 2.0
     public static let rampPerDayC = 0.5
     public static let shrink = 40.0
+    /// Legacy estimate window. `estimate` / held-out keep this default so older callers stay put.
+    /// The live correction uses `fastHalfLifeDays`.
     public static let halfLifeDays = 14.0
+    /// Age weight for the offset that is actually applied. Short enough to follow a regime flip
+    /// in a few days, still long enough that one afternoon does not rewrite the correction.
+    public static let fastHalfLifeDays = 4.0
+    /// Recent window for the sign guard (local days, including the day under way).
+    public static let signGuardWindowDays = 3
+    /// Hourly recent pairs before a sign disagreement can zero an amplifying offset.
+    public static let signGuardMinPairs = 16
+    /// Daily recent rows (one per day) before the same guard fires.
+    public static let signGuardMinDaily = 2
+    /// Ignore a recent bias smaller than this (°C). About 0.6 °F.
+    public static let signGuardMinAbsC = 0.35
+    /// Local hour blocks: 0, 6, 12, 18. Thin blocks fall back to the lead-bucket offset.
+    public static let hourBlockHours = 6
+    public static let todMinDays = 4
+    public static let todMinPairs = 40
     public static let edgeRampHours = 3.0
     public static let maxEdgeStepC = 0.35
     public static let autoOffHysteresisC = 0.05
@@ -148,18 +165,73 @@ public enum BiasCorrection {
         return min(max(c, -clampC), clampC)
     }
 
+    /// True when applying `offset` would push the forecast further in the direction of `recentBias`
+    /// (forecast − observed). A positive offset adds heat; a positive recent bias means the raw
+    /// forecast is already warm. Same sign amplifies. Opposite signs are the correction doing its job.
+    public static func amplifies(offset: Double, recentBias: Double) -> Bool {
+        guard offset.isFinite, recentBias.isFinite else { return false }
+        guard abs(offset) > 1e-9, abs(recentBias) >= signGuardMinAbsC else { return false }
+        return offset * recentBias > 0
+    }
+
     /// Applied offset moves toward `targetC` by at most 0.5 °C per city-local day.
     /// Kill switch / auto-off → 0 immediately. Re-enabling ramps back up.
+    ///
+    /// When `recentBiasC` has the same sign as the offset and enough recent pairs, the offset is
+    /// amplifying the current error. It goes to 0 immediately, including on the same local day,
+    /// and the proposed target is not allowed to ramp back toward that amplifying sign.
     public static func rateLimited(previous: Double, targetC: Double, sameLocalDay: Bool,
-                                   forceZero: Bool) -> Double {
+                                   forceZero: Bool, recentBiasC: Double? = nil,
+                                   recentPairs: Int = 0,
+                                   guardMinPairs: Int = signGuardMinPairs) -> Double {
         if forceZero { return 0 }
         // Inputs and output clamped: a stale/corrupt persisted `previous` can't bypass ±2 °C (M5).
         let p = clamp(previous)
-        let t = clamp(targetC)
+        var t = clamp(targetC)
+        if let recentBiasC, recentPairs >= guardMinPairs, recentBiasC.isFinite {
+            if amplifies(offset: t, recentBias: recentBiasC) { t = 0 }
+            if amplifies(offset: p, recentBias: recentBiasC) { return 0 }
+        }
         if sameLocalDay { return p }
         let delta = t - p
         if abs(delta) <= rampPerDayC { return t }
         return clamp(p + (delta > 0 ? rampPerDayC : -rampPerDayC))
+    }
+
+    /// Local hour floored to a 6-hour block: 0, 6, 12, or 18.
+    public static func localHourBlock(_ date: Date, timeZone: TimeZone) -> Int {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        let hour = cal.component(.hour, from: date)
+        let block = (hour / hourBlockHours) * hourBlockHours
+        return min(18, max(0, block))
+    }
+
+    /// Lead-bucket offset, plus a time-of-day replacement when that block has a learned offset.
+    /// The ±3 h lead-edge ramp is kept: the block contributes its residual on top of the ramp
+    /// (`block − flat bucket`), so a thin or missing block is exactly the lead-only offset.
+    public static func displayedHourlyOffset(leadHours h: Double, valid: Date, timeZone: TimeZone,
+                                             offsets: [CorrectionTarget: Double],
+                                             tod: [CorrectionTarget: [Int: Double]] = [:]) -> Double {
+        let base = hourlyOffset(leadHours: h, offsets: offsets)
+        guard !tod.isEmpty else { return base }
+        let target = CorrectionTarget(bucket: LeadBucket(leadHours: max(0, h)))
+        let block = localHourBlock(valid, timeZone: timeZone)
+        guard let blockOffset = tod[target]?[block] else { return base }
+        let flat = offsets[target] ?? 0
+        return clamp(base + (blockOffset - flat))
+    }
+
+    /// Decode the persisted `"0"`, `"6"`, `"12"`, `"18"` map. Unknown keys are dropped.
+    public static func todOffsets(from raw: [String: Double]?) -> [Int: Double] {
+        guard let raw else { return [:] }
+        var out: [Int: Double] = [:]
+        for (key, value) in raw {
+            guard let block = Int(key), block == 0 || block == 6 || block == 12 || block == 18,
+                  value.isFinite else { continue }
+            out[block] = clamp(value)
+        }
+        return out
     }
 
     // MARK: Hourly offset with edge ramp (B8)
@@ -190,14 +262,18 @@ public enum BiasCorrection {
     /// `issued` is the report's "now" for lead-hour math. Daily offsets use local calendar days.
     public static func apply(hourly: inout [HourlyForecast], daily: inout [DailyForecast],
                              current: inout CurrentConditions, issued: Date, timeZone: TimeZone,
-                             offsets rawOffsets: [CorrectionTarget: Double]) {
+                             offsets rawOffsets: [CorrectionTarget: Double],
+                             todOffsets: [CorrectionTarget: [Int: Double]] = [:]) {
         // Non-finite → 0 and every offset clamped to ±2 °C before use (M5).
         let offsets = rawOffsets.mapValues { clamp($0) }
-        guard offsets.values.contains(where: { abs($0) > 1e-12 }) else { return }
+        let tod = todOffsets.mapValues { blocks in blocks.mapValues { clamp($0) } }
+        let anyTod = tod.values.contains { $0.values.contains { abs($0) > 1e-12 } }
+        guard anyTod || offsets.values.contains(where: { abs($0) > 1e-12 }) else { return }
         let rawHourly = hourly
         for i in hourly.indices {
             let lead = hourly[i].time.timeIntervalSince(issued) / 3600
-            let dT = hourlyOffset(leadHours: lead, offsets: offsets)
+            let dT = displayedHourlyOffset(leadHours: lead, valid: hourly[i].time, timeZone: timeZone,
+                                           offsets: offsets, tod: tod)
             guard abs(dT) > 1e-12 else { continue }
             hourly[i].temperature += dT
             if let a = hourly[i].apparentTemperature { hourly[i].apparentTemperature = a + dT }
@@ -239,7 +315,8 @@ public enum BiasCorrection {
         }
         // Current conditions get the lead-0 offset (same as the first hours), so the headline moves by exactly
         // the offset even when the headline line can't interpolate; feels-like keeps its offset (B8).
-        let dNow = hourlyOffset(leadHours: current.time.timeIntervalSince(issued) / 3600, offsets: offsets)
+        let dNow = displayedHourlyOffset(leadHours: current.time.timeIntervalSince(issued) / 3600,
+                                        valid: current.time, timeZone: timeZone, offsets: offsets, tod: tod)
         if abs(dNow) > 1e-12 {
             current.temperature += dNow
             current.apparentTemperature += dNow
@@ -309,7 +386,8 @@ public enum BiasCorrection {
     /// on strictly earlier rows only. `dayKey` is city-local midnight live and UTC valid-day in the replay.
     /// Non-finite pair errors are skipped. No pairs → days 0, gain 0, MAEs nil.
     public static func heldOutGain(rows: [TrainingRow], pairErrors: [HeldOutError], asOfDay: Date,
-                                   dayKey: @Sendable (Date) -> Date = { $0 }) -> HeldOutGain {
+                                   dayKey: @Sendable (Date) -> Date = { $0 },
+                                   halfLifeDays: Double = halfLifeDays) -> HeldOutGain {
         let asOf = dayKey(asOfDay)
         var byDay: [Date: [Double]] = [:]
         for sample in pairErrors {
@@ -323,7 +401,7 @@ public enum BiasCorrection {
         var raw = 0.0, corr = 0.0, m = 0
         for d in graded {
             let prior = fitRows.filter { dayKey($0.localDay) < d }
-            let offset = -estimate(rows: prior, asOf: d).targetC
+            let offset = -estimate(rows: prior, asOf: d, halfLifeDays: halfLifeDays).targetC
             for e in byDay[d] ?? [] {
                 raw += abs(e)
                 corr += abs(e + offset)
@@ -361,9 +439,11 @@ public enum BiasCorrection {
     /// One log entry per phase change; the same inputs are idempotent.
     public static func evaluateAutoOff(entry: CorrectionEntry, rows: [TrainingRow],
                                        pairErrors: [HeldOutError], asOf: Date,
-                                       dayKey: @Sendable (Date) -> Date) -> (CorrectionEntry, CorrectionLogEntry?) {
+                                       dayKey: @Sendable (Date) -> Date,
+                                       halfLifeDays: Double = halfLifeDays) -> (CorrectionEntry, CorrectionLogEntry?) {
         var e = entry
-        let gain = heldOutGain(rows: rows, pairErrors: pairErrors, asOfDay: asOf, dayKey: dayKey)
+        let gain = heldOutGain(rows: rows, pairErrors: pairErrors, asOfDay: asOf, dayKey: dayKey,
+                               halfLifeDays: halfLifeDays)
         let phase0 = heldOutPhase(of: entry)
         let wasOn = phase0 == .on
         let days = gain.days
@@ -489,15 +569,20 @@ public struct TrainingRow: Codable, Hashable, Sendable {
     public var n: Int
     /// Distinct hourly slots contributing (hourly targets); nil for daily.
     public var distinct: Int?
+    /// Local hour block (0, 6, 12, 18) when this row is a time-of-day slice.
+    /// Nil on the lead-bucket row and on every file written before time-of-day offsets.
+    public var hourBlock: Int?
 
     public init(loc: String, localDay: Date, target: CorrectionTarget, sumE: Double, n: Int,
-                distinct: Int? = nil) {
+                distinct: Int? = nil, hourBlock: Int? = nil) {
         self.loc = loc; self.localDay = localDay; self.target = target
-        self.sumE = sumE; self.n = n; self.distinct = distinct
+        self.sumE = sumE; self.n = n; self.distinct = distinct; self.hourBlock = hourBlock
     }
 
     public var key: String {
-        "\(loc)|\(Int(localDay.timeIntervalSince1970))|\(target.rawValue)"
+        let base = "\(loc)|\(Int(localDay.timeIntervalSince1970))|\(target.rawValue)"
+        if let hourBlock { return base + "|b\(hourBlock)" }
+        return base
     }
 }
 
@@ -520,16 +605,21 @@ public struct CorrectionEntry: Codable, Hashable, Sendable {
     public var heldOutRawMAEC: Double?
     /// Held-out corrected MAE (°C), rounded to 1e-4. Nil when there are no graded pairs (C9).
     public var heldOutCorrMAEC: Double?
+    /// Time-of-day offsets (°C) keyed by `"0"`, `"6"`, `"12"`, `"18"`. Nil on files from before
+    /// time-of-day learning, which keeps the lead-bucket offset for every hour.
+    public var todAppliedC: [String: Double]?
 
     public init(loc: String, target: CorrectionTarget, appliedC: Double = 0, targetC: Double = 0,
                 appliedOn: Date? = nil, autoOff: Bool = false, autoOffReason: String? = nil,
                 autoOffAt: Date? = nil, n: Int = 0, heldOutDays: Int? = nil,
-                heldOutRawMAEC: Double? = nil, heldOutCorrMAEC: Double? = nil) {
+                heldOutRawMAEC: Double? = nil, heldOutCorrMAEC: Double? = nil,
+                todAppliedC: [String: Double]? = nil) {
         self.loc = loc; self.target = target; self.appliedC = appliedC; self.targetC = targetC
         self.appliedOn = appliedOn; self.autoOff = autoOff; self.autoOffReason = autoOffReason
         self.autoOffAt = autoOffAt; self.n = n
         self.heldOutDays = heldOutDays; self.heldOutRawMAEC = heldOutRawMAEC
         self.heldOutCorrMAEC = heldOutCorrMAEC
+        self.todAppliedC = todAppliedC
     }
 
     public var key: String { "\(loc)|\(target.rawValue)" }

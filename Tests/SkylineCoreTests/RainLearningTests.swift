@@ -79,7 +79,8 @@ final class RainLearningTests: XCTestCase {
                                         pops: [.nws: 40, .ecmwf: 20])
         XCTAssertNil(PopWeightLearner.proposal(records: longLeadTooSmall, now: now)[.h6to24], "6–24h needs n≥40 and 7 days")
 
-        let longLead = gateRows(now: now, days: 7, wetHours: 12, samples: 56, lead: 12,
+        // 84 raw hours: a 6-day half-life ages a 7-day window enough that 56 no longer clears n≥40.
+        let longLead = gateRows(now: now, days: 7, wetHours: 12, samples: 84, lead: 12,
                                 pops: [.nws: 40, .ecmwf: 20])
         XCTAssertNotNil(PopWeightLearner.proposal(records: longLead, now: now)[.h6to24])
 
@@ -183,15 +184,15 @@ final class RainLearningTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: alienURL), alien)
     }
 
-    // MARK: 7 — temperature rate limit unchanged
+    // MARK: 7 — temperature rate limit uses the daily step
 
     func testTemperatureRateLimitMatchesExtractedHelper() {
         var proposal = BlendWeights()
         proposal.multipliers[.temperature] = [.h0to6: [.nws: 2, .ecmwf: 0.2], .day2: [.gfs: 3]]
         let once = AdaptiveWeighting.rateLimitedTemperatureWeights(proposal: proposal, previous: nil, sameLocalDay: false)
-        XCTAssertEqual(once[.h0to6]?[.nws] ?? 0, 1.25, accuracy: 1e-12)
-        XCTAssertEqual(once[.h0to6]?[.ecmwf] ?? 0, 0.75, accuracy: 1e-12)
-        XCTAssertEqual(once[.day2]?[.gfs] ?? 0, 1.25, accuracy: 1e-12)
+        XCTAssertEqual(once[.h0to6]?[.nws] ?? 0, 1.5, accuracy: 1e-12)
+        XCTAssertEqual(once[.h0to6]?[.ecmwf] ?? 0, 0.5, accuracy: 1e-12)
+        XCTAssertEqual(once[.day2]?[.gfs] ?? 0, 1.5, accuracy: 1e-12)
         let via = AdaptiveWeighting.rateLimitedWeights(
             proposal: proposal.multipliers[.temperature] ?? [:], previous: nil, sameLocalDay: false)
         XCTAssertEqual(once, via)
@@ -994,7 +995,7 @@ final class RainLearningTests: XCTestCase {
     private func biasedRows(loc: String, now: Date) -> [VerifiedRecord] {
         let pops: [VerificationSource: Double] = [.nws: 20, .ecmwf: 80, .icon: 50, .gfs: 55]
         let near = gateRows(now: now, days: 8, wetHours: 16, samples: 48, lead: 3, pops: pops)
-        let far = gateRows(now: now, days: 8, wetHours: 16, samples: 48, lead: 12, pops: pops)
+        let far = gateRows(now: now, days: 8, wetHours: 16, samples: 80, lead: 12, pops: pops)
         return (near + far).map { row in
             var copy = row
             copy.r.loc = loc

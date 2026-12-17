@@ -348,7 +348,8 @@ final class Review17RainLearningTests: XCTestCase {
         var sumE = 0.0
         for rec in rows {
             guard let raw = rec.r.values(source)?.pop, raw.isFinite, let wet = rec.o.wet else { continue }
-            let w = PopWeightLearner.ageWeight(valid: rec.r.valid, asOf: now)
+            let w = PopWeightLearner.ageWeight(valid: rec.r.valid, asOf: now,
+                                               halfLifeDays: PopWeightConfig.weightHalfLifeDays)
             guard w.isFinite, w > 0 else { continue }
             let y = wet ? 1.0 : 0.0
             let clipped = min(100, max(0, raw))
