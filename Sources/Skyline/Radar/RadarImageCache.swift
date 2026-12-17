@@ -51,7 +51,9 @@ final class RadarImageCache {
     /// The last unmasked copy of a provisional tile, for views that ask during its back-off. Not in
     /// `images`, so it is never mistaken for the final (masked) tile.
     private let provisionalImages = NSCache<NSString, RadarTile>()
-    func provisionalImage(for url: URL) -> RadarTile? { provisionalImages.object(forKey: url.absoluteString as NSString) }
+    func provisionalImage(for url: URL, style: RadarMapStyle = .dark) -> RadarTile? {
+        provisionalImages.object(forKey: Self.paintedKey(url, style) as NSString)
+    }
     /// MRMS QC masks, cached per (time, mask tile) and shared by every display tile under them (CR #6.4).
     nonisolated let maskStore: RadarQCMaskStore
     /// Item 4: one N0B scan raster per frame, shared by every local-site tile and zoom.
@@ -208,8 +210,17 @@ final class RadarImageCache {
         }
     }
 
-    func image(for url: URL) -> RadarTile? {
-        images.object(forKey: url.absoluteString as NSString)
+    func image(for url: URL, style: RadarMapStyle = .dark) -> RadarTile? {
+        images.object(forKey: Self.paintedKey(url, style) as NSString)
+    }
+
+    /// Decoded tiles are painted into the ramp for `style`. The dark map keeps the bare URL as its
+    /// key; the light map is stored beside it so switching styles does not show the other ramp.
+    private static func paintedKey(_ url: URL, _ style: RadarMapStyle) -> String {
+        switch style {
+        case .dark: url.absoluteString
+        case .light: url.absoluteString + "\nlight"
+        }
     }
 
     /// True if this tile failed recently (404/blank, or a transient failure still inside its back-off);
@@ -223,9 +234,9 @@ final class RadarImageCache {
         return false
     }
 
-    func load(_ url: URL, wanted: @escaping () -> Bool = { true },
+    func load(_ url: URL, style: RadarMapStyle = .dark, wanted: @escaping () -> Bool = { true },
               cancelled: @escaping () -> Void = {}, completion: @escaping (RadarTile?) -> Void) {
-        let key = url.absoluteString
+        let key = Self.paintedKey(url, style)
         if let hit = images.object(forKey: key as NSString) { return completion(hit) }
         let waiter = Waiter(wanted: wanted, completion: completion, cancelled: cancelled)
         if waiters[key] != nil {
@@ -233,20 +244,20 @@ final class RadarImageCache {
             return
         }
         waiters[key] = [waiter]
-        queue.append(url)
+        queue.append((url, style))
         pump()
     }
 
     /// At most `maxInFlight` downloads+decodes at once, in request order (the radar view asks for the
     /// visible frame first). Bounds transient memory (encoded + decoded buffers) during bursts.
-    private var queue: [URL] = []
+    private var queue: [(url: URL, style: RadarMapStyle)] = []
     private var inFlight = 0
     private let maxInFlight = 6
 
     private func pump() {
         while inFlight < maxInFlight, !queue.isEmpty {
-            let url = queue.removeFirst()
-            let key = url.absoluteString
+            let item = queue.removeFirst()
+            let key = Self.paintedKey(item.url, item.style)
             // Drop requests nobody needs any more (map collapsed, zoom changed, new scans), so stale
             // work can't starve the tiles that are on screen now.
             let all = waiters[key] ?? []
@@ -259,17 +270,18 @@ final class RadarImageCache {
             waiters[key] = live
             all.filter { !$0.wanted() }.forEach { $0.cancelled() }
             inFlight += 1
-            start(url)
+            start(item.url, style: item.style)
         }
     }
 
-    private func start(_ url: URL) {
-        let key = url.absoluteString
+    private func start(_ url: URL, style: RadarMapStyle) {
+        let key = Self.paintedKey(url, style)
+        let netKey = url.absoluteString
         let session = self.session
         Task {
             let fetched = await Self.fetchDecoded(session: session, url: url, masks: maskStore,
-                                                  rasters: rasterStore.store, precip: precipStore)
-            let outcome = await Self.inMapColours(fetched, url: url)
+                                                  rasters: rasterStore.store, precip: precipStore, style: style)
+            let outcome = await Self.inMapColours(fetched, url: url, style: style)
             inFlight -= 1
             defer { pump() }
             var image: RadarTile?
@@ -277,28 +289,28 @@ final class RadarImageCache {
             case .image(let decoded):
                 image = decoded
                 images.setObject(decoded, forKey: key as NSString, cost: decoded.heldBytes)
-                failures[key] = nil
-                transient[key] = nil
-                provisional.remove(key)
-                gaveUp.remove(key)
+                failures[netKey] = nil
+                transient[netKey] = nil
+                provisional.remove(netKey)
+                gaveUp.remove(netKey)
                 provisionalImages.removeObject(forKey: key as NSString)
             case .provisional(let unmasked):
                 image = unmasked
-                provisional.insert(key)
+                provisional.insert(netKey)
                 provisionalImages.setObject(unmasked, forKey: key as NSString, cost: unmasked.heldBytes)
-                let attempts = (transient[key]?.attempts ?? 0) + 1
-                transient[key] = (Date(), attempts)
+                let attempts = (transient[netKey]?.attempts ?? 0) + 1
+                transient[netKey] = (Date(), attempts)
                 if RadarProvisionalRetry.shouldRetry(attempts: attempts) {
                     scheduleRetryTick(after: Self.backoff(attempts: attempts))
                 } else {
-                    gaveUp.insert(key)
+                    gaveUp.insert(netKey)
                 }
             case .missing:
-                failures[key] = Date()
+                failures[netKey] = Date()
             case .transientFailure:
                 // Not a hole: the tile exists, the network/server hiccupped. Ask again after a back-off.
-                let attempts = (transient[key]?.attempts ?? 0) + 1
-                transient[key] = (Date(), attempts)
+                let attempts = (transient[netKey]?.attempts ?? 0) + 1
+                transient[netKey] = (Date(), attempts)
                 scheduleRetryTick(after: Self.backoff(attempts: attempts))
             }
             if failures.count + transient.count > 2_000 { pruneFailures() }
@@ -308,7 +320,8 @@ final class RadarImageCache {
     }
 
     nonisolated private static func fetchDecoded(session: URLSession, url: URL, masks: RadarQCMaskStore,
-                                                 rasters: RidgeRasterStore, precip: PrecipFlagStore) async -> Outcome {
+                                                 rasters: RidgeRasterStore, precip: PrecipFlagStore,
+                                                 style: RadarMapStyle) async -> Outcome {
         // False-green fix: a NEXRAD tile may carry an MRMS QC mask in its fragment (RadarQC).
         let (imageURL, maskTemplate, tile, rasterBase, smoothing) = RadarQC.split(url)
         // `pt=` is absent on RainViewer, HRRR, rainfall totals, outside-CONUS sites, and when the toggle is off.
@@ -319,10 +332,11 @@ final class RadarImageCache {
             // its raster isn't available, the tile is retried with back-off and the frame is held.
             guard let raster = await rasters.raster(base: rasterBase) else { return .transientFailure }
             guard let slot else {
-                return await untypedRaster(raster: raster, tile: tile, smoothing: smoothing, maskTemplate: maskTemplate, masks: masks)
+                return await untypedRaster(raster: raster, tile: tile, smoothing: smoothing, maskTemplate: maskTemplate,
+                                           masks: masks, style: style)
             }
             return await typedRaster(raster: raster, tile: tile, smoothing: smoothing, maskTemplate: maskTemplate,
-                                     masks: masks, precip: precip, slot: slot)
+                                     masks: masks, precip: precip, slot: slot, style: style)
         }
         let outcome = await fetchRaw(session: session, url: imageURL)
         guard let slot else {
@@ -336,14 +350,15 @@ final class RadarImageCache {
 
     /// Today's raster tile, byte for byte. No precip lookup.
     nonisolated private static func untypedRaster(raster: RidgeRaster, tile: RadarQCMask.TileID, smoothing: Double?,
-                                                  maskTemplate: String?, masks: RadarQCMaskStore) async -> Outcome {
+                                                  maskTemplate: String?, masks: RadarQCMaskStore,
+                                                  style: RadarMapStyle) async -> Outcome {
         let mask: [UInt8]? = if let maskTemplate {
             await masks.mask(template: maskTemplate, tile: RadarQCMask.maskTile(for: tile).tile)
         } else { nil }
         let wantsMask = maskTemplate != nil
         let rendered: RadarTile? = await onDecodeQueue {
             var px = raster.renderTile(z: tile.z, x: tile.x, y: tile.y, t: smoothing ?? 1)
-            RadarPalette.repaintIEM(rgba: &px)
+            RadarPalette.repaintIEM(rgba: &px, style: style)
             // Straight legend RGB. Scale alpha only; RadarQC.image premultiplies once for Quartz.
             if let mask { RadarQCMask.apply(rgba: &px, tile: tile, mask: mask, straightAlpha: true) }
             guard px.contains(where: { $0 != 0 }) else { return nil }
@@ -357,12 +372,13 @@ final class RadarImageCache {
 
     nonisolated private static func typedRaster(raster: RidgeRaster, tile: RadarQCMask.TileID, smoothing: Double?,
                                                 maskTemplate: String?, masks: RadarQCMaskStore,
-                                                precip: PrecipFlagStore, slot: Date) async -> Outcome {
+                                                precip: PrecipFlagStore, slot: Date, style: RadarMapStyle) async -> Outcome {
         let field = await precip.fieldIfReady(slot: slot)
         let types = field?.typeTile(z: tile.z, x: tile.x, y: tile.y) ?? []
         let snow = types.contains { $0 >= 2 }
         if field == nil || !snow {
-            let today = await untypedRaster(raster: raster, tile: tile, smoothing: smoothing, maskTemplate: maskTemplate, masks: masks)
+            let today = await untypedRaster(raster: raster, tile: tile, smoothing: smoothing, maskTemplate: maskTemplate,
+                                            masks: masks, style: style)
             guard field == nil else { return today } // cached mask with no snow or hail: today's bytes
             switch today {
             case .missing, .transientFailure:
@@ -378,7 +394,7 @@ final class RadarImageCache {
         let rendered: RadarTile? = await onDecodeQueue {
             var px = raster.renderTile(z: tile.z, x: tile.x, y: tile.y, t: smoothing ?? 1)
             _ = PrecipTypeRecolor.apply(rgba: &px, types: types, palette: .n0b)
-            RadarPalette.repaintIEM(rgba: &px) // snow and hail keep the colours just given
+            RadarPalette.repaintIEM(rgba: &px, style: style) // hail keeps its colour; light-map snow is remapped
             if let mask { RadarQCMask.apply(rgba: &px, tile: tile, mask: mask, straightAlpha: true) }
             guard px.contains(where: { $0 != 0 }) else { return nil }
             guard let img = RadarQC.image(rgba: px), let png = RadarQC.png(img) else { return nil }
@@ -388,7 +404,8 @@ final class RadarImageCache {
             return maskTemplate != nil && mask == nil ? .provisional(rendered) : .image(rendered)
         }
         // Encode failed: normal colours, never a blank tile.
-        return await untypedRaster(raster: raster, tile: tile, smoothing: smoothing, maskTemplate: maskTemplate, masks: masks)
+        return await untypedRaster(raster: raster, tile: tile, smoothing: smoothing, maskTemplate: maskTemplate,
+                                   masks: masks, style: style)
     }
 
     /// Today's composite tile. No precip lookup.
@@ -442,22 +459,22 @@ final class RadarImageCache {
     /// archived) stand in for the Level II or MRMS picture, so they are repainted in its colours
     /// (`RadarPalette`). Site tiles rendered from the raster were repainted as they were rendered.
     /// HRRR, rainfall totals and RainViewer keep their own.
-    nonisolated private static func inMapColours(_ outcome: Outcome, url: URL) async -> Outcome {
+    nonisolated private static func inMapColours(_ outcome: Outcome, url: URL, style: RadarMapStyle) async -> Outcome {
         let text = url.absoluteString
         guard text.contains("ridge::"), !text.contains("#raw=") else { return outcome }
         switch outcome {
-        case .image(let tile): return .image(await repainted(tile))
-        case .provisional(let tile): return .provisional(await repainted(tile))
+        case .image(let tile): return .image(await repainted(tile, style: style))
+        case .provisional(let tile): return .provisional(await repainted(tile, style: style))
         case .missing, .transientFailure: return outcome
         }
     }
 
-    nonisolated private static func repainted(_ tile: RadarTile) async -> RadarTile {
+    nonisolated private static func repainted(_ tile: RadarTile, style: RadarMapStyle) async -> RadarTile {
         await onDecodeQueue {
             guard let image = tile.image(), image.width > 0, image.height > 0 else { return tile }
             let space = (image.colorSpace?.model == .rgb ? image.colorSpace : nil) ?? CGColorSpaceCreateDeviceRGB()
             var px = RadarTilePacker.render(image, space: space)
-            guard RadarPalette.repaintIEM(rgba: &px, premultiplied: true) > 0,
+            guard RadarPalette.repaintIEM(rgba: &px, premultiplied: true, style: style) > 0,
                   let provider = CGDataProvider(data: Data(px) as CFData),
                   let out = CGImage(width: image.width, height: image.height, bitsPerComponent: 8, bitsPerPixel: 32,
                                     bytesPerRow: image.width * 4, space: space,

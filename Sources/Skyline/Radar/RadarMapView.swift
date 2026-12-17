@@ -48,6 +48,8 @@ struct RadarMapView: NSViewRepresentable {
     var stormCells: [StormCell] = []
     /// Speed unit for storm callouts (mph by default).
     var stormSpeedUnit: SpeedUnit = .mph
+    /// Dark or light basemap. Both radar maps read the same stored choice.
+    var mapStyle: RadarMapStyle = .dark
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -93,7 +95,9 @@ struct RadarMapView: NSViewRepresentable {
                 DispatchQueue.main.async { [weak c] in c?.frame(rings) }
             }
         }
+        container.applyMapStyle(mapStyle)
         let radar = container.radar
+        radar.setMapStyle(mapStyle)
         radar.connect(playback: playback, follows: followsPlayback, reportsProgress: reportsProgress)
         radar.setSmoothing(smoothing)
         radar.setFrames(frames, maxZ: maxNativeZoom)
@@ -230,12 +234,11 @@ final class RadarMapContainer: NSView {
         super.init(frame: .zero)
         Self.live += 1
         Self.liveMaps += 1
-        // Muted dark base so roads don't compete with light rain. City and state names stay MapKit's,
-        // drawn above this overlay (`.aboveRoads`), including over heavy echoes.
-        map.appearance = NSAppearance(named: .darkAqua)
-        let config = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
-        config.pointOfInterestFilter = .excludingAll
-        map.preferredConfiguration = config
+        // City and state names stay MapKit's, drawn above this overlay (`.aboveRoads`), including over
+        // heavy echoes. `.muted` was the dim basemap: it desaturates and darkens the map so an overlay
+        // wins, and it still looked dim with the screen at full brightness. `.default` is the normal
+        // Apple map. The app forces darkAqua, so a light map sets this view's own appearance to aqua.
+        applyMapStyle(.dark)
         // Radar is meaningless at street level (NEXRAD's finest tiles are ~1 km) and MapKit's vector
         // data for dense street-level and continent-wide views is the app's biggest memory cost, so
         // keep the camera between "metro area" and "half a continent".
@@ -292,6 +295,23 @@ final class RadarMapContainer: NSView {
         map.removeFromSuperview()
         ownedMap = nil
         Self.liveMaps -= 1
+    }
+
+    /// Last basemap applied. Nil until the first `applyMapStyle`, which does not restore the camera.
+    private var appliedStyle: RadarMapStyle?
+
+    /// Standard (not muted) basemap in dark or light. Restores the camera when the style changes so
+    /// MapKit replacing `preferredConfiguration` does not jump the view.
+    func applyMapStyle(_ style: RadarMapStyle) {
+        guard appliedStyle != style else { return }
+        // Copy: MKMapCamera is a reference, and replacing the configuration can move the live one.
+        let saved = appliedStyle == nil ? nil : map.camera.copy() as? MKMapCamera
+        appliedStyle = style
+        map.appearance = NSAppearance(named: style == .light ? .aqua : .darkAqua)
+        let config = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .default)
+        config.pointOfInterestFilter = .excludingAll
+        map.preferredConfiguration = config
+        if let saved { map.camera = saved }
     }
 
     private(set) var overscan: CGFloat = 0
@@ -986,6 +1006,11 @@ final class RadarLayerView: NSView {
     private var proposedKeep: Set<TileKey> = []
     private var index = 0
     private var opacity: Float = Float(RadarOpacity.defaultValue)
+    /// Basemap the tiles and sweeps on screen were painted for.
+    private var mapStyle = RadarMapStyle.dark
+    /// One pass of `request` ignores the failure cache so a style change can repaint tiles that are
+    /// still inside a network back-off.
+    private var reloadingForMapStyle = false
     /// Level the slider has settled on. `shownSmoothing` is the level of the frame on screen; it lags
     /// while a new local or RainViewer generation is loading so raw pixels aren't blurred in the meantime.
     private var targetSmoothing = RadarSmoothing.defaultValue
@@ -1109,6 +1134,47 @@ final class RadarLayerView: NSView {
         index = newIndex
         if let g = active { request(ringTiles(), in: g, frames: [shownIndex(g)]) }
         showTarget(animated: animated)
+    }
+
+    /// Repaint when the basemap changes. Level II / MRMS pictures carry the style on the render
+    /// request; IEM tiles are dropped and fetched again in the new ramp.
+    func setMapStyle(_ style: RadarMapStyle) {
+        guard style != mapStyle else { return }
+        mapStyle = style
+        preparedGrid = nil
+        gridInFlight = nil
+        _ = paintTickets.next()
+        _ = prepareTickets.next()
+        var dropped = false
+        for g in [active, pending].compactMap({ $0 }) where dropRidgeTiles(in: g) {
+            dropped = true
+        }
+        if let g = active, let i = shownFrame, g.hasGrid(i) {
+            presentGrid(g, i)
+        }
+        if dropped {
+            reloadingForMapStyle = true
+            updateTiles(allowZoomChange: false, prune: false)
+            reloadingForMapStyle = false
+        }
+        renderers[0]?.setNeedsDisplay()
+    }
+
+    /// Clears IEM tiles (the ones painted with `RadarPalette`). RainViewer and HRRR keep their own colours.
+    private func dropRidgeTiles(in g: Generation) -> Bool {
+        var dropped = false
+        for i in g.tiles.indices {
+            guard g.frames[i].urlTemplate.contains("ridge::") else { continue }
+            let count = g.tiles[i].count
+            guard count > 0 || !g.missing[i].isEmpty || !g.requested[i].isEmpty || !g.provisional[i].isEmpty else { continue }
+            Self.liveTiles -= count
+            g.tiles[i] = [:]
+            g.requested[i] = []
+            g.missing[i] = []
+            g.provisional[i] = []
+            dropped = true
+        }
+        return dropped
     }
 
     /// Applied smoothing from playback. URL changes wait for the pending generation (the old frame stays).
@@ -1302,7 +1368,7 @@ final class RadarLayerView: NSView {
                                                     backingScale: scale, smooth: smooth)
         return RadarRenderRequest.padded(visibleX: visible.x, visibleY: visible.y, visibleWidth: visible.width,
                                          visibleHeight: visible.height, viewWidth: viewWidth, viewHeight: viewHeight,
-                                         pixelsPerPoint: ppp, smooth: smooth)
+                                         pixelsPerPoint: ppp, smooth: smooth, mapStyle: mapStyle)
     }
 
     /// A pan that leaves the painted margin, or (once settled) a zoom that changes the resolution the
@@ -1694,24 +1760,26 @@ final class RadarLayerView: NSView {
             for key in keys where (g.tiles[i][key] == nil || g.provisional[i].contains(key))
                 && !g.missing[i].contains(key) && !g.requested[i].contains(key) {
                 guard let url = frame.url(z: key.z, x: key.x, y: key.y) else { continue }
+                let style = mapStyle
                 // A provisional (unmasked) tile stays on screen until its back-off is over.
-                if g.tiles[i][key] != nil, RadarImageCache.shared.recentlyFailed(url) { continue }
-                if let image = RadarImageCache.shared.image(for: url) {
+                if g.tiles[i][key] != nil, RadarImageCache.shared.recentlyFailed(url), !reloadingForMapStyle { continue }
+                if let image = RadarImageCache.shared.image(for: url, style: style) {
                     addTile(image, key: key, frame: i, in: g)
-                } else if RadarImageCache.shared.recentlyFailed(url) {
-                    if let unmasked = RadarImageCache.shared.provisionalImage(for: url) {
+                } else if RadarImageCache.shared.recentlyFailed(url), !reloadingForMapStyle {
+                    if let unmasked = RadarImageCache.shared.provisionalImage(for: url, style: style) {
                         addTile(unmasked, key: key, frame: i, in: g, provisional: true)
                     } else { g.missing[i].insert(key) }
                 } else {
                     g.requested[i].insert(key)
-                    RadarImageCache.shared.load(url, wanted: { [weak self, weak g] in
-                        guard let self, let g, self.active === g || self.pending === g else { return false }
+                    RadarImageCache.shared.load(url, style: style, wanted: { [weak self, weak g] in
+                        guard let self, self.mapStyle == style, let g, self.active === g || self.pending === g else { return false }
                         let zoomOK = key.z == self.zoom || key.z == self.pendingZoom
                         return zoomOK && self.neededFrames(g).contains(i)
                     }, cancelled: { [weak g] in
                         g?.requested[i].remove(key)
                     }) { [weak self, weak g] image in
                         guard let self, let g else { return }
+                        guard self.mapStyle == style else { return }
                         g.requested[i].remove(key)
                         if let image {
                             self.addTile(image, key: key, frame: i, in: g, provisional: RadarImageCache.shared.isProvisional(url))
