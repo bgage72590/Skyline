@@ -28,6 +28,8 @@ struct RadarMapView: NSViewRepresentable {
     var spanDegrees: Double
     var opacity: Double
     var pinText: String?
+    /// Dark or light basemap. Both radar maps read the same stored choice.
+    var mapStyle: RadarMapStyle = .dark
     /// true: shows the playback's current frame (and prefetches every frame);
     /// false: pinned to the newest frame (only that frame is loaded).
     var followsPlayback: Bool
@@ -48,8 +50,6 @@ struct RadarMapView: NSViewRepresentable {
     var stormCells: [StormCell] = []
     /// Speed unit for storm callouts (mph by default).
     var stormSpeedUnit: SpeedUnit = .mph
-    /// Dark or light basemap. Both radar maps read the same stored choice.
-    var mapStyle: RadarMapStyle = .dark
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 

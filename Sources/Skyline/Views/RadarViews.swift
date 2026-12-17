@@ -158,8 +158,8 @@ struct ExpandedRadarView: View {
                          smoothing: radar.smoothing,
                          maxNativeZoom: radar.provider.maximumNativeZoom, interactive: true,
                          spanDegrees: radar.provider == .nexrad ? 5 : 9, opacity: opacity,
-                         pinText: pinText, followsPlayback: true, reportsProgress: true,
-                         mapStyle: mapStyle,
+                         pinText: pinText, mapStyle: mapStyle,
+                         followsPlayback: true, reportsProgress: true,
                          alerts: alerts, focusedAlertID: store.focusedAlertID,
                          horizontalOverscan: mapOverscan,
                          onAlertSelect: { id in
