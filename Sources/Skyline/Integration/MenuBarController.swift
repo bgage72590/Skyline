@@ -4,7 +4,7 @@ import SkylineCore
 /// The menu-bar icon Skyline draws itself. `MenuBarLabel` still renders the image; this puts it
 /// on an `NSStatusItem` instead of a SwiftUI `MenuBarExtra` window.
 enum MenuBarIcon {
-    static var apply: ((NSImage?) -> Void)?
+    static var apply: (@MainActor (NSImage?) -> Void)?
 }
 
 enum MenuBarStatusID {
@@ -67,6 +67,7 @@ final class MenuBarController: NSObject {
     /// click then loses the race and does not close the panel it just opened.
     private var clickGeneration = 0
 
+    @MainActor
     func install() {
         guard item == nil else { return }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -83,6 +84,7 @@ final class MenuBarController: NSObject {
         }
     }
 
+    @MainActor
     func applyIcon(_ image: NSImage?) {
         let button = item?.button
         if let image {
