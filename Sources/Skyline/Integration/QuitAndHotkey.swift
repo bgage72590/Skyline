@@ -145,35 +145,70 @@ enum GlobalHotkey {
 
     static var isRegistered: Bool { ref != nil }
 
-    /// Shows the menu-bar forecast (the same view as the dropdown) in a panel under Skyline's
-    /// status item. SwiftUI's MenuBarExtra can't be opened programmatically (its button ignores
-    /// performClick and synthetic clicks), so the hotkey hosts the dropdown content itself. The panel
-    /// closes when it loses focus, like the dropdown; pressing the hotkey again closes it.
+    /// The dropdown panel. The status item and ⌃⌥W both show this; neither goes through MenuBarExtra.
     private static var panel: HotkeyPanel?
+    /// Intrinsic size of the dropdown content. Placement uses this, not the window's previous frame.
+    fileprivate static var measuredContentSize: CGSize?
+    private static var reanchorScheduled = false
 
-    static func fire() {
-        if let panel, panel.isVisible { panel.close(); return }
-        guard let store = IntentStore.shared else { return AppExit.showMainWindow() }
-        let p = panel ?? HotkeyPanel(store: store)
-        panel = p
-        p.show(under: statusButton()?.window?.frame)
-    }
+    static func fire() { MenuBarActions.perform(.hotkey) }
 
-    static func closePanel() { panel?.close() }
+    /// Resign-key, Esc, ⌘Q, and the dropdown's own dismiss buttons. Cancels a live expanded session.
+    static func closePanel() { MenuBarActions.perform(.userClose) }
 
     static var isPanelOpen: Bool { panel?.isVisible == true }
 
-    /// Skyline's own status item button (the one wired to an action; other status-bar windows in the
-    /// process have none).
-    static func statusButton() -> NSStatusBarButton? {
-        var fallback: NSStatusBarButton?
-        for w in NSApp.windows where w.className == "NSStatusBarWindow" {
-            if let b = find(in: w.contentView) {
-                if b.action != nil { return b }
-                fallback = fallback ?? b
-            }
+    /// False when the store is not ready yet; the caller then opens the main window instead.
+    static func showPanel() -> Bool {
+        guard let store = IntentStore.shared else {
+            AppExit.showMainWindow()
+            return false
         }
-        return fallback
+        let p = panel ?? HotkeyPanel(store: store)
+        panel = p
+        p.show(under: statusButton()?.window?.frame)
+        return true
+    }
+
+    static func hidePanel() {
+        guard let panel, panel.isVisible else { return }
+        panel.close()
+    }
+
+    static func noteContentSize(_ size: CGSize) {
+        guard size.width > 1, size.height > 1, size.width < 4000, size.height < 4000 else { return }
+        measuredContentSize = size
+        scheduleReanchor()
+    }
+
+    /// Coalesced onto the next main turn so a layout pass never calls setFrame itself.
+    static func scheduleReanchor() {
+        guard isPanelOpen, !reanchorScheduled else { return }
+        reanchorScheduled = true
+        DispatchQueue.main.async {
+            reanchorScheduled = false
+            reanchor()
+        }
+    }
+
+    static func reanchor() {
+        guard let panel, panel.isVisible else { return }
+        panel.place(under: statusButton()?.window?.frame)
+    }
+
+    /// Skyline's status item. The button we install is identified even when macOS 27 leaves its
+    /// action nil (the expanded-interface session handles the click). Other status-bar windows
+    /// in the process are only a fallback.
+    static func statusButton() -> NSStatusBarButton? {
+        var withAction: NSStatusBarButton?
+        var any: NSStatusBarButton?
+        for w in NSApp.windows where w.className == "NSStatusBarWindow" {
+            guard let b = find(in: w.contentView) else { continue }
+            if b.identifier == MenuBarStatusID.button { return b }
+            if b.action != nil { withAction = withAction ?? b }
+            any = any ?? b
+        }
+        return withAction ?? any
     }
 
     private static func find(in view: NSView?) -> NSStatusBarButton? {
@@ -288,7 +323,10 @@ final class HotkeyPanel: NSPanel {
         contentView?.layer?.cornerRadius = DropdownShape.radius
         contentView?.layer?.masksToBounds = true
         NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: self, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { if self?.keepOpenForScreenshot != true { self?.close() } }
+            MainActor.assumeIsolated {
+                guard let self, !self.keepOpenForScreenshot else { return }
+                MenuBarActions.perform(.userClose)
+            }
         }
     }
 
@@ -296,21 +334,50 @@ final class HotkeyPanel: NSPanel {
 
     override var canBecomeKey: Bool { true }
 
-    override func cancelOperation(_ sender: Any?) { close() } // Esc
+    override func cancelOperation(_ sender: Any?) { MenuBarActions.perform(.userClose) } // Esc
 
     func show(under statusFrame: NSRect?) {
         layoutIfNeeded()
-        let size = contentViewController?.view.fittingSize ?? frame.size
-        let screen = NSScreen.screens.first { $0.frame.intersects(statusFrame ?? .zero) } ?? NSScreen.main
-        let visible = screen?.visibleFrame ?? .zero
-        var x = (statusFrame?.midX ?? visible.maxX - 200) - size.width / 2
-        x = min(max(x, visible.minX + 8), visible.maxX - size.width - 8)
-        let top = statusFrame?.minY ?? visible.maxY
-        setFrame(NSRect(x: x, y: top - size.height - 4, width: size.width, height: size.height), display: true)
+        place(under: statusFrame)
         // Nonactivating panel: show without NSApp.activate(), which would also raise the main window
         // in front of whatever the user was looking at (QA #9).
         orderFrontRegardless()
         makeKey()
+    }
+
+    /// Top edge is the status item's current minY minus the gap, for whatever height the content
+    /// has now. The previous frame is not an input, so a shorter forecast moves the bottom up.
+    func place(under statusFrame: NSRect?) {
+        let size = resolvedSize()
+        let screen = NSScreen.screens.first { screen in
+            guard let statusFrame else { return false }
+            return screen.frame.intersects(statusFrame)
+        } ?? NSScreen.main
+        let visibleRect = screen?.visibleFrame ?? NSScreen.screens.first?.visibleFrame ?? .zero
+        let placed = DropdownPlacement.frame(
+            content: DropdownBox(x: 0, y: 0, width: size.width, height: size.height),
+            status: statusFrame.map { DropdownBox(x: $0.origin.x, y: $0.origin.y, width: $0.width, height: $0.height) },
+            visible: DropdownBox(x: visibleRect.origin.x, y: visibleRect.origin.y,
+                                 width: visibleRect.width, height: visibleRect.height))
+        let next = NSRect(x: placed.x, y: placed.y, width: placed.width, height: placed.height)
+        if abs(frame.origin.x - next.origin.x) < 0.5,
+           abs(frame.origin.y - next.origin.y) < 0.5,
+           abs(frame.size.width - next.size.width) < 0.5,
+           abs(frame.size.height - next.size.height) < 0.5 {
+            return
+        }
+        setFrame(next, display: true)
+    }
+
+    private func resolvedSize() -> CGSize {
+        if let stored = GlobalHotkey.measuredContentSize, stored.width > 1, stored.height > 1 {
+            return stored
+        }
+        let preferred = contentViewController?.preferredContentSize ?? .zero
+        if preferred.width > 1, preferred.height > 1 { return preferred }
+        let fitting = contentViewController?.view.fittingSize ?? .zero
+        if fitting.width > 1, fitting.height > 1 { return fitting }
+        return frame.size
     }
 }
 

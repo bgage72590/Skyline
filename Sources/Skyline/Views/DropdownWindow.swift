@@ -15,14 +15,19 @@ struct DropdownWindowConfigurator: NSViewRepresentable {
     /// Receives a live read of this panel: visible, or hidden/gone.
     /// The probe is stored on the weather store, so the function parameter is escaping.
     var onPanelProbe: ((@escaping () -> MenuExtraGate.PanelPresence) -> Void)? = nil
+    /// The hosting view's bounds changed size. The owner re-anchors on the next turn;
+    /// setFrame from inside layout() is not safe.
+    var onLayout: (() -> Void)? = nil
 
     func makeNSView(context: Context) -> ProbeView {
-        ProbeView(cornerRadius: cornerRadius, onBecomeKey: onBecomeKey, onDismiss: onDismiss, onPanelProbe: onPanelProbe)
+        ProbeView(cornerRadius: cornerRadius, onBecomeKey: onBecomeKey, onDismiss: onDismiss,
+                  onPanelProbe: onPanelProbe, onLayout: onLayout)
     }
     func updateNSView(_ view: ProbeView, context: Context) {
         view.onBecomeKey = onBecomeKey
         view.onDismiss = onDismiss
         view.onPanelProbe = onPanelProbe
+        view.onLayout = onLayout
         view.publishPanelProbe()
     }
 
@@ -31,13 +36,16 @@ struct DropdownWindowConfigurator: NSViewRepresentable {
         var onBecomeKey: (() -> Void)?
         var onDismiss: ((MenuExtraGate.PanelEvent) -> Void)?
         var onPanelProbe: ((@escaping () -> MenuExtraGate.PanelPresence) -> Void)?
+        var onLayout: (() -> Void)?
         private var observers: [NSObjectProtocol] = []
+        private var lastShadowSize: CGSize = .zero
         init(cornerRadius: CGFloat, onBecomeKey: (() -> Void)?, onDismiss: ((MenuExtraGate.PanelEvent) -> Void)?,
-             onPanelProbe: ((@escaping () -> MenuExtraGate.PanelPresence) -> Void)?) {
+             onPanelProbe: ((@escaping () -> MenuExtraGate.PanelPresence) -> Void)?, onLayout: (() -> Void)?) {
             self.cornerRadius = cornerRadius
             self.onBecomeKey = onBecomeKey
             self.onDismiss = onDismiss
             self.onPanelProbe = onPanelProbe
+            self.onLayout = onLayout
             super.init(frame: .zero)
         }
 
@@ -58,7 +66,14 @@ struct DropdownWindowConfigurator: NSViewRepresentable {
 
         override func layout() {
             super.layout()
-            window?.invalidateShadow() // the dropdown's height changes with its content
+            // invalidateShadow() every pass can move the frame. Only a real size change needs a
+            // new shadow, and the panel then re-anchors from the status item (not from here).
+            let size = bounds.size
+            guard size.width > 1, size.height > 1 else { return }
+            guard abs(size.width - lastShadowSize.width) > 0.5 || abs(size.height - lastShadowSize.height) > 0.5 else { return }
+            lastShadowSize = size
+            window?.invalidateShadow()
+            onLayout?()
         }
 
         override func viewDidMoveToWindow() {

@@ -9,6 +9,11 @@ import SkylineCore
 /// offline the image is drawn at reduced strength.
 struct MenuBarLabel: View {
     let store: WeatherStore
+    /// The real status item draws this image itself. The short-lived menu extra that captures
+    /// `openWindow` passes false so it does not add a second icon.
+    var showsImage: Bool = true
+    /// Called on the next main turn after the window and settings actions are registered.
+    var onReady: (() -> Void)? = nil
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
 
@@ -29,12 +34,15 @@ struct MenuBarLabel: View {
                 AppActions.openMainWindow = { open(id: SceneID.main) }
                 let showSettings = openSettings
                 AppActions.openSettings = { showSettings() }
+                // The extra can leave on the next turn. The actions above are values and stay.
+                DispatchQueue.main.async { onReady?() }
             }
     }
 
     @ViewBuilder private var labelContent: some View {
-        // Only reads the pre-rendered image (WeatherStore.trackMenuBarImage); no rendering in body.
-        if let image = store.menuBarImage {
+        if !showsImage {
+            Color.clear.frame(width: 1, height: 1)
+        } else if let image = store.menuBarImage {
             Image(nsImage: image)
         } else if let spec = store.menuBarLabelSpec {
             Label(spec.text, systemImage: spec.symbol)
@@ -241,6 +249,17 @@ struct MenuBarContentView: View {
         }
         .padding(14)
         .frame(width: 344)
+        // Hug the forecast. A flexible child (the scrolling hours) would otherwise grow to the
+        // window, and the window would never be allowed to get shorter.
+        .fixedSize(horizontal: false, vertical: true)
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .onChange(of: proxy.size, initial: true) { _, new in
+                        GlobalHotkey.noteContentSize(new)
+                    }
+            }
+        }
         .id(store.clockStyle)
         .foregroundStyle(.white)
         .dropdownSurface(report: report)
@@ -252,7 +271,8 @@ struct MenuBarContentView: View {
                 Task { await store.dropdownOpened() }
             },
             onDismiss: { store.applyMenuExtra($0) },
-            onPanelProbe: { store.menuExtraPanelPresence = $0 }))
+            onPanelProbe: { store.menuExtraPanelPresence = $0 },
+            onLayout: { GlobalHotkey.scheduleReanchor() }))
         .task { await store.dropdownOpened() }
         .onAppear { store.applyMenuExtra(.appeared) }
         .onDisappear { store.applyMenuExtra(.disappeared) }

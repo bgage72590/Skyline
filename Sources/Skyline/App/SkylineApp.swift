@@ -8,6 +8,9 @@ struct SkylineApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var store: WeatherStore
     @State private var updates = UpdateActivity.shared
+    /// Present only long enough for MenuBarLabel to capture openWindow and openSettings.
+    /// The dropdown itself is an NSPanel owned by MenuBarController.
+    @State private var swiftUIMenuBarInstalled = true
 
     init() {
         if CommandLine.arguments.contains("-SkylineStartProbe") {
@@ -86,13 +89,15 @@ struct SkylineApp: App {
             }
         }
 
-        MenuBarExtra {
-            MenuBarContentView()
-                .environment(store)
+        // Not the dropdown. MenuBarExtra(.window) keeps one window for the process lifetime;
+        // on macOS 27 that window grows from the bottom-left and the status item's expanded
+        // session stays active after the panel resigns key to the main window. The label
+        // removes this extra once the scene actions are stored.
+        MenuBarExtra(isInserted: $swiftUIMenuBarInstalled) {
+            Button("Open Skyline") { AppActions.presentMainWindow() }
         } label: {
-            MenuBarLabel(store: store)
+            MenuBarLabel(store: store, showsImage: false, onReady: { swiftUIMenuBarInstalled = false })
         }
-        .menuBarExtraStyle(.window)
 
         Settings {
             SettingsView()
@@ -224,6 +229,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             print("[launch] kind=\(decision.kind.rawValue) event=\(event.eventCode) prop=\(event.propCode)")
             fflush(stdout)
             if decision.opensWindow { SlimLaunchRuntime.openMainWindowForLaunch() }
+            MenuBarController.shared.install()
             GlobalHotkey.apply()
             AppExit.runQuitKeyTestIfRequested()
             GlobalHotkey.runTestIfRequested()
