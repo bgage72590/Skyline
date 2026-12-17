@@ -1,0 +1,151 @@
+import Foundation
+
+/// Where the menu-bar dropdown sits, and whether a click is allowed to open it.
+///
+/// Both bugs came from SwiftUI's `MenuBarExtra(.window)` on macOS 27. That scene keeps one
+/// window for the life of the process. The window grows with the forecast and does not shrink,
+/// and AppKit applies the new size from the bottom-left, so the top edge walks down from the
+/// status item. After a long run the panel opens with a gap under the menu bar; once that frame
+/// is far enough away, a click still toggles SwiftUI's expanded-interface session but nothing
+/// visible appears, and the session is left active. The main thread is idle in the run loop the
+/// whole time. A new process is the only thing that built a fresh window and a fresh session.
+///
+/// The panel Skyline owns now asks this type for a frame on every show and every content-size
+/// change. The previous window frame is intentionally not an input.
+public struct DropdownBox: Equatable, Sendable {
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+
+    public var minX: Double { x }
+    public var minY: Double { y }
+    public var maxX: Double { x + width }
+    public var maxY: Double { y + height }
+    public var midX: Double { x + width / 2 }
+}
+
+public enum DropdownPlacement {
+    /// Space between the status item and the top of the panel. Same inset the hotkey panel used.
+    public static let gap: Double = 4
+    public static let screenInset: Double = 8
+
+    /// `content` contributes only its width and height. `status` is the status item's current
+    /// screen rect (nil before the item exists). `visible` is the visible frame of the screen
+    /// that contains the item. The top of the result is `status.minY - gap` for every height.
+    public static func frame(content: DropdownBox, status: DropdownBox?, visible: DropdownBox) -> DropdownBox {
+        let width = content.width
+        let height = content.height
+        let anchorX = status?.midX ?? (visible.maxX - 200)
+        let rawX = anchorX - width / 2
+        let low = visible.minX + screenInset
+        let high = visible.maxX - width - screenInset
+        let x = high >= low ? min(max(rawX, low), high) : low
+        let top = status?.minY ?? visible.maxY
+        return DropdownBox(x: x, y: top - height - gap, width: width, height: height)
+    }
+}
+
+/// Open/closed state for the dropdown. `session` is macOS 27's expanded-interface session:
+/// while it is active the status item swallows clicks instead of beginning another one.
+/// Closing through the hotkey, Esc, resign-key, or the quit / close-windows path has to cancel
+/// that session. A system `sessionEnded` (the click that dismisses, or the callback our own
+/// cancel provokes) must not cancel again.
+public struct DropdownPresentation: Equatable, Sendable {
+    public var open: Bool
+    public var session: Bool
+
+    public static let closed = DropdownPresentation(open: false, session: false)
+
+    public init(open: Bool, session: Bool) {
+        self.open = open
+        self.session = session
+    }
+
+    public enum Event: Equatable, Sendable {
+        /// Status item click began a session (macOS 27). Shows, unless the hotkey panel is already up.
+        case sessionBegan
+        /// The system ended the session. Hide if the panel is still up. Do not cancel.
+        case sessionEnded
+        /// ⌃⌥W. Opens when the panel is down, closes when it is up.
+        case hotkey
+        /// Resign-key, Esc, ⌘Q / close-windows, or a dropdown button that dismisses the panel.
+        case userClose
+    }
+
+    public enum Command: Equatable, Sendable {
+        case show
+        case hide
+        case cancelSession
+    }
+
+    public static func handle(_ state: DropdownPresentation, _ event: Event, panelVisible: Bool) -> (DropdownPresentation, [Command]) {
+        switch event {
+        case .sessionBegan:
+            // A click while the hotkey panel is up (no session yet) is a close. A click that
+            // begins a session with the panel down, or that repeats for a session already
+            // showing, opens and re-anchors.
+            if panelVisible && !state.session {
+                return (.closed, commands(hide: true, cancel: true, thenShow: false))
+            }
+            return (DropdownPresentation(open: true, session: true), [.show])
+        case .sessionEnded:
+            return (.closed, panelVisible ? [.hide] : [])
+        case .userClose:
+            return (.closed, commands(hide: panelVisible, cancel: state.session, thenShow: false))
+        case .hotkey:
+            if panelVisible {
+                return (.closed, commands(hide: true, cancel: state.session, thenShow: false))
+            }
+            // The panel is gone but the session is still active: the next status click would
+            // do nothing. Cancel it, then show.
+            return (DropdownPresentation(open: true, session: false), commands(hide: false, cancel: state.session, thenShow: true))
+        }
+    }
+
+    private static func commands(hide: Bool, cancel: Bool, thenShow: Bool) -> [Command] {
+        var commands: [Command] = []
+        if hide { commands.append(.hide) }
+        if cancel { commands.append(.cancelSession) }
+        if thenShow { commands.append(.show) }
+        return commands
+    }
+}
+
+/// `cancel()` on an expanded-interface session delivers `sessionEnded`. That callback is the
+/// session we just cancelled, not the user closing the panel a second time. Counting our own
+/// cancels keeps a hotkey-open that had to clear a stuck session from immediately hiding again,
+/// and still delivers a later real end.
+public struct DropdownEndGate: Equatable, Sendable {
+    public private(set) var pendingOwnEnds: Int
+
+    public init(pendingOwnEnds: Int = 0) {
+        self.pendingOwnEnds = pendingOwnEnds
+    }
+
+    public static let idle = DropdownEndGate()
+
+    public enum Result: Equatable, Sendable {
+        case ignore
+        case deliver
+    }
+
+    public mutating func noteOwnCancel() {
+        pendingOwnEnds += 1
+    }
+
+    public mutating func receiveSystemEnd() -> Result {
+        if pendingOwnEnds > 0 {
+            pendingOwnEnds -= 1
+            return .ignore
+        }
+        return .deliver
+    }
+}
