@@ -63,6 +63,9 @@ final class MenuBarController: NSObject {
 
     private var item: NSStatusItem?
     private var usesExpandedSession = false
+    /// Bumped when a session begins, and again on the next turn. A button action from that same
+    /// click then loses the race and does not close the panel it just opened.
+    private var clickGeneration = 0
 
     func install() {
         guard item == nil else { return }
@@ -104,13 +107,12 @@ final class MenuBarController: NSObject {
         if item.responds(to: setter) {
             _ = item.perform(setter, with: self)
             usesExpandedSession = true
-            // The session delegate replaces the button action. Both would toggle twice.
-            button.target = nil
-            button.action = nil
-        } else {
-            button.target = self
-            button.action = #selector(statusClicked)
         }
+        // On macOS 27 the session delegate opens the panel. The button action is still set:
+        // a click while the session is already expanded is delivered here, not as a new session,
+        // and has to close the panel. The opening click's action is dropped (clickGeneration).
+        button.target = self
+        button.action = #selector(statusClicked)
     }
 
     private func currentSession() -> NSObject? {
@@ -122,12 +124,34 @@ final class MenuBarController: NSObject {
     }
 
     @objc private func statusClicked() {
-        MainActor.assumeIsolated { MenuBarActions.perform(.hotkey) }
+        MainActor.assumeIsolated {
+            if !usesExpandedSession {
+                MenuBarActions.perform(.hotkey)
+                return
+            }
+            let generation = clickGeneration
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.clickGeneration == generation, GlobalHotkey.isPanelOpen else { return }
+                    MenuBarActions.perform(.userClose)
+                }
+            }
+        }
     }
 
     @objc(statusItem:didBeginExpandedInterfaceSession:)
     func statusItem(_ statusItem: NSStatusItem, didBeginExpandedInterfaceSession session: NSObject) {
-        MainActor.assumeIsolated { MenuBarActions.perform(.sessionBegan) }
+        MainActor.assumeIsolated {
+            clickGeneration &+= 1
+            let generation = clickGeneration
+            MenuBarActions.perform(.sessionBegan)
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.clickGeneration == generation else { return }
+                    self.clickGeneration &+= 1
+                }
+            }
+        }
     }
 
     @objc(statusItemDidEndExpandedInterfaceSession:animated:)
