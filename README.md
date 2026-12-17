@@ -196,10 +196,12 @@ paint one bitmap for the visible map plus a 20 % margin:
 * **Resolution follows the zoom.** The bitmap uses the screen's backing scale while the data is finer
   than a point, and one pixel per point once a gate or cell is bigger than a point. A settled zoom
   that changes the needed resolution, or a pan past the margin, paints again; a pinch scales the
-  current picture with linear filtering until it settles.
-* **Off the main thread.** Rows are painted on every core (Level II about 80 ms for a full Retina
-  window on a 4-core Linux VM; the MRMS regional view about 15 ms). While the loop plays, the next
-  frame is painted ahead for the same view, so each step is a swap.
+  current picture with linear filtering until it settles. While the loop is moving, the bitmap is
+  also held to one pixel per point and 1.6 million pixels, and those frames are kept (about 80 MB
+  for a full loop). Pausing paints the frame on screen at the full cap again.
+* **Off the main thread.** Rows are painted on every core, one frame at a time (Level II about 80 ms
+  for a full Retina window on a 4-core Linux VM; the MRMS regional view about 15 ms). The next frame
+  is painted ahead only when it is not already cached, so a second pass over the loop is a swap.
 * **One colour ramp** (`RadarPalette`) for Level II, MRMS, the legend and the IEM placeholder tiles,
   made for the dark map: echo under 5 dBZ (clear air, clutter) stays off the map, light rain fades in
   through alpha, and a heavier echo is never darker or fainter than a lighter one. Snow (MRMS
