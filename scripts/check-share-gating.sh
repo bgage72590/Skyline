@@ -114,6 +114,15 @@ allowed = {
     "        linkerSettings: [",
     '            .unsafeFlags(["-Xlinker", "-weak_framework", "-Xlinker", "FoundationModels"])',
     "        ]",
+    "    // Walk-forward comparison of the previous blend learner and the current one.",
+    "    // Built on every platform so `swift run SkylineBacktest <verified.jsonl>` works in CI and locally.",
+    "    .executableTarget(",
+    '        name: "SkylineBacktest",',
+    '        dependencies: ["SkylineCore"],',
+    '        path: "Sources/SkylineBacktest",',
+    '        swiftSettings: [.enableExperimentalFeature("StrictConcurrency")]',
+    "    ),",
+    '    .executable(name: "SkylineBacktest", targets: ["SkylineBacktest"]),',
 }
 bad = [ln for ln in changed if ln not in allowed]
 if bad:

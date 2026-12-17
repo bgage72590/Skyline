@@ -16,12 +16,17 @@ public struct AppliedTemperatureWeightStore: Codable, Sendable, Equatable {
         public var localDay: String
         public var timeZoneIdentifier: String?
         public var multipliers: [LeadBucket: [VerificationSource: Double]]
+        /// Rain-amount multipliers. Nil on files written before rain-amount learning, which is
+        /// the same as every source staying at 1×.
+        public var rainMultipliers: [LeadBucket: [VerificationSource: Double]]?
 
         public init(localDay: String, timeZoneIdentifier: String? = nil,
-                    multipliers: [LeadBucket: [VerificationSource: Double]] = [:]) {
+                    multipliers: [LeadBucket: [VerificationSource: Double]] = [:],
+                    rainMultipliers: [LeadBucket: [VerificationSource: Double]]? = nil) {
             self.localDay = localDay
             self.timeZoneIdentifier = timeZoneIdentifier
             self.multipliers = multipliers
+            self.rainMultipliers = rainMultipliers
         }
     }
 
@@ -79,6 +84,10 @@ public struct AppliedTemperatureWeightStore: Codable, Sendable, Equatable {
         for key in Array(locations.keys) {
             var entry = locations[key]!
             entry.multipliers = AdaptiveWeighting.finiteTemperature(entry.multipliers)
+            if let rain = entry.rainMultipliers {
+                let kept = AdaptiveWeighting.finiteTemperature(rain)
+                entry.rainMultipliers = kept.isEmpty ? nil : kept
+            }
             locations[key] = entry
         }
     }

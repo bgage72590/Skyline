@@ -22,6 +22,10 @@ public enum RainLearning {
 /// Gates and the inverse-Brier formula for learned hourly PoP multipliers.
 enum PopWeightConfig {
     static let halfLifeDays = 14.0
+    /// Age weight for learned rain-chance multipliers. A 6-day age raised held-out Brier on the
+    /// Oct–Dec 2026 log (the blend was already ahead of every voter, and the shorter memory
+    /// chased a ranking that did not hold). Calibration uses the same 14 days.
+    static let weightHalfLifeDays = 14.0
     static let exponent = 2.0
     static let shrink = 40.0
     static let floor = 0.35
@@ -41,9 +45,10 @@ enum PopWeightConfig {
 /// Learned per-city hourly rain-chance multipliers. Scans verified records itself so NWS, which has
 /// no precipitation amount, can still vote. `SourceScore.rainDays` is not used.
 enum PopWeightLearner {
-    static func ageWeight(valid: Date, asOf: Date) -> Double {
+    static func ageWeight(valid: Date, asOf: Date, halfLifeDays: Double = PopWeightConfig.halfLifeDays) -> Double {
         let ageDays = max(0, asOf.timeIntervalSince(valid) / 86400)
-        return pow(0.5, ageDays / PopWeightConfig.halfLifeDays)
+        let life = halfLifeDays > 0 ? halfLifeDays : PopWeightConfig.halfLifeDays
+        return pow(0.5, ageDays / life)
     }
 
     /// True when best_match PoP is not just a copy of GFS. Compared after clipping to [0, 100].
@@ -77,7 +82,8 @@ enum PopWeightLearner {
             let needSamples = bucket == .h0to6 ? PopWeightConfig.shortSamples : PopWeightConfig.longSamples
             let needDays = bucket == .h0to6 ? PopWeightConfig.shortDays : PopWeightConfig.longDays
             let eligible = candidates.filter {
-                accumulate(rows, source: $0, now: now, independent: independent)
+                accumulate(rows, source: $0, now: now, independent: independent,
+                           halfLifeDays: PopWeightConfig.weightHalfLifeDays)
                     .passes(samples: needSamples, days: needDays)
             }
             guard eligible.count >= 2 else { continue }
@@ -93,7 +99,8 @@ enum PopWeightLearner {
             var errs: [VerificationSource: (brier: Double, n: Double)] = [:]
             var commonOK = true
             for source in eligible {
-                let scored = accumulate(common, source: source, now: now, independent: independent)
+                let scored = accumulate(common, source: source, now: now, independent: independent,
+                                       halfLifeDays: PopWeightConfig.weightHalfLifeDays)
                 guard scored.passes(samples: needSamples, days: needDays), scored.sumW > 0 else {
                     commonOK = false
                     break
@@ -122,12 +129,13 @@ enum PopWeightLearner {
     }
 
     private static func accumulate(_ rows: [VerifiedRecord], source: VerificationSource, now: Date,
-                                   independent: Bool) -> RowScore {
+                                   independent: Bool,
+                                   halfLifeDays: Double = PopWeightConfig.halfLifeDays) -> RowScore {
         var score = RowScore()
         for rec in rows {
             guard let raw = pop(for: source, record: rec, bestMatchIndependent: independent),
                   raw.isFinite, let wet = rec.o.wet else { continue }
-            let w = ageWeight(valid: rec.r.valid, asOf: now)
+            let w = ageWeight(valid: rec.r.valid, asOf: now, halfLifeDays: halfLifeDays)
             guard w.isFinite, w > 0 else { continue }
             let y = wet ? 1.0 : 0.0
             score.sumE += w * pow(clipPop(raw) / 100 - y, 2)

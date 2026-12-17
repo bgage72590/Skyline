@@ -894,6 +894,14 @@ public actor BenchmarkStore {
                     let sumE = rows.reduce(0.0) { $0 + ($1.learningForecastC - $1.observedC) }
                     newRows.append(TrainingRow(loc: key, localDay: day, target: target,
                                                sumE: sumE, n: rows.count, distinct: Set(rows.map { Int($0.valid.timeIntervalSince1970 / 3600) }).count))
+                    let byBlock = Dictionary(grouping: rows) { BiasCorrection.localHourBlock($0.valid, timeZone: tz) }
+                    for (block, blockRows) in byBlock {
+                        let blockSum = blockRows.reduce(0.0) { $0 + ($1.learningForecastC - $1.observedC) }
+                        newRows.append(TrainingRow(loc: key, localDay: day, target: target,
+                                                   sumE: blockSum, n: blockRows.count,
+                                                   distinct: Set(blockRows.map { Int($0.valid.timeIntervalSince1970 / 3600) }).count,
+                                                   hourBlock: block))
+                    }
                 }
             }
         }
@@ -962,6 +970,50 @@ public actor BenchmarkStore {
         return gradingErrors?[target] ?? []
     }
 
+    /// Time-of-day offsets for one lead bucket. A block under the sample gate is omitted so display
+    /// falls back to the lead offset. The stored value is the block's own correction; display adds
+    /// the residual versus the lead offset.
+    private func todOffsets(key: String, target: CorrectionTarget, localDay: Date,
+                            leadApplied: Double, sameDay: Bool, halfLife: Double, recentStart: Date,
+                            shrinkPrior: Double,
+                            previous: [String: Double]?) -> [String: Double]? {
+        guard target.isHourly else { return nil }
+        var out: [String: Double] = [:]
+        for block in [0, 6, 12, 18] {
+            let rows = training.filter {
+                $0.loc == key && $0.target == target && $0.hourBlock == block && $0.localDay < localDay
+            }
+            let days = Set(rows.map { Int($0.localDay.timeIntervalSince1970) }).count
+            let pairs = rows.reduce(0) { $0 + max(0, $1.n) }
+            guard days >= BiasCorrection.todMinDays, pairs >= BiasCorrection.todMinPairs else { continue }
+            let (est, _) = BiasCorrection.estimate(rows: rows, asOf: localDay, halfLifeDays: halfLife,
+                                                   shrinkPrior: shrinkPrior)
+            let recentRows = rows.filter { $0.localDay >= recentStart }
+            let recentN = recentRows.reduce(0) { $0 + max(0, $1.n) }
+            let recentSum = recentRows.reduce(0.0) { $0 + $1.sumE }
+            let recentBias = recentN > 0 ? recentSum / Double(recentN) : nil
+            let prior = previous?[String(block)] ?? leadApplied
+            let applied = BiasCorrection.rateLimited(previous: prior, targetC: -est,
+                                                     sameLocalDay: sameDay, forceZero: false,
+                                                     recentBiasC: recentBias, recentPairs: recentN)
+            if abs(applied - leadApplied) > 1e-6 {
+                out[String(block)] = applied
+            }
+        }
+        return out.isEmpty ? nil : out
+    }
+
+    /// Persisted time-of-day offsets for display. Empty when the city has none.
+    public func todOffsets(for key: String) -> [CorrectionTarget: [Int: Double]] {
+        loadCorrectionsOnly()
+        var out: [CorrectionTarget: [Int: Double]] = [:]
+        for entry in correctionsFile.entries where entry.loc == key {
+            let blocks = BiasCorrection.todOffsets(from: entry.todAppliedC)
+            if !blocks.isEmpty { out[entry.target] = blocks }
+        }
+        return out
+    }
+
     /// Recompute applied offsets for a city (rate limit, auto-off). Returns offsets to apply (0 if gated off).
     /// `qaOverrideC` comes from the launch arguments only (ForecastVerifier), never from defaults or data.
     /// Hourly targets grade only `gradingErrors` (an empty or nil map leaves them collecting).
@@ -986,7 +1038,9 @@ public actor BenchmarkStore {
             let qa = BiasCorrection.clamp(qaRaw)
             // QA override: force applied offset for gated targets; never write corrections.json.
             for target in CorrectionTarget.allCases {
-                let rows = training.filter { $0.loc == key && $0.target == target && $0.localDay < localDay }
+                let rows = training.filter {
+                    $0.loc == key && $0.target == target && $0.hourBlock == nil && $0.localDay < localDay
+                }
                 let gated = BiasCorrection.gate(rows: rows, target: target, sitingOK: sitingOK,
                                                 switchOn: switchOn, measurementOn: measurementOn)
                 out[target] = gated ? qa : 0
@@ -1001,14 +1055,20 @@ public actor BenchmarkStore {
         // It only remaps `now` onto today's midnight. Any other instant is left unchanged, so a
         // date that is not already midnight would be graded on the wrong day.
         let dayKey: @Sendable (Date) -> Date = { d in d == gradedAsOf ? dayStamp : d }
+        let halfLife = BiasCorrection.fastHalfLifeDays
+        let recentStart = cal.date(byAdding: .day, value: -BiasCorrection.signGuardWindowDays, to: localDay) ?? localDay
         for target in CorrectionTarget.allCases {
-            let rows = training.filter { $0.loc == key && $0.target == target && $0.localDay < localDay }
+            let rows = training.filter {
+                $0.loc == key && $0.target == target && $0.hourBlock == nil && $0.localDay < localDay
+            }
             let before = file.entry(loc: key, target: target)
                 ?? CorrectionEntry(loc: key, target: target)
             var entry = before
             let errors = gradingSamples(target: target, rows: rows, gradingErrors: gradingErrors)
+            let shrink = BiasCorrection.fastShrink
             let (eval, log) = BiasCorrection.evaluateAutoOff(entry: entry, rows: rows, pairErrors: errors,
-                                                            asOf: gradedAsOf, dayKey: dayKey)
+                                                            asOf: gradedAsOf, dayKey: dayKey,
+                                                            halfLifeDays: halfLife, shrinkPrior: shrink)
             entry = eval
             if let log {
                 var l = log; l.loc = key; l.target = target
@@ -1019,23 +1079,36 @@ public actor BenchmarkStore {
                                             switchOn: switchOn, measurementOn: measurementOn)
             let on = BiasCorrection.heldOutPhase(of: entry) == .on
             let forceZero = !switchOn || !measurementOn || !sitingOK || !gated || !on
-            let (est, n) = BiasCorrection.estimate(rows: rows, asOf: localDay)
+            let (est, n) = BiasCorrection.estimate(rows: rows, asOf: localDay, halfLifeDays: halfLife,
+                                                   shrinkPrior: shrink)
             // Applied correction = −bias (warm forecasts get a negative offset).
             let targetC = forceZero ? 0 : -est
             let sameDay = entry.appliedOn.map { cal.isDate($0, inSameDayAs: localDay) } ?? false
+            let recent = errors.filter { $0.day >= recentStart && $0.error.isFinite }
+            let recentBias = recent.isEmpty ? nil : recent.reduce(0.0) { $0 + $1.error } / Double(recent.count)
+            let guardMin = target.isHourly ? BiasCorrection.signGuardMinPairs : BiasCorrection.signGuardMinDaily
             let applied = BiasCorrection.rateLimited(previous: entry.appliedC, targetC: targetC,
-                                                     sameLocalDay: sameDay && !forceZero, forceZero: forceZero)
+                                                     sameLocalDay: sameDay && !forceZero, forceZero: forceZero,
+                                                     recentBiasC: recentBias, recentPairs: recent.count,
+                                                     guardMinPairs: guardMin)
+            let tod = forceZero ? nil : todOffsets(key: key, target: target, localDay: localDay,
+                                                   leadApplied: applied, sameDay: sameDay,
+                                                   halfLife: halfLife, recentStart: recentStart,
+                                                   shrinkPrior: shrink,
+                                                   previous: before.todAppliedC)
             if abs(applied - before.appliedC) > 1e-12 || abs(before.targetC - targetC) > 1e-12 || before.n != n
                 || before.autoOff != entry.autoOff || before.autoOffReason != entry.autoOffReason
                 || before.autoOffAt != entry.autoOffAt
                 || before.heldOutDays != entry.heldOutDays
                 || before.heldOutRawMAEC != entry.heldOutRawMAEC
-                || before.heldOutCorrMAEC != entry.heldOutCorrMAEC {
+                || before.heldOutCorrMAEC != entry.heldOutCorrMAEC
+                || before.todAppliedC != tod {
                 changed = true
             }
             entry.appliedC = applied
             entry.targetC = targetC
             entry.n = n
+            entry.todAppliedC = tod
             if !sameDay || forceZero { entry.appliedOn = localDay }
             file.upsert(entry)
             out[target] = (gated && !forceZero) ? applied : 0

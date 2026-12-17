@@ -12,7 +12,7 @@ final class AdaptiveWeightUSATests: XCTestCase {
 
     /// Hours of two sources at a fixed lead, spread across `days` distinct UTC days.
     private func series(days: Int, perDay: Int, lead: Double, ecmwfError: Double, gfsError: Double,
-                        wind: Bool = true, rain: Bool = true) -> [VerifiedRecord] {
+                        nwsError: Double = 0.4, wind: Bool = true, rain: Bool = true) -> [VerifiedRecord] {
         var out: [VerifiedRecord] = []
         for d in 0..<days {
             for h in 0..<perDay {
@@ -22,7 +22,7 @@ final class AdaptiveWeightUSATests: XCTestCase {
                 out.append(VerifiedRecord(record(lead: lead, valid: valid, [
                     .ecmwf: SourceValues(t: obs + ecmwfError, p: wet ? 0 : 1, w: wind ? 10 : nil),
                     .gfs: SourceValues(t: obs + gfsError, p: wet ? 1 : 0, w: wind ? 20 : nil),
-                    .nws: SourceValues(t: obs + 0.4, pop: wet ? 80 : 10),
+                    .nws: SourceValues(t: obs + nwsError, pop: wet ? 80 : 10),
                 ]), ObservedHour(t: obs, w: 12, wet: wet)))
             }
         }
@@ -113,18 +113,21 @@ final class AdaptiveWeightUSATests: XCTestCase {
         XCTAssertTrue(w.isNeutral, "one eligible source does not move")
     }
 
-    func testTemperatureOnlyLeavesWindAndRainAtOne() {
+    func testWindIsNeverLearnedAndRainFollowsTheConfig() {
         var cfg = AdaptiveWeighting.Config()
         cfg.kinds = [.temperature, .wind, .rain]
-        let w = AdaptiveWeighting.weights(from: scored(series(days: 8, perDay: 6, lead: 3, ecmwfError: 0.2, gfsError: 4)),
-                                          config: cfg)
+        let scoredSeries = scored(series(days: 8, perDay: 6, lead: 3, ecmwfError: 0.2, gfsError: 4))
+        let w = AdaptiveWeighting.weights(from: scoredSeries, config: cfg)
         XCTAssertGreaterThan(w.multiplier(.temperature, .ecmwf, leadHours: 3), 1)
         XCTAssertEqual(w.multiplier(.wind, .gfs, leadHours: 3), 1)
-        XCTAssertEqual(w.multiplier(.rain, .gfs, leadHours: 3), 1)
         XCTAssertNil(w.multipliers[.wind])
-        XCTAssertNil(w.multipliers[.rain])
-        XCTAssertTrue(AdaptiveWeighting.isReady(scored(series(days: 8, perDay: 6, lead: 3, ecmwfError: 0.2, gfsError: 4)),
-                                                config: cfg))
+        XCTAssertNotNil(w.multipliers[.rain], "rain amount is learned when the config asks for it")
+        XCTAssertGreaterThan(w.multiplier(.rain, .gfs, leadHours: 3),
+                             w.multiplier(.rain, .ecmwf, leadHours: 3))
+        let plain = AdaptiveWeighting.weights(from: scoredSeries)
+        XCTAssertNil(plain.multipliers[.rain], "the default config is still temperature only")
+        XCTAssertEqual(plain.multiplier(.rain, .gfs, leadHours: 3), 1)
+        XCTAssertTrue(AdaptiveWeighting.isReady(scoredSeries, config: cfg))
     }
 
     func testRainOnlyHistoryIsNotReady() {
@@ -142,15 +145,16 @@ final class AdaptiveWeightUSATests: XCTestCase {
     }
 
     func testRateLimitClampsStepsSameDayAndNaN() {
-        XCTAssertEqual(AdaptiveWeighting.rateLimited(previous: 1, proposed: 2.5, sameLocalDay: false), 1.25, accuracy: 1e-12)
-        XCTAssertEqual(AdaptiveWeighting.rateLimited(previous: 1.2, proposed: 0.35, sameLocalDay: false), 0.95, accuracy: 1e-12)
+        XCTAssertEqual(AdaptiveWeighting.rateLimited(previous: 1, proposed: 2.5, sameLocalDay: false), 1.5, accuracy: 1e-12)
+        XCTAssertEqual(AdaptiveWeighting.rateLimited(previous: 1.2, proposed: 0.35, sameLocalDay: false), 0.7, accuracy: 1e-12)
         XCTAssertEqual(AdaptiveWeighting.rateLimited(previous: 1.4, proposed: 1.5, sameLocalDay: false), 1.5, accuracy: 1e-12)
         XCTAssertEqual(AdaptiveWeighting.rateLimited(previous: 1.4, proposed: 0.2, sameLocalDay: true), 1.4, accuracy: 1e-12)
-        XCTAssertEqual(AdaptiveWeighting.rateLimited(previous: nil, proposed: 2, sameLocalDay: false), 1.25, accuracy: 1e-12)
+        XCTAssertEqual(AdaptiveWeighting.rateLimited(previous: nil, proposed: 2, sameLocalDay: false), 1.5, accuracy: 1e-12)
         XCTAssertEqual(AdaptiveWeighting.rateLimited(previous: 1.3, proposed: .nan, sameLocalDay: false), 1.3, accuracy: 1e-12)
         XCTAssertEqual(AdaptiveWeighting.rateLimited(previous: .infinity, proposed: .nan, sameLocalDay: false), 1, accuracy: 1e-12)
         XCTAssertEqual(AdaptiveWeighting.rateLimited(previous: nil, proposed: .nan, sameLocalDay: true), 1, accuracy: 1e-12)
-        XCTAssertEqual(AdaptiveWeighting.maxDailyMultiplierDelta, 0.25, accuracy: 1e-12)
+        XCTAssertEqual(AdaptiveWeighting.maxDailyMultiplierDelta, 0.5, accuracy: 1e-12)
+        XCTAssertEqual(AdaptiveWeighting.weightHalfLifeDays, 6, accuracy: 1e-12)
     }
 
     func testSameScoresGiveSameWeightsWithNoCityArgument() {
@@ -174,15 +178,18 @@ final class AdaptiveWeightUSATests: XCTestCase {
         let v = ForecastVerifier(directory: dir, client: MockHTTPClient(), now: { clock.now })
         let nyc = "40.7128,-74.0060"
         let london = "51.5074,-0.1278"
-        // 6–24h, 5 days × 6 hours: clears tip 20/3, not USA 40/7.
-        let longLead = series(days: 5, perDay: 6, lead: 12, ecmwfError: 0.2, gfsError: 4)
+        // 6–24h, 5 days × 8 hours. Age-weighted n clears the tip gate (20/3) under a 6-day
+        // half-life, and 5 days still miss the USA long-lead gate (40/7).
+        let longLead = series(days: 5, perDay: 8, lead: 12, ecmwfError: 0.2, gfsError: 4)
         func relocated(_ recs: [VerifiedRecord], _ key: String) -> [ForecastRecord] {
             recs.map { ForecastRecord(loc: key, issued: $0.r.issued, valid: $0.r.valid, f: $0.r.f) }
         }
         await v.record(relocated(longLead, nyc), key: nyc)
         await v.record(relocated(longLead, london), key: london)
         let obs = longLead.map {
-            StationObservation(time: $0.r.valid, temperatureC: 10, windKmh: 12, precipLastHourMM: nil, precipitating: false)
+            let wet = $0.o.wet == true
+            return StationObservation(time: $0.r.valid, temperatureC: 10, windKmh: 12,
+                                     precipLastHourMM: wet ? 1 : 0, precipitating: wet)
         }
         await v.ingest(observations: obs, key: nyc)
         await v.ingest(observations: obs, key: london)
@@ -190,31 +197,36 @@ final class AdaptiveWeightUSATests: XCTestCase {
         let foreign = await v.weights(london, timeZoneIdentifier: "Europe/London")
         XCTAssertEqual(usa.multiplier(.temperature, .ecmwf, leadHours: 12), 1, "USA 6–24h stays neutral below 40/7")
         XCTAssertGreaterThan(foreign.multiplier(.temperature, .ecmwf, leadHours: 12), 1, "foreign keeps tip 20/3")
-        XCTAssertEqual(foreign.multiplier(.rain, .gfs, leadHours: 12), 1)
+        XCTAssertEqual(foreign.multiplier(.wind, .gfs, leadHours: 12), 1)
+        XCTAssertGreaterThan(foreign.multiplier(.rain, .gfs, leadHours: 12), 1,
+                             "foreign 6–24h clears the rain-amount gate")
 
-        // 0–6h, plenty of days: USA proposal is far from 1, applied steps at most 0.25, same day freezes.
-        let short = series(days: 8, perDay: 6, lead: 3, ecmwfError: 0.2, gfsError: 4)
+        // 0–6h. ECMWF is far better than NWS and GFS, so the proposal sits past the daily step
+        // even after the 6-day half-life ages the window. The applied value steps up, then freezes.
+        let short = series(days: 8, perDay: 12, lead: 3, ecmwfError: 0, gfsError: 12, nwsError: 12)
         let v2dir = FileManager.default.temporaryDirectory.appendingPathComponent("skyline-aw2-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: v2dir) }
         let clock2 = TestClock(t0.addingTimeInterval(8 * 86400))
         let v2 = ForecastVerifier(directory: v2dir, client: MockHTTPClient(), now: { clock2.now })
         await v2.record(relocated(short, nyc), key: nyc)
         await v2.ingest(observations: short.map {
-            StationObservation(time: $0.r.valid, temperatureC: 10, windKmh: nil, precipLastHourMM: nil, precipitating: false)
+            let wet = $0.o.wet == true
+            return StationObservation(time: $0.r.valid, temperatureC: 10, windKmh: nil,
+                                     precipLastHourMM: wet ? 1 : 0, precipitating: wet)
         }, key: nyc)
         let first = await v2.weights(nyc, timeZoneIdentifier: "America/New_York")
         let m1 = first.multiplier(.temperature, .ecmwf, leadHours: 3)
-        XCTAssertLessThanOrEqual(abs(m1 - 1), 0.25 + 1e-9)
+        XCTAssertLessThanOrEqual(abs(m1 - 1), AdaptiveWeighting.maxDailyMultiplierDelta + 1e-9)
         XCTAssertGreaterThan(abs(m1 - 1), 0.2, "the raw proposal is past the daily cap, so the step is used")
         let again = await v2.weights(nyc, timeZoneIdentifier: "America/New_York")
         XCTAssertEqual(again.multiplier(.temperature, .ecmwf, leadHours: 3), m1, accuracy: 1e-12, "same local day")
-        XCTAssertEqual(again.multiplier(.rain, .gfs, leadHours: 3), 1)
+        XCTAssertGreaterThan(again.multiplier(.rain, .gfs, leadHours: 3), 1)
         XCTAssertEqual(again.multiplier(.wind, .ecmwf, leadHours: 3), 1)
 
         clock2.now = clock2.now.addingTimeInterval(36 * 3600)
         let next = await v2.weights(nyc, timeZoneIdentifier: "America/New_York")
         let m2 = next.multiplier(.temperature, .ecmwf, leadHours: 3)
-        XCTAssertLessThanOrEqual(abs(m2 - m1), 0.25 + 1e-9)
+        XCTAssertLessThanOrEqual(abs(m2 - m1), AdaptiveWeighting.maxDailyMultiplierDelta + 1e-9)
         XCTAssertGreaterThan(m2, m1, "a new local day steps toward the better source")
 
         let reloaded = ForecastVerifier(directory: v2dir, client: MockHTTPClient(), now: { clock2.now })

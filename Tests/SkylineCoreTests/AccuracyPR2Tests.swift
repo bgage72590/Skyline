@@ -870,9 +870,11 @@ final class AccuracyPR2Tests: XCTestCase {
         await store.seedHourly(pairs) // exact duplicates must not count twice
         for _ in 0..<3 { await store.learnTraining(key: "paris", timeZoneIdentifier: tz.identifier) }
         let rows = await store.trainingRows(for: "paris")
-        XCTAssertEqual(rows.count, 4)
+        let lead = rows.filter { $0.hourBlock == nil }
+        XCTAssertEqual(lead.count, 4, "one aggregate row per lead bucket")
+        XCTAssertEqual(rows.filter { $0.hourBlock != nil }.count, 16, "four 6-hour blocks on each lead bucket")
         for target in [CorrectionTarget.h0to6, .h6to24, .day2, .day3plus] {
-            let r = rows.first { $0.target == target }
+            let r = lead.first { $0.target == target }
             XCTAssertEqual(r?.n, 24, "\(target)")
             XCTAssertEqual(r?.distinct, 24, "\(target)")
             XCTAssertEqual(r?.sumE ?? 0, 48, accuracy: 1e-9, "\(target)")

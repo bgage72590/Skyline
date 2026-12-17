@@ -21,10 +21,19 @@ var targets: [Target] = [
         resources: [.copy("Fixtures")],
         swiftSettings: [.enableExperimentalFeature("StrictConcurrency")]
     ),
+    // Walk-forward comparison of the previous blend learner and the current one.
+    // Built on every platform so `swift run SkylineBacktest <verified.jsonl>` works in CI and locally.
+    .executableTarget(
+        name: "SkylineBacktest",
+        dependencies: ["SkylineCore"],
+        path: "Sources/SkylineBacktest",
+        swiftSettings: [.enableExperimentalFeature("StrictConcurrency")]
+    ),
 ]
 
 var products: [Product] = [
     .library(name: "SkylineCore", targets: ["SkylineCore"]),
+    .executable(name: "SkylineBacktest", targets: ["SkylineBacktest"]),
 ]
 
 #if os(macOS)
