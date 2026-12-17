@@ -1057,7 +1057,8 @@ final class RadarLayerView: NSView {
         if let g = active, let i = shownFrame, g.hasGrid(i) { presentGrid(g, i) }
     }
 
-    /// Playback started/stopped needing the whole loop. The zoom is kept (playing never drops resolution).
+    /// Playback started/stopped needing the whole loop. The tile zoom is kept; only the bitmap size
+    /// changes while the loop is moving.
     func loopHoldChanged() {
         updateTiles(allowZoomChange: false)
     }
@@ -1212,73 +1213,96 @@ final class RadarLayerView: NSView {
     }
 
     /// Paints a Level II sweep or MRMS field for the visible map off the main thread, then hard-cuts
-    /// to it inside the overlay. Nothing is added above the map. A picture painted ahead for this frame
-    /// and this view is used at once.
+    /// to it inside the overlay. Nothing is added above the map. A picture already painted for this
+    /// frame and this view is shown at once; the loop does not paint it again.
     private func presentGrid(_ g: Generation, _ i: Int) {
         guard g.hasGrid(i), let request = gridRequest(g, i) else { return }
         states[0].setHidden(false)
         fade.show(i, at: CACurrentMediaTime(), animated: false)
         shownFrame = i
         fade.finish()
-        let token = Self.token(g, i)
-        // The same frame for about the same view is already painting (a resize and the settle after it).
-        if let flying = gridInFlight, flying.token == token, flying.request.covers(request) { return }
-        if let ready = preparedGrid, ready.token == token, ready.request.covers(request) {
-            preparedGrid = nil
-            gridInFlight = nil
-            _ = paintTickets.next() // a paint still queued for another frame is not wanted now
-            show(ready.picture, request: ready.request, source: ready.source, token: token, generation: g, index: i)
+        let token = paintToken(g, i)
+        if let hit = frameCache.picture(token: token, covering: request) {
+            show(hit.picture, request: hit.request, source: pictureSource(g, i), token: Self.token(g, i),
+                 generation: g, index: i, cached: true)
             prepareNextGrid(after: i, in: g)
             return
         }
-        let ticket = paintTickets.next()
-        let tickets = paintTickets
-        gridInFlight = (token, request)
-        let job = gridJob(g, i)
-        Task { [weak self, weak g] in
-            let painted = await job.paint(request, ticket: ticket, of: tickets)
-            DispatchQueue.main.async { [weak self, weak g] in
-                guard let self, tickets.isCurrent(ticket) else { return }
-                self.gridInFlight = nil
-                guard let g, self.active === g, self.shownFrame == i else { return }
-                guard let painted else {
-                    SkylineLog.radarLevel2("radar level2 site=\(job.site) index=\(i) source=\(job.source == .mrms ? "mrms" : "level2") draw=failed")
-                    return
-                }
-                self.show(painted, request: request, source: job.source, token: token, generation: g, index: i)
-                self.prepareNextGrid(after: i, in: g)
-            }
-        }
+        // The same frame for about the same view is already painting (a resize and the settle after it,
+        // or the frame prepared ahead). Its completion shows it.
+        if let flying = inFlight[token], flying.covers(request) { return }
+        startPaint(g, i, request: request)
+    }
+
+    /// Play, pause, or the end of a scrub changed how many pixels the frame on screen should use.
+    func playbackMotionChanged() {
+        guard follows, let g = active, let i = shownFrame, g.hasGrid(i) else { return }
+        presentGrid(g, i)
     }
 
     private func show(_ picture: RadarGridPicture, request: RadarRenderRequest, source: RadarPictureSource,
-                      token: AnyHashable, generation g: Generation, index i: Int) {
+                      token: AnyHashable, generation g: Generation, index i: Int, cached: Bool) {
         let kind = source == .mrms ? "source=mrms draw=field" : "source=level2 draw=sweep"
-        SkylineLog.radarLevel2("radar level2 site=\(g.sweeps[i]?.site ?? "USCOMP") index=\(i) \(kind) px=\(picture.image.width)x\(picture.image.height) smooth=\(request.smooth)")
+        SkylineLog.radarLevel2("radar level2 site=\(g.sweeps[i]?.site ?? "USCOMP") index=\(i) \(kind) px=\(picture.image.width)x\(picture.image.height) smooth=\(request.smooth) cached=\(cached ? "hit" : "miss")")
         publish(source)
         states[0].setSweep(picture.image, rect: picture.rect, request: request, token: token)
         renderers[0]?.setNeedsDisplay()
     }
 
-    /// While the loop plays, paints the next frame for the same view in the background, so the step
-    /// to it is a swap rather than a paint. One frame ahead at most.
+    /// While the loop plays, paints the next uncached frame for the same view so the step to it is a
+    /// swap. One frame ahead; the cache keeps every frame of this view after the first pass.
     private func prepareNextGrid(after i: Int, in g: Generation) {
         guard playback?.isPlaying == true, follows, g.frames.count > 1 else { return }
         let next = (i + 1) % g.frames.count
         guard g.hasGrid(next), let request = gridRequest(g, next) else { return }
-        let token = Self.token(g, next)
-        if let ready = preparedGrid, ready.token == token, ready.request.covers(request) { return }
-        preparedGrid = nil
-        let ticket = prepareTickets.next()
-        let tickets = prepareTickets
-        let job = gridJob(g, next)
+        let token = paintToken(g, next)
+        if frameCache.picture(token: token, covering: request) != nil { return }
+        if let flying = inFlight[token], flying.covers(request) { return }
+        startPaint(g, next, request: request)
+    }
+
+    /// Starts one paint for `i`. A newer paint of the same frame, or a dropped generation, makes
+    /// `wanted` false so a queued paint does not run.
+    private func startPaint(_ g: Generation, _ i: Int, request: RadarRenderRequest) {
+        let token = paintToken(g, i)
+        let epoch = paintEpoch.begin(token)
+        inFlight[token] = request
+        let job = gridJob(g, i)
+        let site = job.site
+        let source = job.source
+        let epochs = paintEpoch
         Task { [weak self, weak g] in
-            let painted = await job.paint(request, ticket: ticket, of: tickets)
+            let painted = await job.paint(request) { epochs.isLive(token, epoch) }
             DispatchQueue.main.async { [weak self, weak g] in
-                guard let self, let g, let painted, tickets.isCurrent(ticket), self.active === g else { return }
-                self.preparedGrid = (token, request, painted, job.source)
+                guard let self, let g else { return }
+                self.finishPaint(painted, token: token, request: request, epoch: epoch, generation: g, index: i,
+                                 site: site, source: source)
             }
         }
+    }
+
+    private func finishPaint(_ painted: RadarGridPicture?, token: RadarFrameToken, request: RadarRenderRequest,
+                             epoch: Int, generation g: Generation, index i: Int, site: String, source: RadarPictureSource) {
+        guard paintEpoch.isLive(token, epoch) else { return }
+        inFlight[token] = nil
+        guard let painted else {
+            if active === g, shownFrame == i {
+                SkylineLog.radarLevel2("radar level2 site=\(site) index=\(i) source=\(source == .mrms ? "mrms" : "level2") draw=failed")
+            }
+            return
+        }
+        frameCache.store(painted, token: token, request: request, bytes: painted.image.width * painted.image.height * 4)
+        guard active === g, shownFrame == i else { return }
+        show(painted, request: request, source: source, token: Self.token(g, i), generation: g, index: i, cached: false)
+        prepareNextGrid(after: i, in: g)
+    }
+
+    private func pictureSource(_ g: Generation, _ i: Int) -> RadarPictureSource {
+        g.sweeps.indices.contains(i) && g.sweeps[i] != nil ? .level2 : .mrms
+    }
+
+    private func paintToken(_ g: Generation, _ i: Int) -> RadarFrameToken {
+        RadarFrameToken(generation: g.level2ID, index: i)
     }
 
     /// Everything a background paint needs from frame `i`, copied so the paint never touches the view.
@@ -1298,11 +1322,15 @@ final class RadarLayerView: NSView {
         let dataMeters = g.sweeps[i]?.gateSpacingMeters
             ?? (g.mrms[i].map { $0.spec.delta * 111_000 * cos(centre.latitude * .pi / 180) } ?? 1_000)
         let scale = Double(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
+        // A moving loop paints at most one pixel per point and under the playback cap. Pausing or
+        // finishing a scrub paints the frame on screen at the still-frame scale.
+        let moving = follows && (playback?.isPlaying == true || playback?.isScrubbingRadar == true)
         let ppp = RadarRenderRequest.pixelsPerPoint(dataMeters: dataMeters, pointMeters: pointMeters,
-                                                    backingScale: scale, smooth: smooth)
+                                                    backingScale: scale, smooth: smooth, playing: moving)
+        let cap = moving ? RadarPaintBudget.playbackMaxPixels : RadarPaintBudget.restMaxPixels
         return RadarRenderRequest.padded(visibleX: visible.x, visibleY: visible.y, visibleWidth: visible.width,
                                          visibleHeight: visible.height, viewWidth: viewWidth, viewHeight: viewHeight,
-                                         pixelsPerPoint: ppp, smooth: smooth)
+                                         pixelsPerPoint: ppp, maxPixels: cap, smooth: smooth)
     }
 
     /// A pan that leaves the painted margin, or (once settled) a zoom that changes the resolution the
@@ -1312,7 +1340,7 @@ final class RadarLayerView: NSView {
         guard let g = active, let i = shownFrame, g.hasGrid(i), states[0].isSweep, let map else { return }
         if !settled {
             // One paint at a time while a gesture moves the map; the margin covers the rest of it.
-            guard gridInFlight == nil else { return }
+            guard inFlight[paintToken(g, i)] == nil else { return }
             let seen = visibleRect(map.visibleMapRect)
             if !states[0].sweepContains(MKMapRect(x: seen.x, y: seen.y, width: seen.width, height: seen.height)) {
                 presentGrid(g, i)
@@ -1356,14 +1384,12 @@ final class RadarLayerView: NSView {
         if shownFrame == i || (shownFrame == nil && shownIndex(g) == i) { presentGrid(g, i) }
     }
 
-    /// The latest paint for the frame on screen, and the latest paint ahead. A paint that is no longer
-    /// the latest is skipped before it starts, or dropped when it lands.
-    private let paintTickets = RadarPaintTicket()
-    private let prepareTickets = RadarPaintTicket()
-    /// The frame and view the on-screen paint is working on.
-    private var gridInFlight: (token: AnyHashable, request: RadarRenderRequest)?
-    /// The next frame painted ahead while playing: its token, the view it was painted for, the picture.
-    private var preparedGrid: (token: AnyHashable, request: RadarRenderRequest, picture: RadarGridPicture, source: RadarPictureSource)?
+    /// Painted frames for this view. A second pass over the loop reuses them.
+    private let frameCache = RadarFrameCache<RadarGridPicture>()
+    /// Bumped per frame so a replaced paint does not run, and cleared when the generation is dropped.
+    private let paintEpoch = RadarPaintEpoch()
+    /// Requests whose paint has been queued or is running.
+    private var inFlight: [RadarFrameToken: RadarRenderRequest] = [:]
 
     private static func token(_ g: Generation, _ i: Int) -> AnyHashable { AnyHashable([ObjectIdentifier(g).hashValue, i]) }
 
@@ -1486,7 +1512,8 @@ final class RadarLayerView: NSView {
     /// at the new size.
     func sizeDidChange() {
         renderers[0]?.setNeedsDisplay()
-        preparedGrid = nil
+        paintEpoch.invalidateAll()
+        inFlight.removeAll()
         guard let g = active, let i = shownFrame, g.hasGrid(i) else { return }
         presentGrid(g, i)
     }
@@ -1562,14 +1589,13 @@ final class RadarLayerView: NSView {
     /// prepared frame with its ring is 40-80 MB. Memory only: the prepared frame is still ready in time.
     private var aheadLimit: Int { bounds.width * bounds.height > 2_000_000 ? 1 : 2 }
 
-    /// Also drops the grid painted ahead and forgets an in-flight paint: tokens name a generation by
-    /// its object identity, which a new generation can reuse.
+    /// Also drops painted frames and forgets an in-flight paint. The next generation has its own id.
     private func dropAhead() {
         ahead = [:]
         aheadOrder = []
-        preparedGrid = nil
-        gridInFlight = nil
-        _ = prepareTickets.next()
+        paintEpoch.invalidateAll()
+        inFlight.removeAll()
+        frameCache.removeAll()
     }
 
     private func applyAlphas() {
