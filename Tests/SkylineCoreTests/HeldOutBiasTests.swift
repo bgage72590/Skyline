@@ -49,6 +49,43 @@ final class HeldOutBiasTests: XCTestCase {
         XCTAssertEqual(gain.days, 1)
     }
 
+    func testFastShrinkRemovesASteadyBiasAndTheWindowCanKeepTheSlowPrior() {
+        let steady = (0..<40).map { TrainingRow(loc: "c", localDay: day($0), target: .h0to6, sumE: 1.5, n: 1) }
+        let at = day(40)
+        let slow = BiasCorrection.estimate(rows: steady, asOf: at).targetC
+        let fast = BiasCorrection.estimate(rows: steady, asOf: at, shrinkPrior: BiasCorrection.fastShrink).targetC
+        XCTAssertEqual(slow, 1.5 * 40 / 80, accuracy: 1e-9)
+        XCTAssertEqual(fast, 1.5 * 40 / 52, accuracy: 1e-9)
+        XCTAssertGreaterThan(fast, slow)
+
+        let errors = (20..<40).flatMap { d in
+            [HeldOutError(day: day(d), error: 1.5), HeldOutError(day: day(d), error: 1.5)]
+        }
+        let chosen = BiasCorrection.preferredShrink(rows: steady, pairErrors: errors, asOfDay: at,
+                                                   halfLifeDays: BiasCorrection.fastHalfLifeDays)
+        XCTAssertEqual(chosen, BiasCorrection.fastShrink)
+
+        let tooSoon = BiasCorrection.preferredShrink(rows: steady, pairErrors: Array(errors.prefix(6)),
+                                                    asOfDay: at, halfLifeDays: BiasCorrection.fastHalfLifeDays)
+        XCTAssertEqual(tooSoon, BiasCorrection.shrink, "fewer than 7 graded days keeps the 40-day prior")
+
+        // Recent hours have no bias. The larger offset moves a correct forecast and loses the window.
+        var quiet = steady
+        quiet.append(contentsOf: (40..<54).map {
+            TrainingRow(loc: "c", localDay: day($0), target: .h0to6, sumE: 0, n: 1)
+        })
+        let quietErrors = (40..<54).map { HeldOutError(day: day($0), error: 0) }
+        let kept = BiasCorrection.preferredShrink(rows: quiet, pairErrors: quietErrors, asOfDay: day(54),
+                                                 halfLifeDays: BiasCorrection.fastHalfLifeDays)
+        XCTAssertEqual(kept, BiasCorrection.shrink)
+    }
+
+    func testRainLiftStaysOnUntilALeadHasBeenMostlyDry() {
+        XCTAssertFalse(RainAmountAgreement.suppressed(samples: 10, wet: 0))
+        XCTAssertFalse(RainAmountAgreement.suppressed(samples: 40, wet: 20))
+        XCTAssertTrue(RainAmountAgreement.suppressed(samples: 40, wet: 8))
+    }
+
     func testFirstGradedDayUsesZeroOffsetAndWindowAndNaN() {
         let only = BiasCorrection.heldOutGain(
             rows: [],

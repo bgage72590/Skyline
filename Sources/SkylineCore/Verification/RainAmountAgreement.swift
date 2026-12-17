@@ -16,6 +16,18 @@ public enum RainAmountAgreement {
     public static let floorMM = 0.40
     /// Cap of a raised amount (mm). A sure chance stays a light hour, not a flood.
     public static let capMM = 1.0
+    /// Past high-chance, near-zero hours required before a lead can be suppressed.
+    public static let minSamples = 20
+    /// A lead stops lifting when fewer than this fraction of those past hours were actually wet.
+    /// Below about 0.40 the lift adds more false alarms than hits (Los Angeles, and leads past a day).
+    public static let minWetRate = 0.40
+
+    /// True when this city and lead has enough past candidate hours and they were mostly dry.
+    /// A thin history returns false, so the lift stays on until the record says otherwise.
+    public static func suppressed(samples: Int, wet: Int) -> Bool {
+        guard samples >= minSamples, samples > 0 else { return false }
+        return Double(wet) / Double(samples) < minWetRate
+    }
 
     /// `nil` chance or a chance under `minChance` returns `amount` unchanged.
     /// A missing amount is treated as zero when the chance is high enough to lift.
@@ -28,8 +40,15 @@ public enum RainAmountAgreement {
         return max(current, lifted)
     }
 
-    public static func apply(hourly: inout [HourlyForecast]) {
+    /// `suppress` is the set of lead buckets whose past high-chance empty hours were mostly dry.
+    /// Pass `issued` so each hour's lead can be tested. An empty set lifts every eligible hour.
+    public static func apply(hourly: inout [HourlyForecast], issued: Date? = nil,
+                             suppress: Set<LeadBucket> = []) {
         for i in hourly.indices {
+            if let issued, !suppress.isEmpty {
+                let lead = hourly[i].time.timeIntervalSince(issued) / 3600
+                if lead >= 0, suppress.contains(LeadBucket(leadHours: lead)) { continue }
+            }
             guard let next = adjusted(amount: hourly[i].precipitation,
                                      chancePercent: hourly[i].precipitationProbability) else { continue }
             hourly[i].precipitation = next

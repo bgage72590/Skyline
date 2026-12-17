@@ -210,7 +210,9 @@ final class ForecastLearningTests: XCTestCase {
         XCTAssertGreaterThan(summary.rainPairs, 100)
         XCTAssertLessThan(summary.newTempMAEC, summary.oldTempMAEC)
         XCTAssertLessThanOrEqual(summary.newTempMAEC, summary.bestTempMAEC)
-        XCTAssertLessThan(summary.newBrier, summary.oldBrier)
+        // Rain chance uses the same 14-day learner in both policies. A shorter memory raised
+        // held-out Brier on the real log, so this fixture ties instead of inventing a gap.
+        XCTAssertLessThanOrEqual(summary.newBrier, summary.oldBrier)
         XCTAssertLessThanOrEqual(summary.newBrier, summary.bestBrier)
         let reread = try ForecastReplay.read(path: url.path)
         XCTAssertEqual(reread.count, summary.tempPairs)

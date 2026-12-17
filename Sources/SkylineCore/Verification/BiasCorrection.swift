@@ -10,6 +10,10 @@ public enum BiasCorrection {
     public static let clampC = 2.0
     public static let rampPerDayC = 0.5
     public static let shrink = 40.0
+    /// Day-prior on the live path. `n/(n+40)` leaves about half of a steady bias after two
+    /// months (`60/100`). `n/(n+12)` applies most of it. A training search preferred this over
+    /// 40 and over switching between them from the trailing window.
+    public static let fastShrink = 12.0
     /// Legacy estimate window. `estimate` / held-out keep this default so older callers stay put.
     /// The live correction uses `fastHalfLifeDays`.
     public static let halfLifeDays = 14.0
@@ -130,10 +134,12 @@ public enum BiasCorrection {
 
     // MARK: Estimate (B7)
 
-    /// Age-weighted mean error e (forecast − observed, half-life 14 d) × n/(n+40), clamped to ±2 °C.
-    /// `rows` must already be filtered to localDay < asOf (no leakage).
+    /// Age-weighted mean error e (forecast − observed) × n/(n+shrinkPrior), clamped to ±2 °C.
+    /// `n` is distinct local days. `shrinkPrior` defaults to 40 so older callers stay put.
+    /// The live path passes `fastShrink` (12). `rows` must already be filtered to localDay < asOf.
     public static func estimate(rows: [TrainingRow], asOf: Date,
-                                halfLifeDays: Double = halfLifeDays) -> (targetC: Double, n: Int) {
+                                halfLifeDays: Double = halfLifeDays,
+                                shrinkPrior: Double = shrink) -> (targetC: Double, n: Int) {
         let n = Set(rows.map { Int($0.localDay.timeIntervalSince1970) }).count
         guard n > 0 else { return (0, 0) }
         // Sum in a fixed order. Reload prunes training into dictionary order, and a different
@@ -155,8 +161,46 @@ public enum BiasCorrection {
         }
         guard wSum > 0 else { return (0, n) }
         let mean = weSum / wSum
-        let shrunk = mean * Double(n) / (Double(n) + shrink)
+        let prior = shrinkPrior.isFinite && shrinkPrior > 0 ? shrinkPrior : shrink
+        let shrunk = mean * Double(n) / (Double(n) + prior)
         return (clamp(shrunk), n)
+    }
+
+    /// Shrink prior whose offset has the lower pair MAE on the trailing graded window.
+    /// Fewer than 7 graded days keeps `shrink` (40). The live path does not call this: a
+    /// training search preferred `fastShrink` on every city. The replay still offers it as
+    /// the adaptive option. Each graded day is fit on rows strictly before that day.
+    public static func preferredShrink(rows: [TrainingRow], pairErrors: [HeldOutError], asOfDay: Date,
+                                       dayKey: @Sendable (Date) -> Date = { $0 },
+                                       halfLifeDays: Double = fastHalfLifeDays) -> Double {
+        let asOf = dayKey(asOfDay)
+        var byDay: [Date: [Double]] = [:]
+        for sample in pairErrors {
+            guard sample.error.isFinite else { continue }
+            let d = dayKey(sample.day)
+            guard d < asOf else { continue }
+            byDay[d, default: []].append(sample.error)
+        }
+        let graded = Array(byDay.keys.sorted().suffix(autoOffWindowDays))
+        guard graded.count >= heldOutMinDays else { return shrink }
+        let fitRows = rows.filter { dayKey($0.localDay) < asOf }
+        var fastMAE = 0.0
+        var slowMAE = 0.0
+        var m = 0
+        for d in graded {
+            let priorRows = fitRows.filter { dayKey($0.localDay) < d }
+            let fast = -estimate(rows: priorRows, asOf: d, halfLifeDays: halfLifeDays,
+                                 shrinkPrior: fastShrink).targetC
+            let slow = -estimate(rows: priorRows, asOf: d, halfLifeDays: halfLifeDays,
+                                 shrinkPrior: shrink).targetC
+            for e in byDay[d] ?? [] {
+                fastMAE += abs(e + fast)
+                slowMAE += abs(e + slow)
+                m += 1
+            }
+        }
+        guard m > 0 else { return shrink }
+        return fastMAE <= slowMAE ? fastShrink : shrink
     }
 
     /// ±2 °C; non-finite input → 0 (review fix M5).
@@ -387,7 +431,8 @@ public enum BiasCorrection {
     /// Non-finite pair errors are skipped. No pairs → days 0, gain 0, MAEs nil.
     public static func heldOutGain(rows: [TrainingRow], pairErrors: [HeldOutError], asOfDay: Date,
                                    dayKey: @Sendable (Date) -> Date = { $0 },
-                                   halfLifeDays: Double = halfLifeDays) -> HeldOutGain {
+                                   halfLifeDays: Double = halfLifeDays,
+                                   shrinkPrior: Double = shrink) -> HeldOutGain {
         let asOf = dayKey(asOfDay)
         var byDay: [Date: [Double]] = [:]
         for sample in pairErrors {
@@ -401,7 +446,8 @@ public enum BiasCorrection {
         var raw = 0.0, corr = 0.0, m = 0
         for d in graded {
             let prior = fitRows.filter { dayKey($0.localDay) < d }
-            let offset = -estimate(rows: prior, asOf: d, halfLifeDays: halfLifeDays).targetC
+            let offset = -estimate(rows: prior, asOf: d, halfLifeDays: halfLifeDays,
+                                   shrinkPrior: shrinkPrior).targetC
             for e in byDay[d] ?? [] {
                 raw += abs(e)
                 corr += abs(e + offset)
@@ -440,10 +486,11 @@ public enum BiasCorrection {
     public static func evaluateAutoOff(entry: CorrectionEntry, rows: [TrainingRow],
                                        pairErrors: [HeldOutError], asOf: Date,
                                        dayKey: @Sendable (Date) -> Date,
-                                       halfLifeDays: Double = halfLifeDays) -> (CorrectionEntry, CorrectionLogEntry?) {
+                                       halfLifeDays: Double = halfLifeDays,
+                                       shrinkPrior: Double = shrink) -> (CorrectionEntry, CorrectionLogEntry?) {
         var e = entry
         let gain = heldOutGain(rows: rows, pairErrors: pairErrors, asOfDay: asOf, dayKey: dayKey,
-                               halfLifeDays: halfLifeDays)
+                               halfLifeDays: halfLifeDays, shrinkPrior: shrinkPrior)
         let phase0 = heldOutPhase(of: entry)
         let wasOn = phase0 == .on
         let days = gain.days

@@ -12,10 +12,13 @@ import Foundation
 /// temperature and rain-amount weights, a 7-day RRFS gate, 6-day weight age, a 0.5 step,
 /// and the rain-amount agreement with the displayed chance.
 ///
-/// Held-out on/off is the same gate for both (it did not change). Platt calibration is not
-/// re-fit here; both policies see the stored chances. Pop weights use each source's own
-/// age-weighted Brier on the hours already folded, which matches the production formula when
-/// every voter has a chance on those hours.
+/// The new bias prior is 12 days. `n/(n+40)` was leaving about half of a steady cold bias
+/// after two months, and a training search on the Oct–Dec 2026 log preferred 12 over 40 and
+/// over picking between them from the trailing window. Platt calibration is not re-fit: a
+/// walk-forward reliability fit raised held-out Brier, and both policies already see the same
+/// stored chances. Pop weights stay on the 14-day learner for both policies: a 6-day age
+/// raised held-out Brier. The rain-amount lift stays on: the same search preferred it to a
+/// dry-lead gate and to leaving the amount untouched.
 public enum ForecastReplay {
     public struct Summary: Sendable, Equatable {
         public var text: String
@@ -32,8 +35,46 @@ public enum ForecastReplay {
         public var rainPairs: Int
     }
 
-    public static func run(path: String) throws -> Summary {
-        try evaluate(read(path: path))
+    /// Scoring window and the new-policy knobs a tuning run is allowed to change.
+    /// Learning always uses every earlier hour. `scoreFrom` / `scoreUntil` only decide which
+    /// valid times are added to the tables (valid ≥ since and valid < until).
+    public struct Options: Sendable, Equatable {
+        public var scoreFrom: Date?
+        public var scoreUntil: Date?
+        /// `nil` picks 12 or 40 from the trailing window. A number forces that day-prior.
+        /// The shipped default is 12, the training-search winner.
+        public var shrinkPrior: Double?
+        /// Suppress the rain-amount lift when the past wet rate of candidate hours is below this.
+        /// `0` always lifts. Below `0` never lifts. The shipped default always lifts.
+        public var rainMinWetRate: Double
+        public var weightHalfLife: Double
+        public var weightStep: Double
+
+        public init(scoreFrom: Date? = nil, scoreUntil: Date? = nil,
+                    shrinkPrior: Double? = BiasCorrection.fastShrink,
+                    rainMinWetRate: Double = 0,
+                    weightHalfLife: Double = AdaptiveWeighting.weightHalfLifeDays,
+                    weightStep: Double = AdaptiveWeighting.maxDailyMultiplierDelta) {
+            self.scoreFrom = scoreFrom
+            self.scoreUntil = scoreUntil
+            self.shrinkPrior = shrinkPrior
+            self.rainMinWetRate = rainMinWetRate
+            self.weightHalfLife = weightHalfLife
+            self.weightStep = weightStep
+        }
+
+        func scores(_ valid: Date) -> Bool {
+            if let scoreFrom, valid < scoreFrom { return false }
+            if let scoreUntil, valid >= scoreUntil { return false }
+            return true
+        }
+    }
+
+    public static let fairfieldKey = "here@41.2,-73.2"
+    public static let newYorkKey = "40.7128,-74.0060"
+
+    public static func run(path: String, options: Options = Options()) throws -> Summary {
+        try evaluate(read(path: path), options: options)
     }
 
     /// Streams newline-delimited `VerifiedRecord`s. Dates are seconds since 1970.
@@ -54,9 +95,66 @@ public enum ForecastReplay {
         return records
     }
 
-    public static func evaluate(_ records: [VerifiedRecord]) -> Summary {
+    public static func evaluate(_ records: [VerifiedRecord], options: Options = Options()) -> Summary {
         let engine = Engine()
+        engine.options = options
         return engine.evaluate(records)
+    }
+
+    /// Search the new-policy knobs on hours valid before the last 14 days, then score that
+    /// choice on the last 14 days. The holdout hours are not an input to the choice.
+    public static func tune(_ records: [VerifiedRecord]) -> String {
+        let maxValid = records.map { $0.r.valid }.max() ?? Date(timeIntervalSince1970: 0)
+        let cutoff = maxValid.addingTimeInterval(-14 * 86400)
+        let grid: [(String, Options)] = tuneGrid(cutoff: cutoff)
+        var lines = ["TUNE training window: valid < \(iso(cutoff)). Holdout is not scored here."]
+        lines.append("choice rule: among configs that do not lose temperature MAE, Brier, or amount ETS")
+        lines.append("on OVERALL, Fairfield, and New York, the lowest OVERALL temperature MAE, then Brier, then highest ETS.")
+        var ranked: [(name: String, options: Options, loss: Double, ok: Bool)] = []
+        for (name, options) in grid {
+            let engine = Engine()
+            engine.options = options
+            _ = engine.evaluate(records)
+            let ok = engine.qualifies()
+            let loss = engine.trainLoss()
+            ranked.append((name, options, loss, ok))
+            lines.append(String(format: "%@  %@  loss %.4f  %@", name, ok ? "ok" : "FAIL", loss, engine.trainLine()))
+        }
+        let winner = ranked.filter(\.ok).min { $0.loss < $1.loss } ?? ranked.min { $0.loss < $1.loss }
+        guard let winner else { return lines.joined(separator: "\n") }
+        lines.append("")
+        lines.append("CHOSEN \(winner.name) shrink=\(winner.options.shrinkPrior.map { String($0) } ?? "adaptive") rainMinWetRate=\(winner.options.rainMinWetRate) weightHalfLife=\(winner.options.weightHalfLife) step=\(winner.options.weightStep)")
+        var hold = winner.options
+        hold.scoreFrom = cutoff
+        hold.scoreUntil = nil
+        lines.append("")
+        lines.append("HELD OUT valid ≥ \(iso(cutoff)) with the chosen config. This window was not used to choose it.")
+        lines.append(evaluate(records, options: hold).text)
+        return lines.joined(separator: "\n")
+    }
+
+    private static func tuneGrid(cutoff: Date) -> [(String, Options)] {
+        var grid: [(String, Options)] = []
+        let shrinks: [(String, Double?)] = [("adapt", nil), ("s12", 12), ("s40", 40)]
+        // rainMinWetRate < 0 never lifts. 0 always lifts. The gate suppresses a dry lead.
+        let rains: [(String, Double)] = [("off", -1), ("gate", RainAmountAgreement.minWetRate), ("lift", 0)]
+        for shrink in shrinks {
+            for rain in rains {
+                let name = "\(shrink.0)-\(rain.0)"
+                let options = Options(scoreFrom: nil, scoreUntil: cutoff, shrinkPrior: shrink.1,
+                                      rainMinWetRate: rain.1)
+                grid.append((name, options))
+            }
+        }
+        return grid
+    }
+
+    private static func iso(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: date)
     }
 
     private static func consumeLines(in buffer: inout Data, decoder: JSONDecoder,
@@ -134,6 +232,8 @@ private struct PolicyMemory {
     var applied: [CorrectionTarget: Double] = [:]
     var appliedDay: [CorrectionTarget: Int] = [:]
     var blockApplied: [CorrectionTarget: [Int: Double]] = [:]
+    var recent: [CorrectionTarget: [(day: Int, error: Double)]] = [:]
+    var shrinkDay: [CorrectionTarget: (day: Int, prior: Double)] = [:]
     var weights = BlendWeights()
     var pop: [LeadBucket: [VerificationSource: Double]] = [:]
     var weightDay: Int?
@@ -152,6 +252,7 @@ private final class CityBook {
     var popBoth = 0
     var popDiffer = 0
     var memory: [String: PolicyMemory] = ["old": PolicyMemory(), "new": PolicyMemory()]
+    var liftSamples: [LeadBucket: (n: Int, wet: Int)] = [:]
     var dirty = true
 
     init(key: String) {
@@ -203,9 +304,10 @@ private struct AmountAcc {
         case (true, true): hits += 1
         case (false, true): misses += 1
         case (true, false): falseAlarms += 1
-        default: break
+        case (false, false): quiet += 1
         }
     }
+    var quiet = 0
     var pod: Double? {
         let wetHours = hits + misses
         return wetHours > 0 ? Double(hits) / Double(wetHours) : nil
@@ -214,6 +316,50 @@ private struct AmountAcc {
         let called = hits + falseAlarms
         return called > 0 ? Double(falseAlarms) / Double(called) : nil
     }
+    var csi: Double? {
+        let denom = hits + misses + falseAlarms
+        return denom > 0 ? Double(hits) / Double(denom) : nil
+    }
+    var ets: Double? {
+        let total = hits + misses + falseAlarms + quiet
+        guard total > 0 else { return nil }
+        let hitRandom = Double(hits + misses) * Double(hits + falseAlarms) / Double(total)
+        let denom = Double(hits + misses + falseAlarms) - hitRandom
+        guard denom != 0 else { return nil }
+        return (Double(hits) - hitRandom) / denom
+    }
+    var scored: Int { hits + misses + falseAlarms + quiet }
+}
+
+private struct PairDiff {
+    var n = 0
+    var sum = 0.0
+    var sumSq = 0.0
+    mutating func add(_ delta: Double) {
+        n += 1
+        sum += delta
+        sumSq += delta * delta
+    }
+    var mean: Double? { n > 0 ? sum / Double(n) : nil }
+    /// 95% interval of the mean. Nil below 2 pairs.
+    var interval: (low: Double, high: Double)? {
+        guard n >= 2, let mean else { return nil }
+        let variance = (sumSq - sum * sum / Double(n)) / Double(n - 1)
+        let se = (max(0, variance) / Double(n)).squareRoot()
+        return (mean - 1.96 * se, mean + 1.96 * se)
+    }
+}
+
+private struct SameAcc {
+    var model = TempAcc()
+    var old = TempAcc()
+    var new = TempAcc()
+    var modelBrier = BrierAcc()
+    var oldBrier = BrierAcc()
+    var newBrier = BrierAcc()
+    var modelAmount = AmountAcc()
+    var oldAmount = AmountAcc()
+    var newAmount = AmountAcc()
 }
 
 private struct SeriesKey: Hashable {
@@ -223,16 +369,22 @@ private struct SeriesKey: Hashable {
 }
 
 private final class Engine {
+    var options = ForecastReplay.Options()
     var cities: [String: CityBook] = [:]
     var temp: [SeriesKey: TempAcc] = [:]
     var brier: [SeriesKey: BrierAcc] = [:]
     var amount: [SeriesKey: AmountAcc] = [:]
+    var same: [SeriesKey: SameAcc] = [:]
+    var tempGap: [SeriesKey: PairDiff] = [:]
+    var brierGap: [SeriesKey: PairDiff] = [:]
     var pendingOld: [Double?] = []
     var pendingNew: [Double?] = []
+    var pendingLift: [LeadBucket?] = []
 
     func evaluate(_ records: [VerifiedRecord]) -> ForecastReplay.Summary {
         pendingOld = Array(repeating: nil, count: records.count)
         pendingNew = Array(repeating: nil, count: records.count)
+        pendingLift = Array(repeating: nil, count: records.count)
         var events: [(time: Double, kind: Int, index: Int)] = []
         events.reserveCapacity(records.count * 2)
         for (i, rec) in records.enumerated() {
@@ -266,55 +418,98 @@ private final class Engine {
         pendingNew[index] = newTemp
         let oldOff = displayedOffset(policy: .old, book: book, rec: rec, issuedDay: issuedDay)
         let newOff = displayedOffset(policy: .new, book: book, rec: rec, issuedDay: issuedDay)
-        if let observed = rec.o.t, observed.isFinite {
-            if let raw = oldTemp {
-                addTemp(city: rec.r.loc, series: "old", rec: rec,
-                        forecast: raw + oldOff, observed: observed)
+        let scored = options.scores(rec.r.valid)
+        if scored, let observed = rec.o.t, observed.isFinite {
+            let oldDisplayed = oldTemp.map { $0 + oldOff }
+            let newDisplayed = newTemp.map { $0 + newOff }
+            if let forecast = oldDisplayed {
+                addTemp(city: rec.r.loc, series: "old", rec: rec, forecast: forecast, observed: observed)
             }
-            if let raw = newTemp {
-                addTemp(city: rec.r.loc, series: "new", rec: rec,
-                        forecast: raw + newOff, observed: observed)
+            if let forecast = newDisplayed {
+                addTemp(city: rec.r.loc, series: "new", rec: rec, forecast: forecast, observed: observed)
+            }
+            if let oldDisplayed, let newDisplayed {
+                addGap(&tempGap, city: rec.r.loc, rec: rec,
+                      delta: abs(newDisplayed - observed) - abs(oldDisplayed - observed))
             }
             for source in VerificationSource.inputs {
                 guard let forecast = rec.r.values(source)?.t, forecast.isFinite else { continue }
                 addTemp(city: rec.r.loc, series: source.rawValue, rec: rec,
                         forecast: forecast, observed: observed)
+                if let oldDisplayed, let newDisplayed {
+                    addSameTemp(city: rec.r.loc, model: source.rawValue, rec: rec,
+                                forecast: forecast, old: oldDisplayed, new: newDisplayed, observed: observed)
+                }
             }
         }
         if let wet = rec.o.wet {
             let oldPop = reblendPop(rec, weights: merged(oldW), book: book)
             let newPop = reblendPop(rec, weights: merged(newW), book: book)
-            if let oldPop {
-                addBrier(city: rec.r.loc, series: "old", rec: rec, percent: oldPop, wet: wet)
-            }
-            if let newPop {
-                addBrier(city: rec.r.loc, series: "new", rec: rec, percent: newPop, wet: wet)
-            }
             let oldAmount = reblendAmount(rec, weights: merged(oldW), book: book)
-            var newAmount = reblendAmount(rec, weights: merged(newW), book: book)
-            if ReplayPolicy.new.agreeRain {
-                newAmount = RainAmountAgreement.adjusted(amount: newAmount, chancePercent: newPop)
+            let rawNewAmount = reblendAmount(rec, weights: merged(newW), book: book)
+            let stat = book.liftSamples[rec.r.bucket] ?? (0, 0)
+            let suppress = options.rainMinWetRate > 0 && stat.n >= RainAmountAgreement.minSamples
+                && Double(stat.wet) / Double(stat.n) < options.rainMinWetRate
+            var newAmount = rawNewAmount
+            if ReplayPolicy.new.agreeRain, options.rainMinWetRate >= 0, !suppress {
+                newAmount = RainAmountAgreement.adjusted(amount: rawNewAmount, chancePercent: newPop)
             }
-            if let oldAmount {
-                addAmount(city: rec.r.loc, series: "old", rec: rec, amount: oldAmount, wet: wet)
+            let candidateAmount = rawNewAmount ?? 0
+            if let newPop, newPop >= RainAmountAgreement.minChance, candidateAmount < RainAmountAgreement.nearZeroMM {
+                pendingLift[index] = rec.r.bucket
             }
-            if let newAmount {
-                addAmount(city: rec.r.loc, series: "new", rec: rec, amount: newAmount, wet: wet)
-            }
-            for source in VerificationSource.inputs {
-                if let pop = rec.r.values(source)?.pop, pop.isFinite {
-                    addBrier(city: rec.r.loc, series: source.rawValue, rec: rec, percent: pop, wet: wet)
+            if scored {
+                if let oldPop {
+                    addBrier(city: rec.r.loc, series: "old", rec: rec, percent: oldPop, wet: wet)
                 }
-                if let amount = rec.r.values(source)?.p, amount.isFinite {
-                    addAmount(city: rec.r.loc, series: source.rawValue, rec: rec, amount: amount, wet: wet)
+                if let newPop {
+                    addBrier(city: rec.r.loc, series: "new", rec: rec, percent: newPop, wet: wet)
+                }
+                if let oldPop, let newPop {
+                    addGap(&brierGap, city: rec.r.loc, rec: rec,
+                          delta: brierTerm(newPop, wet) - brierTerm(oldPop, wet))
+                }
+                if let oldAmount {
+                    addAmount(city: rec.r.loc, series: "old", rec: rec, amount: oldAmount, wet: wet)
+                }
+                if let newAmount {
+                    addAmount(city: rec.r.loc, series: "new", rec: rec, amount: newAmount, wet: wet)
+                }
+                for source in VerificationSource.inputs {
+                    if let pop = rec.r.values(source)?.pop, pop.isFinite {
+                        addBrier(city: rec.r.loc, series: source.rawValue, rec: rec, percent: pop, wet: wet)
+                    }
+                    if let amount = rec.r.values(source)?.p, amount.isFinite {
+                        addAmount(city: rec.r.loc, series: source.rawValue, rec: rec, amount: amount, wet: wet)
+                    }
+                    if let oldPop, let newPop, let pop = rec.r.values(source)?.pop, pop.isFinite {
+                        addSameBrier(city: rec.r.loc, model: source.rawValue, rec: rec,
+                                     forecast: pop, old: oldPop, new: newPop, wet: wet)
+                    }
+                    if let oldAmount, let newAmount, let amount = rec.r.values(source)?.p, amount.isFinite {
+                        addSameAmount(city: rec.r.loc, model: source.rawValue, rec: rec,
+                                      forecast: amount, old: oldAmount, new: newAmount, wet: wet)
+                    }
                 }
             }
         }
     }
 
+    func brierTerm(_ percent: Double, _ wet: Bool) -> Double {
+        let p = min(1, max(0, percent / 100))
+        let y = wet ? 1.0 : 0.0
+        return (p - y) * (p - y)
+    }
+
     func learn(_ rec: VerifiedRecord, index: Int) {
         let book = city(rec.r.loc)
         foldSkill(rec, book: book)
+        if let bucket = pendingLift[index], let wet = rec.o.wet {
+            var stat = book.liftSamples[bucket] ?? (0, 0)
+            stat.n += 1
+            if wet { stat.wet += 1 }
+            book.liftSamples[bucket] = stat
+        }
         let lead = rec.r.leadHours
         guard lead >= BiasCorrection.minLeadHoursForLearning, let observed = rec.o.t, observed.isFinite else {
             book.dirty = true
@@ -358,8 +553,9 @@ private final class Engine {
         if book.dirty {
             book.memory["old"]?.tempProposal = proposeTemperature(book, policy: .old, asOf: asOf)
             book.memory["new"]?.tempProposal = proposeTemperature(book, policy: .new, asOf: asOf)
-            book.memory["old"]?.popProposal = proposePop(book, halfLife: ReplayPolicy.old.weightHalfLife, asOf: asOf)
-            book.memory["new"]?.popProposal = proposePop(book, halfLife: ReplayPolicy.new.weightHalfLife, asOf: asOf)
+            book.memory["old"]?.popProposal = proposePop(book, halfLife: halfLife(.old), asOf: asOf)
+            // Rain-chance age stays at 14 days for both. A 6-day age raised held-out Brier.
+            book.memory["new"]?.popProposal = proposePop(book, halfLife: ReplayPolicy.old.weightHalfLife, asOf: asOf)
             book.dirty = false
         }
         stepWeights(book, policy: .old, issuedDay: issuedDay)
@@ -372,10 +568,12 @@ private final class Engine {
             book.memory[policy.name] = memory
             return
         }
+        let step = self.step(policy)
         memory.weights = rateLimit(previous: memory.weights, proposal: memory.tempProposal,
-                                   step: policy.step, rain: policy.learnRain ? memory.tempProposal : .neutral)
+                                   step: step, rain: policy.learnRain ? memory.tempProposal : .neutral)
         if !policy.learnRain { memory.weights.multipliers[.rain] = nil }
-        memory.pop = rateLimitPop(previous: memory.pop, proposal: memory.popProposal, step: policy.step)
+        let popStep = policy.name == "new" ? ReplayPolicy.old.step : step
+        memory.pop = rateLimitPop(previous: memory.pop, proposal: memory.popProposal, step: popStep)
         memory.weightDay = issuedDay
         book.memory[policy.name] = memory
     }
@@ -391,7 +589,7 @@ private final class Engine {
         let asOfDay = asOf.timeIntervalSince1970 / 86400
         for (day, buckets) in book.skill {
             let age = max(0, asOfDay - Double(day))
-            let weight = pow(0.5, age / policy.weightHalfLife)
+            let weight = pow(0.5, age / halfLife(policy))
             guard weight.isFinite, weight > 0 else { continue }
             for (bucket, sources) in buckets {
                 for (source, cell) in sources {
@@ -471,7 +669,10 @@ private final class Engine {
             let rows = trainingRows(memory.lead[target] ?? [:], target: target, block: nil, loc: "replay")
             let gated = BiasCorrection.gate(rows: rows, target: target, sitingOK: true,
                                             switchOn: true, measurementOn: true)
-            let (estimate, _) = BiasCorrection.estimate(rows: rows, asOf: rec.r.issued, halfLifeDays: policy.biasHalfLife)
+            let shrink = shrinkPrior(policy, memory: &memory, target: target, rows: rows,
+                                    issued: rec.r.issued, issuedDay: issuedDay)
+            let (estimate, _) = BiasCorrection.estimate(rows: rows, asOf: rec.r.issued,
+                                                       halfLifeDays: policy.biasHalfLife, shrinkPrior: shrink)
             let targetC = gated ? -estimate : 0
             let same = memory.appliedDay[target] == issuedDay
             let recent = recentBias(memory.lead[target] ?? [:], issuedDay: issuedDay)
@@ -486,7 +687,7 @@ private final class Engine {
             if policy.tod, gated, target.isHourly {
                 tod[target] = blockOffsets(policy: policy, memory: &memory, target: target,
                                            lead: applied, issued: rec.r.issued, issuedDay: issuedDay,
-                                           sameDay: same)
+                                           sameDay: same, shrink: shrink)
             }
             memory.appliedDay[target] = issuedDay
         }
@@ -496,7 +697,7 @@ private final class Engine {
     }
 
     func blockOffsets(policy: ReplayPolicy, memory: inout PolicyMemory, target: CorrectionTarget,
-                      lead: Double, issued: Date, issuedDay: Int, sameDay: Bool) -> [Int: Double] {
+                      lead: Double, issued: Date, issuedDay: Int, sameDay: Bool, shrink: Double) -> [Int: Double] {
         var out: [Int: Double] = [:]
         for block in [0, 6, 12, 18] {
             let cells = memory.block[target]?[block] ?? [:]
@@ -504,7 +705,8 @@ private final class Engine {
             let days = Set(rows.map { Int($0.localDay.timeIntervalSince1970) }).count
             let pairs = rows.reduce(0) { $0 + max(0, $1.n) }
             guard days >= BiasCorrection.todMinDays, pairs >= BiasCorrection.todMinPairs else { continue }
-            let (estimate, _) = BiasCorrection.estimate(rows: rows, asOf: issued, halfLifeDays: policy.biasHalfLife)
+            let (estimate, _) = BiasCorrection.estimate(rows: rows, asOf: issued, halfLifeDays: policy.biasHalfLife,
+                                                       shrinkPrior: shrink)
             let recent = recentBias(cells, issuedDay: issuedDay)
             let prior = memory.blockApplied[target]?[block] ?? lead
             let applied = BiasCorrection.rateLimited(
@@ -542,6 +744,13 @@ private final class Engine {
         lead.sumE += error
         lead.n += 1
         memory.lead[target, default: [:]][day] = lead
+        var recent = memory.recent[target] ?? []
+        recent.append((day, error))
+        if recent.count > 500 {
+            let cutoff = day - 16 * 86_400
+            recent.removeAll { $0.day < cutoff }
+        }
+        memory.recent[target] = recent
         guard target.isHourly else { return }
         var cell = memory.block[target]?[block]?[day] ?? BiasCell()
         cell.sumE += error
@@ -720,16 +929,147 @@ private final class Engine {
         return min(3, max(0.35, previous + (delta > 0 ? step : -step)))
     }
 
+    func halfLife(_ policy: ReplayPolicy) -> Double {
+        policy.name == "new" ? options.weightHalfLife : policy.weightHalfLife
+    }
+
+    func step(_ policy: ReplayPolicy) -> Double {
+        policy.name == "new" ? options.weightStep : policy.step
+    }
+
+    func shrinkPrior(_ policy: ReplayPolicy, memory: inout PolicyMemory, target: CorrectionTarget,
+                     rows: [TrainingRow], issued: Date, issuedDay: Int) -> Double {
+        guard policy.name == "new" else { return BiasCorrection.shrink }
+        if let forced = options.shrinkPrior { return forced }
+        if let cached = memory.shrinkDay[target], cached.day == issuedDay { return cached.prior }
+        let errors = (memory.recent[target] ?? []).compactMap { item -> HeldOutError? in
+            guard item.day <= issuedDay else { return nil }
+            return HeldOutError(day: Date(timeIntervalSince1970: Double(item.day)), error: item.error)
+        }
+        let chosen = BiasCorrection.preferredShrink(rows: rows, pairErrors: errors, asOfDay: issued,
+                                                   halfLifeDays: policy.biasHalfLife)
+        memory.shrinkDay[target] = (issuedDay, chosen)
+        return chosen
+    }
+
+    func addGap(_ gaps: inout [SeriesKey: PairDiff], city: String, rec: VerifiedRecord, delta: Double) {
+        let bucket = rec.r.bucket.rawValue
+        for key in [SeriesKey(city: "OVERALL", series: "gap", bucket: "all"),
+                    SeriesKey(city: "OVERALL", series: "gap", bucket: bucket),
+                    SeriesKey(city: city, series: "gap", bucket: "all"),
+                    SeriesKey(city: city, series: "gap", bucket: bucket)] {
+            gaps[key, default: PairDiff()].add(delta)
+        }
+    }
+
+    func addSameTemp(city: String, model: String, rec: VerifiedRecord, forecast: Double,
+                     old: Double, new: Double, observed: Double) {
+        let bucket = rec.r.bucket.rawValue
+        for key in [SeriesKey(city: "OVERALL", series: model, bucket: "all"),
+                    SeriesKey(city: "OVERALL", series: model, bucket: bucket),
+                    SeriesKey(city: city, series: model, bucket: "all"),
+                    SeriesKey(city: city, series: model, bucket: bucket)] {
+            var row = same[key] ?? SameAcc()
+            row.model.add(forecast: forecast, observed: observed)
+            row.old.add(forecast: old, observed: observed)
+            row.new.add(forecast: new, observed: observed)
+            same[key] = row
+        }
+    }
+
+    func addSameBrier(city: String, model: String, rec: VerifiedRecord, forecast: Double,
+                      old: Double, new: Double, wet: Bool) {
+        let bucket = rec.r.bucket.rawValue
+        for key in [SeriesKey(city: "OVERALL", series: model, bucket: "all"),
+                    SeriesKey(city: "OVERALL", series: model, bucket: bucket),
+                    SeriesKey(city: city, series: model, bucket: "all"),
+                    SeriesKey(city: city, series: model, bucket: bucket)] {
+            var row = same[key] ?? SameAcc()
+            row.modelBrier.add(percent: forecast, wet: wet)
+            row.oldBrier.add(percent: old, wet: wet)
+            row.newBrier.add(percent: new, wet: wet)
+            same[key] = row
+        }
+    }
+
+    func addSameAmount(city: String, model: String, rec: VerifiedRecord, forecast: Double,
+                       old: Double, new: Double, wet: Bool) {
+        let bucket = rec.r.bucket.rawValue
+        for key in [SeriesKey(city: "OVERALL", series: model, bucket: "all"),
+                    SeriesKey(city: "OVERALL", series: model, bucket: bucket),
+                    SeriesKey(city: city, series: model, bucket: "all"),
+                    SeriesKey(city: city, series: model, bucket: bucket)] {
+            var row = same[key] ?? SameAcc()
+            row.modelAmount.add(forecastMM: forecast, wet: wet)
+            row.oldAmount.add(forecastMM: old, wet: wet)
+            row.newAmount.add(forecastMM: new, wet: wet)
+            same[key] = row
+        }
+    }
+
+    struct Slice {
+        var oldT = Double.nan, newT = Double.nan
+        var oldB = Double.nan, newB = Double.nan
+        var oldE = Double.nan, newE = Double.nan
+        var tempN = 0
+    }
+
+    func slice(_ city: String) -> Slice {
+        var s = Slice()
+        if let row = temp[SeriesKey(city: city, series: "old", bucket: "all")] {
+            s.oldT = row.mae ?? .nan
+            s.tempN = row.n
+        }
+        if let row = temp[SeriesKey(city: city, series: "new", bucket: "all")] { s.newT = row.mae ?? .nan }
+        if let row = brier[SeriesKey(city: city, series: "old", bucket: "all")] { s.oldB = row.brier ?? .nan }
+        if let row = brier[SeriesKey(city: city, series: "new", bucket: "all")] { s.newB = row.brier ?? .nan }
+        if let row = amount[SeriesKey(city: city, series: "old", bucket: "all")] { s.oldE = row.ets ?? .nan }
+        if let row = amount[SeriesKey(city: city, series: "new", bucket: "all")] { s.newE = row.ets ?? .nan }
+        return s
+    }
+
+    func qualifies() -> Bool {
+        guard slice("OVERALL").tempN > 0 else { return false }
+        for city in ["OVERALL", ForecastReplay.fairfieldKey, ForecastReplay.newYorkKey] {
+            let s = slice(city)
+            guard s.tempN > 0, s.oldT.isFinite, s.newT.isFinite else { continue }
+            if s.newT > s.oldT + 1e-12 { return false }
+            if s.oldB.isFinite, s.newB.isFinite, s.newB > s.oldB + 0.0005 { return false }
+            if s.oldE.isFinite, s.newE.isFinite, s.newE + 0.005 < s.oldE { return false }
+        }
+        return true
+    }
+
+    func trainLoss() -> Double {
+        let s = slice("OVERALL")
+        guard s.newT.isFinite else { return 1e9 }
+        let ets = s.newE.isFinite ? s.newE : 0
+        let brier = s.newB.isFinite ? s.newB : 1
+        return s.newT * 1.8 + brier * 10 - ets
+    }
+
+    func trainLine() -> String {
+        let cities = [("OVERALL", "OVERALL"), (ForecastReplay.fairfieldKey, "FF"), (ForecastReplay.newYorkKey, "NY")]
+        return cities.map { key, name in
+            let s = slice(key)
+            return String(format: "%@ t %.3f b %.4f e %.3f", name, s.newT * 1.8, s.newB, s.newE)
+        }.joined(separator: "  ")
+    }
+
     func report() -> ForecastReplay.Summary {
         let overall = SeriesKey(city: "OVERALL", series: "old", bucket: "all")
         let oldTemp = temp[overall]?.mae
         let newTemp = temp[SeriesKey(city: "OVERALL", series: "new", bucket: "all")]?.mae
         let oldBrier = brier[overall]?.brier
         let newBrier = brier[SeriesKey(city: "OVERALL", series: "new", bucket: "all")]?.brier
+        let tempPairs = temp[SeriesKey(city: "OVERALL", series: "new", bucket: "all")]?.n ?? 0
+        let rainPairs = brier[SeriesKey(city: "OVERALL", series: "new", bucket: "all")]?.n ?? 0
+        let minTemp = max(100, tempPairs / 5)
+        let minRain = max(100, rainPairs / 5)
         let bestTemp = best(metric: { self.temp[SeriesKey(city: "OVERALL", series: $0, bucket: "all")] },
-                            value: { $0.mae }, n: { $0.n })
+                            value: { $0.mae }, n: { $0.n }, minN: minTemp)
         let bestRain = best(metric: { self.brier[SeriesKey(city: "OVERALL", series: $0, bucket: "all")] },
-                            value: { $0.brier }, n: { $0.n })
+                            value: { $0.brier }, n: { $0.n }, minN: minRain)
         var lines: [String] = []
         lines.append("Skyline walk-forward replay. Temperature is °F (forecast − observed). Brier is 0–1.")
         lines.append("Learning uses only hours valid before each issue. Score runs before learn at the same timestamp.")
@@ -739,6 +1079,12 @@ private final class Engine {
         lines.append(rainTable())
         lines.append("")
         lines.append(amountTable())
+        lines.append("")
+        lines.append(skillTable())
+        lines.append("")
+        lines.append(sameRowsTable())
+        lines.append("")
+        lines.append(regressionTable())
         lines.append("")
         let oldF = (oldTemp ?? .nan) * 1.8
         let newF = (newTemp ?? .nan) * 1.8
@@ -755,15 +1101,15 @@ private final class Engine {
             newBrier: newBrier ?? .nan,
             bestTempMAEC: bestTemp.value ?? .nan,
             bestBrier: bestRain.value ?? .nan,
-            tempPairs: temp[overall]?.n ?? 0,
-            rainPairs: brier[overall]?.n ?? 0)
+            tempPairs: tempPairs,
+            rainPairs: rainPairs)
     }
 
-    func best<T>(metric: (String) -> T?, value: (T) -> Double?, n: (T) -> Int) -> (name: String, value: Double?) {
+    func best<T>(metric: (String) -> T?, value: (T) -> Double?, n: (T) -> Int, minN: Int = 20) -> (name: String, value: Double?) {
         var name = "n/a"
         var best: Double?
         for source in VerificationSource.inputs {
-            guard let row = metric(source.rawValue), n(row) >= 20, let metric = value(row) else { continue }
+            guard let row = metric(source.rawValue), n(row) >= minN, let metric = value(row) else { continue }
             if best == nil || metric < best! {
                 best = metric
                 name = source.displayName
@@ -840,6 +1186,110 @@ private final class Engine {
     }
 
     func buckets() -> [String] { ["all"] + LeadBucket.allCases.map(\.rawValue) }
+
+    func skillTable() -> String {
+        var lines = ["RAIN AMOUNT skill at \(RainAmountAgreement.hitMM) mm (CSI / ETS). Higher is better."]
+        lines.append("city\tbucket\tn\told CSI\told ETS\tnew CSI\tnew ETS")
+        for city in cityNames() {
+            for bucket in buckets() {
+                let old = amount[SeriesKey(city: city, series: "old", bucket: bucket)]
+                let new = amount[SeriesKey(city: city, series: "new", bucket: bucket)]
+                guard (old?.scored ?? 0) + (new?.scored ?? 0) > 0 else { continue }
+                lines.append([city, bucket, String(max(old?.scored ?? 0, new?.scored ?? 0)),
+                              num(old?.csi, 3), num(old?.ets, 3), num(new?.csi, 3), num(new?.ets, 3)]
+                    .joined(separator: "\t"))
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    func sameRowsTable() -> String {
+        var lines = ["SAME ROWS. Each model is scored only on hours where old, new, and that model all have a value."]
+        lines.append("A model needs at least 100 hours and at least a fifth of the blend's hours to be called best.")
+        let focus = ["OVERALL", ForecastReplay.fairfieldKey, ForecastReplay.newYorkKey]
+        lines.append("TEMPERATURE °F")
+        lines.append("city\tmodel\tn\told MAE\tnew MAE\tmodel MAE")
+        for city in focus {
+            let blendN = temp[SeriesKey(city: city, series: "new", bucket: "all")]?.n ?? 0
+            let minN = max(100, blendN / 5)
+            var bestName = "n/a"
+            var bestValue = Double.greatestFiniteMagnitude
+            var bestRow: SameAcc?
+            for source in VerificationSource.inputs {
+                let row = same[SeriesKey(city: city, series: source.rawValue, bucket: "all")]
+                guard let row, row.model.n >= minN, let mae = row.model.mae, mae < bestValue else { continue }
+                bestValue = mae
+                bestName = source.displayName
+                bestRow = row
+            }
+            if let bestRow {
+                lines.append([city, bestName, String(bestRow.model.n), f(bestRow.old.mae), f(bestRow.new.mae), f(bestRow.model.mae)]
+                    .joined(separator: "\t"))
+            }
+            for source in VerificationSource.inputs where source.displayName != bestName {
+                guard let row = same[SeriesKey(city: city, series: source.rawValue, bucket: "all")], row.model.n >= 20 else { continue }
+                lines.append([city, source.displayName, String(row.model.n), f(row.old.mae), f(row.new.mae), f(row.model.mae)]
+                    .joined(separator: "\t"))
+            }
+        }
+        lines.append("RAIN CHANCE Brier")
+        lines.append("city\tmodel\tn\told\tnew\tmodel")
+        for city in focus {
+            let blendN = brier[SeriesKey(city: city, series: "new", bucket: "all")]?.n ?? 0
+            let minN = max(100, blendN / 5)
+            for source in VerificationSource.inputs {
+                guard let row = same[SeriesKey(city: city, series: source.rawValue, bucket: "all")],
+                      row.modelBrier.n >= 20 else { continue }
+                let mark = row.modelBrier.n >= minN ? "" : " (thin)"
+                lines.append([city, source.displayName + mark, String(row.modelBrier.n),
+                              num(row.oldBrier.brier, 4), num(row.newBrier.brier, 4), num(row.modelBrier.brier, 4)]
+                    .joined(separator: "\t"))
+            }
+        }
+        lines.append("RAIN AMOUNT ETS")
+        lines.append("city\tmodel\tn\told ETS\tnew ETS\tmodel ETS")
+        for city in focus {
+            for source in VerificationSource.inputs {
+                guard let row = same[SeriesKey(city: city, series: source.rawValue, bucket: "all")],
+                      row.modelAmount.scored >= 20 else { continue }
+                lines.append([city, source.displayName, String(row.modelAmount.scored),
+                              num(row.oldAmount.ets, 3), num(row.newAmount.ets, 3), num(row.modelAmount.ets, 3)]
+                    .joined(separator: "\t"))
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    func regressionTable() -> String {
+        var lines = ["WHERE NEW IS WORSE. Temperature and Brier deltas are new − old on paired hours (positive means new is worse)."]
+        lines.append("A slice whose 95% interval contains 0 is noise. Amount skill is ETS, new − old (negative means new is worse).")
+        lines.append("kind\tcity\tbucket\tn\tdelta\t95% low\t95% high\tnote")
+        for city in cityNames() {
+            for bucket in buckets() {
+                let key = SeriesKey(city: city, series: "gap", bucket: bucket)
+                if let gap = tempGap[key], let mean = gap.mean, mean > 0, let interval = gap.interval {
+                    let note = interval.low > 0 ? "worse" : "noise"
+                    lines.append(["temp °C", city, bucket, String(gap.n),
+                                  String(format: "%.4f", mean), String(format: "%.4f", interval.low),
+                                  String(format: "%.4f", interval.high), note].joined(separator: "\t"))
+                }
+                if let gap = brierGap[key], let mean = gap.mean, mean > 0, let interval = gap.interval {
+                    let note = interval.low > 0 ? "worse" : "noise"
+                    lines.append(["brier", city, bucket, String(gap.n),
+                                  String(format: "%.5f", mean), String(format: "%.5f", interval.low),
+                                  String(format: "%.5f", interval.high), note].joined(separator: "\t"))
+                }
+                let old = amount[SeriesKey(city: city, series: "old", bucket: bucket)]
+                let new = amount[SeriesKey(city: city, series: "new", bucket: bucket)]
+                if let oldE = old?.ets, let newE = new?.ets, newE + 0.005 < oldE, (old?.scored ?? 0) >= 30 {
+                    lines.append(["amount ETS", city, bucket, String(new?.scored ?? 0),
+                                  String(format: "%.3f", newE - oldE), "n/a", "n/a", "worse"].joined(separator: "\t"))
+                }
+            }
+        }
+        if lines.count == 3 { lines.append("(none)") }
+        return lines.joined(separator: "\n")
+    }
 
     func modelHeader() -> String {
         VerificationSource.inputs.map(\.displayName).joined(separator: "\t")

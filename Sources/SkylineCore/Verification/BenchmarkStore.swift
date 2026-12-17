@@ -975,6 +975,7 @@ public actor BenchmarkStore {
     /// the residual versus the lead offset.
     private func todOffsets(key: String, target: CorrectionTarget, localDay: Date,
                             leadApplied: Double, sameDay: Bool, halfLife: Double, recentStart: Date,
+                            shrinkPrior: Double,
                             previous: [String: Double]?) -> [String: Double]? {
         guard target.isHourly else { return nil }
         var out: [String: Double] = [:]
@@ -985,7 +986,8 @@ public actor BenchmarkStore {
             let days = Set(rows.map { Int($0.localDay.timeIntervalSince1970) }).count
             let pairs = rows.reduce(0) { $0 + max(0, $1.n) }
             guard days >= BiasCorrection.todMinDays, pairs >= BiasCorrection.todMinPairs else { continue }
-            let (est, _) = BiasCorrection.estimate(rows: rows, asOf: localDay, halfLifeDays: halfLife)
+            let (est, _) = BiasCorrection.estimate(rows: rows, asOf: localDay, halfLifeDays: halfLife,
+                                                   shrinkPrior: shrinkPrior)
             let recentRows = rows.filter { $0.localDay >= recentStart }
             let recentN = recentRows.reduce(0) { $0 + max(0, $1.n) }
             let recentSum = recentRows.reduce(0.0) { $0 + $1.sumE }
@@ -1063,9 +1065,10 @@ public actor BenchmarkStore {
                 ?? CorrectionEntry(loc: key, target: target)
             var entry = before
             let errors = gradingSamples(target: target, rows: rows, gradingErrors: gradingErrors)
+            let shrink = BiasCorrection.fastShrink
             let (eval, log) = BiasCorrection.evaluateAutoOff(entry: entry, rows: rows, pairErrors: errors,
                                                             asOf: gradedAsOf, dayKey: dayKey,
-                                                            halfLifeDays: halfLife)
+                                                            halfLifeDays: halfLife, shrinkPrior: shrink)
             entry = eval
             if let log {
                 var l = log; l.loc = key; l.target = target
@@ -1076,7 +1079,8 @@ public actor BenchmarkStore {
                                             switchOn: switchOn, measurementOn: measurementOn)
             let on = BiasCorrection.heldOutPhase(of: entry) == .on
             let forceZero = !switchOn || !measurementOn || !sitingOK || !gated || !on
-            let (est, n) = BiasCorrection.estimate(rows: rows, asOf: localDay, halfLifeDays: halfLife)
+            let (est, n) = BiasCorrection.estimate(rows: rows, asOf: localDay, halfLifeDays: halfLife,
+                                                   shrinkPrior: shrink)
             // Applied correction = −bias (warm forecasts get a negative offset).
             let targetC = forceZero ? 0 : -est
             let sameDay = entry.appliedOn.map { cal.isDate($0, inSameDayAs: localDay) } ?? false
@@ -1090,6 +1094,7 @@ public actor BenchmarkStore {
             let tod = forceZero ? nil : todOffsets(key: key, target: target, localDay: localDay,
                                                    leadApplied: applied, sameDay: sameDay,
                                                    halfLife: halfLife, recentStart: recentStart,
+                                                   shrinkPrior: shrink,
                                                    previous: before.todAppliedC)
             if abs(applied - before.appliedC) > 1e-12 || abs(before.targetC - targetC) > 1e-12 || before.n != n
                 || before.autoOff != entry.autoOff || before.autoOffReason != entry.autoOffReason

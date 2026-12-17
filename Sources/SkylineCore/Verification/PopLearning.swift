@@ -22,8 +22,10 @@ public enum RainLearning {
 /// Gates and the inverse-Brier formula for learned hourly PoP multipliers.
 enum PopWeightConfig {
     static let halfLifeDays = 14.0
-    /// Age weight for learned rain-chance multipliers. Calibration still uses `halfLifeDays`.
-    static let weightHalfLifeDays = 6.0
+    /// Age weight for learned rain-chance multipliers. A 6-day age raised held-out Brier on the
+    /// Oct–Dec 2026 log (the blend was already ahead of every voter, and the shorter memory
+    /// chased a ranking that did not hold). Calibration uses the same 14 days.
+    static let weightHalfLifeDays = 14.0
     static let exponent = 2.0
     static let shrink = 40.0
     static let floor = 0.35
