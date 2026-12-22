@@ -1,7 +1,6 @@
 import Foundation
 
-/// The sentence Skyline can say on its own, from facts it already computed.
-/// The model may rephrase `toolText`. `spoken` is what we show when it does not.
+/// The sentence Skyline says, from facts it already computed.
 public struct ForecastAnswerDraft: Sendable, Equatable {
     public var toolText: String
     public var spoken: String
@@ -27,9 +26,44 @@ public struct ForecastAnswerDraft: Sendable, Equatable {
     }
 }
 
-/// Phrases a question from the same facts the tools compute. The model is not asked to decide them.
+/// Skyline's own answers.
 public enum ForecastAnswers {
     public static func draft(question: String, snapshot: ForecastGroundingSnapshot) -> ForecastAnswerDraft {
+        answer(AskQuestion(question, snapshot), snapshot).draft
+    }
+
+    /// Skyline's own answer, and whether it settles the question. When it doesn't, the on-device model reads what the
+    /// person has in mind, and this answer is what shows if the model can't.
+    static func answer(_ question: AskQuestion, _ snapshot: ForecastGroundingSnapshot) -> (draft: ForecastAnswerDraft, isSettled: Bool) {
+        let sketch = QuestionSketchParser.sketch(question.original, now: snapshot.now, timeZone: snapshot.report.timeZone)
+        // Dates and holidays are already plain weekdays here, which is all the older rules read.
+        if isOlderTopic(sketch, question) { return (rules(question.reading.question, form: sketch.form, snapshot), true) }
+        if let reply = ForecastReplies(question).answer() {
+            // An older form can't fit a question only the new rules understand.
+            let form = sketch.form == .unsupported || !ForecastAnswerComposer.formMatches(reply.text.lowercased(), sketch.form) ? QuestionForm.describe : sketch.form
+            return (ForecastAnswerDraft(toolText: reply.text, spoken: reply.text, canAnswer: true, anchors: [], expectsYes: reply.yes, form: form), reply.isSpecific)
+        }
+        let isEmpty = snapshot.report.hourly.isEmpty || snapshot.report.daily.isEmpty
+        if isEmpty || QuestionSketchParser.isUnanswerable(question.original) { return (rules(question.reading.question, form: sketch.form, snapshot), true) }
+        let text = ForecastAssistantCopy.uncovered()
+        return (ForecastAnswerDraft(toolText: text, spoken: text, canAnswer: true, anchors: [], expectsYes: nil, form: sketch.form), false)
+    }
+
+    /// Topics the older rules answer well: pollen, definitions, a snowblower, salted roads, weekdays against the
+    /// weekend, and how sure the temperatures are.
+    private static func isOlderTopic(_ sketch: QuestionSketch, _ question: AskQuestion) -> Bool {
+        switch sketch.focus {
+        // What a chance means, and why it feels hotter than it says, have real answers.
+        case .explanation: ForecastReplies(question).explain() == nil
+        case .confidence: !question.has(#"\b(rain\w*|snow\w*|storm\w*|wind\w*)\b"#) && !(question.period == nil && question.has(#"\b(accura\w*|reliab\w*|trust\w*)\b"#))
+        case .conditions: question.has(#"\b(pollen|allerg\w*)\b"#)
+        case .outdoor: sketch.detail == "roads" ? question.has(#"\b(salted|plow\w*)\b"#) : sketch.detail == "snowblower"
+        case .comparison: question.has(#"\bweekdays?\b"#)
+        default: false
+        }
+    }
+
+    private static func rules(_ question: String, form: QuestionForm, _ snapshot: ForecastGroundingSnapshot) -> ForecastAnswerDraft {
         let sketch = QuestionSketchParser.sketch(question, now: snapshot.now, timeZone: snapshot.report.timeZone)
         let args = sketch.arguments
         let built: ForecastAnswerDraft
@@ -59,7 +93,7 @@ public enum ForecastAnswers {
             }
         }
         var copy = built
-        copy.form = sketch.form
+        copy.form = form
         return copy
     }
 
@@ -236,7 +270,8 @@ public enum ForecastAnswers {
             delta: { Int(units.temperatureDelta($0).rounded()) },
             modelSeries: snapshot.report.modelSeries
         )
-        let name = ForecastClock.weekdayLong(day.date, tz)
+        let away = ForecastGrounding.calendar(tz).dateComponents([.day], from: ForecastGrounding.calendar(tz).startOfDay(for: snapshot.now), to: day.date).day
+        let name = away == 0 ? "today" : away == 1 ? "tomorrow" : ForecastClock.weekdayLong(day.date, tz)
         let opener: String
         switch insight.level {
         case .low: opener = "Not very sure about \(name)."
@@ -353,57 +388,8 @@ public enum ForecastAnswers {
     }
 }
 
-/// Keeps a model sentence only when it answers in prose and uses numbers the draft supplied.
+/// Whether an answer has the shape its question asks for.
 public enum ForecastAnswerComposer {
-    public static func resolve(modelText: String, draft: ForecastAnswerDraft) -> ForecastAssistantTurn {
-        var trimmed = modelText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("\""), trimmed.hasSuffix("\""), trimmed.count >= 2 {
-            trimmed = String(trimmed.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if trimmed.lowercased().hasPrefix("answer:") {
-            trimmed = String(trimmed.dropFirst("answer:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if accept(trimmed, draft: draft) {
-            return ForecastAssistantTurn(text: trimmed, grounded: true, snapshots: [trimmed])
-        }
-        return ForecastAssistantTurn(text: draft.spoken, grounded: draft.canAnswer, snapshots: [draft.spoken])
-    }
-
-    static func accept(_ text: String, draft: ForecastAnswerDraft) -> Bool {
-        guard !text.isEmpty, !text.contains("\n"), text.count <= 360 else { return false }
-        let lower = text.lowercased()
-        if lower.contains("insufficient") || lower.contains("feels-like") { return false }
-        if lower.contains(": yes") || lower.contains(": no") || lower.contains("at or above") { return false }
-        if lower.contains("best outdoor day:") { return false }
-        if lower.hasPrefix("low confidence") || lower.hasPrefix("medium confidence") || lower.hasPrefix("high confidence") {
-            return false
-        }
-        if text.filter({ $0 == "." || $0 == "!" }).count > 4 { return false }
-        if !formMatches(lower, draft.form) { return false }
-        for phrase in draft.mustMention where !lower.contains(phrase.lowercased()) { return false }
-        let padded = " \(lower) "
-        let verbs = [" is ", " are ", " feels ", " feel ", " looks ", " look ", " will ", " won't ",
-                     " should ", " need ", " needs ", " skip ", " stays ", " gets ", " drops ",
-                     " differ ", " differs ", " agree ", " agrees ", " likely ", " want ", " wants ",
-                     " it's ", " there's ", " don't ", " doesn't ", " won't ", " isn't ", " have ", " run ", " runs ",
-                     " reaches ", " lasts ", " brings ", " continues ", " makes ", " worth "]
-        let opens = lower.hasPrefix("yes") || lower.hasPrefix("no") || lower.hasPrefix("it ")
-        guard opens || verbs.contains(where: { padded.contains($0) }) else { return false }
-        guard ForecastAnswerGuard.measuresAreInToolText(answer: text, toolText: draft.toolText) else { return false }
-        let stated = ForecastAnswerGuard.numberValues(in: text)
-        for anchor in draft.anchors {
-            if !stated.contains(where: { ForecastAnswerGuard.equivalent($0, anchor) }) { return false }
-        }
-        if let expects = draft.expectsYes {
-            let saysYes = lower.hasPrefix("yes") || padded.contains(" yes ")
-            let saysNo = lower.hasPrefix("no") || padded.contains(" no ") || padded.contains(" don't ")
-                || padded.contains(" do not ") || padded.contains(" skip ")
-            if expects && saysNo && !saysYes { return false }
-            if !expects && saysYes && !saysNo { return false }
-        }
-        return true
-    }
-
     /// A when answer names a time. A yes/no answer opens with yes or no. A which answer names a choice.
     /// "No." is a yes/no answer. "No rain shows up" is a timing answer that the event never arrives.
     static func formMatches(_ lower: String, _ form: QuestionForm) -> Bool {
@@ -413,7 +399,7 @@ public enum ForecastAnswerComposer {
             if decision { return false }
             return hasTimeCue(lower) || hasDenial(lower)
         case .yesNo:
-            if lower.range(of: #"^(yes|no)\b"#, options: .regularExpression) != nil { return true }
+            if lower.range(of: #"^(yes|no|not|possibly|probably|maybe|partly|a little)\b"#, options: .regularExpression) != nil { return true }
             let gaps = ["can't tell", "can't say", "cannot tell", "cannot say", "don't have", "do not have"]
             return gaps.contains { lower.contains($0) }
         case .which:

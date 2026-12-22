@@ -363,6 +363,7 @@ final class WeatherStore {
         guard key != menuBarImageKey else { return }
         menuBarImageKey = key
         menuBarImage = spec.flatMap(MenuBarLabel.render)
+        MenuBarIcon.apply?(menuBarImage)
         publishWidget()
     }
 

@@ -29,9 +29,11 @@ public struct RadarRenderRequest: Sendable, Equatable {
     public var smooth: Bool
     /// Fraction of the visible size added on every side (0 when the rect is exactly what is seen).
     public var margin: Double
+    /// Which reflectivity ramp painted this picture. A dark picture cannot stand in for a light one.
+    public var mapStyle: RadarMapStyle
 
     public init(mapX: Double, mapY: Double, mapWidth: Double, mapHeight: Double, width: Int, height: Int, smooth: Bool,
-                margin: Double = 0) {
+                margin: Double = 0, mapStyle: RadarMapStyle = .dark) {
         self.mapX = mapX
         self.mapY = mapY
         self.mapWidth = mapWidth
@@ -40,13 +42,15 @@ public struct RadarRenderRequest: Sendable, Equatable {
         self.height = height
         self.smooth = smooth
         self.margin = margin
+        self.mapStyle = mapStyle
     }
 
     /// The visible rect padded by `margin` of its size on every side, at `pixelsPerPoint` bitmap pixels
     /// per view point, shrunk if needed to stay under `maxPixels`.
     public static func padded(visibleX: Double, visibleY: Double, visibleWidth: Double, visibleHeight: Double,
                               viewWidth: Double, viewHeight: Double, pixelsPerPoint: Double,
-                              margin: Double = 0.2, maxPixels: Int = 6_000_000, smooth: Bool) -> RadarRenderRequest? {
+                              margin: Double = 0.2, maxPixels: Int = 6_000_000, smooth: Bool,
+                              mapStyle: RadarMapStyle = .dark) -> RadarRenderRequest? {
         guard visibleWidth > 0, visibleHeight > 0, viewWidth > 0, viewHeight > 0, pixelsPerPoint > 0,
               visibleWidth.isFinite, visibleHeight.isFinite else { return nil }
         let factor = 1 + 2 * margin
@@ -61,17 +65,22 @@ public struct RadarRenderRequest: Sendable, Equatable {
         let height = max(1, Int(h.rounded()))
         return RadarRenderRequest(mapX: visibleX - visibleWidth * margin, mapY: visibleY - visibleHeight * margin,
                                   mapWidth: visibleWidth * factor, mapHeight: visibleHeight * factor,
-                                  width: width, height: height, smooth: smooth, margin: margin)
+                                  width: width, height: height, smooth: smooth, margin: margin, mapStyle: mapStyle)
     }
 
     /// Bitmap pixels per view point. Raw keeps the screen's backing scale so gate edges stay crisp.
     /// Smooth uses it too while the data is finer than a point (zoomed out, where it shows more
     /// detail), and 1 once a gate or cell is bigger than a point: the interpolated picture is smooth
-    /// there, and a quarter of the pixels keeps a playing loop cheap.
-    public static func pixelsPerPoint(dataMeters: Double, pointMeters: Double, backingScale: Double, smooth: Bool) -> Double {
+    /// there, and a quarter of the pixels keeps a still, zoomed-in frame cheap.
+    ///
+    /// `playing` is the moving loop (playback or a scrub). It uses at most one pixel per point. The
+    /// frame on screen is painted again at the still-frame scale when the loop stops, so a paused map
+    /// does not stay soft.
+    public static func pixelsPerPoint(dataMeters: Double, pointMeters: Double, backingScale: Double, smooth: Bool,
+                                      playing: Bool = false) -> Double {
         let scale = backingScale.isFinite ? min(3, max(1, backingScale)) : 2
-        guard smooth else { return scale }
-        return pointMeters > dataMeters ? scale : 1
+        let rest = smooth ? (pointMeters > dataMeters ? scale : 1) : scale
+        return playing ? min(rest, 1) : rest
     }
 
     /// Ground metres per map point at a latitude (MapKit's `MKMetersPerMapPointAtLatitude`).
@@ -92,7 +101,7 @@ public struct RadarRenderRequest: Sendable, Equatable {
     /// `other` shows on screen (a pan inside the margin), its pixels are within 25% of the size
     /// `other` asks for (not a zoom), and it is smoothed the same way.
     public func covers(_ other: RadarRenderRequest) -> Bool {
-        guard smooth == other.smooth else { return false }
+        guard smooth == other.smooth, mapStyle == other.mapStyle else { return false }
         let seen = other.visible
         let tolerance = mapPointsPerPixel * 0.5
         guard mapX <= seen.x + tolerance, mapY <= seen.y + tolerance,
@@ -159,14 +168,15 @@ enum RadarPixel {
     /// `cover` is the echo fraction of the pixel (0…1), `dbz` the mean over its echo, `edge` how much
     /// the cover changes across one pixel. Writes premultiplied RGBA; leaves no-echo pixels clear.
     @inline(__always)
-    static func write(_ out: UnsafeMutablePointer<UInt8>, cover: Double, dbz: Double, edge: Double, precipClass: UInt8) -> Bool {
+    static func write(_ out: UnsafeMutablePointer<UInt8>, cover: Double, dbz: Double, edge: Double, precipClass: UInt8,
+                      style: RadarMapStyle = .dark) -> Bool {
         guard cover > 0 else { return false }
         // About one pixel of transition around the half-cover contour; a pixel bigger than a gate
         // already averaged its samples, so its cover is used as is.
         let w = min(0.5, max(0.02, edge * 0.5))
         let ramp = min(1, max(0, (cover - 0.5) / (2 * w) + 0.5))
         guard ramp > 0 else { return false }
-        let c = RadarPalette.premultiplied(dbz: dbz, precipClass: precipClass)
+        let c = RadarPalette.premultiplied(dbz: dbz, precipClass: precipClass, style: style)
         guard c != 0 else { return false }
         if ramp >= 1 {
             out[0] = UInt8(truncatingIfNeeded: c)
@@ -271,6 +281,7 @@ public enum Level2Renderer {
         let pixelMeters = cosPhi2.map { stepX / TileMath.worldSize * 2 * .pi * earth * $0 }
         let grid = displayGrid(sweep, smooth: r.smooth)
         let smooth = r.smooth
+        let palette = r.mapStyle
         let precipCols = precip.map { field in lons.map { field.gridColumn(longitude: $0) } }
 
         let painted = RadarPixel.paintBands(width: width, height: height) { rows, image in
@@ -310,7 +321,8 @@ public enum Level2Renderer {
                         }
                         guard cover > 0, total > 0 else { continue }
                         let edge = smooth ? max(footG, footA) : 1
-                        if RadarPixel.write(row + px * 4, cover: cover / total, dbz: sum / cover, edge: edge, precipClass: classes[px]) {
+                        if RadarPixel.write(row + px * 4, cover: cover / total, dbz: sum / cover, edge: edge,
+                                            precipClass: classes[px], style: palette) {
                             any = true
                         }
                     }
@@ -501,6 +513,7 @@ public enum MRMSRenderer {
         let c0 = max(0, Int(((cols.first ?? 0) - reachC).rounded(.down)))
         let c1 = min(spec.width - 1, Int(((cols.last ?? 0) + reachC).rounded(.up)))
         let smooth = r.smooth
+        let palette = r.mapStyle
         let none = Int16.min
         let floorTenths = Int16(RadarPalette.echoFloorDBZ * 10)
         guard c0 <= c1 else {
@@ -555,7 +568,8 @@ public enum MRMSRenderer {
                                 }
                             }
                             guard cover > 0, total > 0 else { continue }
-                            if RadarPixel.write(row + px * 4, cover: cover / total, dbz: sum / cover, edge: edge, precipClass: classes[px]) {
+                            if RadarPixel.write(row + px * 4, cover: cover / total, dbz: sum / cover, edge: edge,
+                                                precipClass: classes[px], style: palette) {
                                 any = true
                             }
                         }

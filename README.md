@@ -109,7 +109,7 @@ Sources/SkylineCore/      Foundation-only, Sendable, fully unit-tested (also bui
   Services/               HTTPClient protocol + URLSession impl, ResponseCache (disk, TTL, stale
                           fallback), Endpoints, WeatherService (actor; concurrent fetch, de-dupe)
 Sources/Skyline/          macOS app (SwiftUI + MapKit + CoreLocation)
-  App/                    @main App: Window "main", MenuBarExtra, Settings (no separate radar window)
+  App/                    @main App: Window "main", Settings (no separate radar window)
   Stores/                 WeatherStore (@Observable, refresh policy), RadarPlayback (timeline)
   Radar/                  RadarMapView (MKMapView + one CALayer per frame), RadarImageCache
                           (URLCache, over-zoom crop/upscale beyond native zoom)
@@ -196,14 +196,19 @@ paint one bitmap for the visible map plus a 20 % margin:
 * **Resolution follows the zoom.** The bitmap uses the screen's backing scale while the data is finer
   than a point, and one pixel per point once a gate or cell is bigger than a point. A settled zoom
   that changes the needed resolution, or a pan past the margin, paints again; a pinch scales the
-  current picture with linear filtering until it settles.
-* **Off the main thread.** Rows are painted on every core (Level II about 80 ms for a full Retina
-  window on a 4-core Linux VM; the MRMS regional view about 15 ms). While the loop plays, the next
-  frame is painted ahead for the same view, so each step is a swap.
+  current picture with linear filtering until it settles. While the loop is moving, the bitmap is
+  also held to one pixel per point and 1.6 million pixels, and those frames are kept (about 80 MB
+  for a full loop). Pausing paints the frame on screen at the full cap again. 45 s after the last play
+  or scrub, only the picture on screen is kept.
+* **Off the main thread.** Rows are painted on every core, one frame at a time (Level II about 80 ms
+  for a full Retina window on a 4-core Linux VM; the MRMS regional view about 15 ms). The next frame
+  is painted ahead only when it is not already cached, so a second pass over the loop is a swap.
 * **One colour ramp** (`RadarPalette`) for Level II, MRMS, the legend and the IEM placeholder tiles,
   made for the dark map: echo under 5 dBZ (clear air, clutter) stays off the map, light rain fades in
   through alpha, and a heavier echo is never darker or fainter than a lighter one. Snow (MRMS
-  PrecipFlag) has its own ramp that starts lower and turns white rather than dark blue.
+  PrecipFlag) has its own ramp that starts lower and turns white rather than dark blue. The light map
+  has its own rain and snow ramps, which skip the yellows and whites that vanish on a light basemap.
+  A frame painted before its snow and hail mask downloads is painted again once the mask arrives.
 
 IEM tiles remain the placeholder until a sweep or field decodes, and the fallback when one doesn't;
 they are repainted into the same ramp. Smoothing is saved as `radarSmoothing.v2` (default Smooth).
@@ -348,7 +353,8 @@ Radar stress test (in-process, no synthetic input): `-SkylineOpenRadar YES -Skyl
 `[stress]` progress and memory to stdout. Overscan hit-test: `-SkylineHitTest YES` (wide layout)
 checks the map ignores scroll over the forecast column (`[hittest] … PASS|FAIL`). The radar opacity slider (card and expanded map) is saved
 as `radarOpacity.v3` (default 80 %, adjustable 5–100 %; light echoes are already translucent in the colour ramp); the
-radar is drawn with normal (source-over) compositing under MapKit's place names on a muted dark map. The idle radar keeps only the shown frame in
+radar is drawn with normal (source-over) compositing under MapKit's place names on the standard dark map, or the light one
+(`radarMapStyle.v1`, default dark). The idle radar keeps only the shown frame in
 memory; the whole loop is loaded when you press Play or scrub (Play during loading is queued: "starts at 100 %").
 Failed radar tiles are retried after a back-off, after wake and when the network returns. With the main window closed,
 its content (map, radar, background) is torn down and only the menu-bar location refreshes, every 30 min or more.

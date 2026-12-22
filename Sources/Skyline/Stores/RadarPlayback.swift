@@ -57,7 +57,13 @@ final class RadarPlayback {
             if index != oldValue { notifySinks() }
         }
     }
-    var isPlaying = false { didSet { updateHoldsLoop(); updateClock() } }
+    var isPlaying = false {
+        didSet {
+            updateHoldsLoop()
+            updateClock()
+            if isPlaying != oldValue { notifyMotion() }
+        }
+    }
     var isVisible = false {
         didSet {
             updateHoldsLoop(); updateClock(); updateStormPoll()
@@ -68,7 +74,13 @@ final class RadarPlayback {
     /// Strong nearby storm cells for motion arrows (polled only while the radar is visible).
     private(set) var stormCells: [StormCell] = []
     /// True while the user drags the radar scrubber (frames are loaded for scrubbing).
-    var isScrubbingRadar = false { didSet { if isScrubbingRadar != oldValue { updateHoldsLoop() } } }
+    var isScrubbingRadar = false {
+        didSet {
+            guard isScrubbingRadar != oldValue else { return }
+            updateHoldsLoop()
+            notifyMotion()
+        }
+    }
     /// Whether map views hold every frame of the loop. Only while playing (or queued to play), scrubbing,
     /// or for `releaseLoopAfter` after that; otherwise just the shown frame's tiles stay in memory.
     @ObservationIgnored private(set) var holdsLoop = false
@@ -367,6 +379,12 @@ final class RadarPlayback {
 
     private func notifyLoopHold() {
         for case let sink as RadarLayerView in sinks.allObjects { sink.loopHoldChanged() }
+    }
+
+    /// Play, pause, or a scrub changed whether the frame on screen should be the cheap loop picture
+    /// or the full still-frame picture.
+    private func notifyMotion() {
+        for case let sink as RadarLayerView in sinks.allObjects { sink.playbackMotionChanged() }
     }
 
     private func notifySinks() {

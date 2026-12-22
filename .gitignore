@@ -1,7 +1,9 @@
 .build/
 .build-shared/
+.build-qa/
 build/
 build-shared/
+build-qa/
 codesign0
 .swiftpm/
 *.xcodeproj/

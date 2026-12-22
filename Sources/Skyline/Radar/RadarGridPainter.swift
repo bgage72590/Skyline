@@ -24,22 +24,36 @@ struct RadarGridPicture: @unchecked Sendable {
     }
 }
 
-/// Which paint is still wanted. The map bumps it for every new paint; a queued paint that is no
-/// longer the latest returns without doing any work.
-final class RadarPaintTicket: @unchecked Sendable {
+/// Which queued paint of a frame is still the one to run. A new paint of that frame, or dropping the
+/// generation, makes the previous one report false before it starts.
+final class RadarPaintEpoch: @unchecked Sendable {
     private let lock = NSLock()
-    private var latest = 0
+    private var epoch = 0
+    private var live: [RadarFrameToken: Int] = [:]
 
-    func next() -> Int {
+    func begin(_ token: RadarFrameToken) -> Int {
         lock.lock(); defer { lock.unlock() }
-        latest += 1
-        return latest
+        epoch += 1
+        live[token] = epoch
+        return epoch
     }
 
-    func isCurrent(_ ticket: Int) -> Bool {
+    func isLive(_ token: RadarFrameToken, _ stamp: Int) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        return ticket == latest
+        return live[token] == stamp
     }
+
+    func invalidateAll() {
+        lock.lock(); defer { lock.unlock() }
+        live.removeAll()
+    }
+}
+
+/// One finished paint: the picture (nil when it was skipped or there was nothing to paint), and the
+/// MRMS snow and hail slot it was painted without when that mask was not ready.
+struct RadarGridPaint: Sendable {
+    var picture: RadarGridPicture?
+    var pendingPrecip: Date?
 }
 
 /// What a background paint needs from one frame, copied so the paint never touches the view.
@@ -48,24 +62,29 @@ struct RadarGridJob: Sendable {
     let field: MRMSField?
     let template: String
 
+    /// The MRMS snow and hail slot this frame colours from, if the toggle put one on it.
+    var precipSlot: Date? { URL(string: template).flatMap { RadarPrecipTag.slot(in: $0) } }
+
     var source: RadarPictureSource { sweep != nil ? .level2 : .mrms }
     var site: String { sweep?.site ?? "USCOMP" }
 
-    private static let queue = DispatchQueue(label: "skyline.radar.grid", qos: .userInitiated, attributes: .concurrent)
+    /// One paint at a time. The renderer already spreads its rows across every core; two paints at
+    /// once only fight for those cores.
+    private static let queue = DispatchQueue(label: "skyline.radar.grid", qos: .userInitiated)
 
-    /// Paints off the main thread and off Swift's cooperative pool (the renderer spreads its rows
-    /// over every core itself). Nil when `ticket` was superseded before the paint started, or when
-    /// the frame has nothing to paint.
-    func paint(_ request: RadarRenderRequest, ticket: Int, of tickets: RadarPaintTicket) async -> RadarGridPicture? {
-        let precip = await Self.precipField(template)
-        guard tickets.isCurrent(ticket) else { return nil }
+    /// Paints off the main thread and off Swift's cooperative pool. No picture when `wanted` is false
+    /// before the paint starts, or when the frame has nothing to paint.
+    func paint(_ request: RadarRenderRequest, wanted: @escaping @Sendable () -> Bool) async -> RadarGridPaint {
+        let precip = await precipField()
+        guard wanted() else { return RadarGridPaint(picture: nil, pendingPrecip: nil) }
         let job = self
-        return await withCheckedContinuation { done in
+        let picture: RadarGridPicture? = await withCheckedContinuation { done in
             Self.queue.async {
-                guard tickets.isCurrent(ticket) else { done.resume(returning: nil); return }
+                guard wanted() else { done.resume(returning: nil); return }
                 done.resume(returning: job.render(request, precip: precip).flatMap(RadarGridPicture.init))
             }
         }
+        return RadarGridPaint(picture: picture, pendingPrecip: precip == nil ? precipSlot : nil)
     }
 
     private func render(_ request: RadarRenderRequest, precip: PrecipFlagField?) -> RadarImage? {
@@ -74,10 +93,10 @@ struct RadarGridJob: Sendable {
         return nil
     }
 
-    /// The frame's snow and hail classes when that MRMS mask is cached; a miss starts its fetch and
-    /// paints rain colours until the next paint.
-    private static func precipField(_ template: String) async -> PrecipFlagField? {
-        guard let url = URL(string: template), let slot = RadarPrecipTag.slot(in: url) else { return nil }
+    /// The frame's snow and hail classes when that MRMS mask is cached. A miss starts its fetch and
+    /// paints rain colours; the caller keeps the slot and paints again once the mask arrives.
+    private func precipField() async -> PrecipFlagField? {
+        guard let slot = precipSlot else { return nil }
         let store = await MainActor.run { RadarImageCache.shared.precipStore }
         await store.demand(slot: slot)
         return await store.fieldIfReady(slot: slot)

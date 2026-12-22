@@ -28,6 +28,8 @@ struct RadarMapView: NSViewRepresentable {
     var spanDegrees: Double
     var opacity: Double
     var pinText: String?
+    /// Dark or light basemap. Both radar maps read the same stored choice.
+    var mapStyle: RadarMapStyle = .dark
     /// true: shows the playback's current frame (and prefetches every frame);
     /// false: pinned to the newest frame (only that frame is loaded).
     var followsPlayback: Bool
@@ -55,6 +57,9 @@ struct RadarMapView: NSViewRepresentable {
         SwiftUIUpdatePass.enter(); defer { SwiftUIUpdatePass.leave() }
         let container = RadarMapContainer(interactive: interactive)
         context.coordinator.container = container
+        // Before the first region is set: a style change restores the camera, and this map has no size
+        // yet, so restoring one afterwards could undo that region.
+        container.applyMapStyle(mapStyle)
         // The new map isn't in a window yet, and its delegate is attached only afterwards, so this first
         // region set fires no delegate callbacks inside the SwiftUI update.
         context.coordinator.recenter(on: center, span: spanDegrees)
@@ -93,7 +98,9 @@ struct RadarMapView: NSViewRepresentable {
                 DispatchQueue.main.async { [weak c] in c?.frame(rings) }
             }
         }
+        container.applyMapStyle(mapStyle)
         let radar = container.radar
+        radar.setMapStyle(mapStyle)
         radar.connect(playback: playback, follows: followsPlayback, reportsProgress: reportsProgress)
         radar.setSmoothing(smoothing)
         radar.setFrames(frames, maxZ: maxNativeZoom)
@@ -230,12 +237,11 @@ final class RadarMapContainer: NSView {
         super.init(frame: .zero)
         Self.live += 1
         Self.liveMaps += 1
-        // Muted dark base so roads don't compete with light rain. City and state names stay MapKit's,
-        // drawn above this overlay (`.aboveRoads`), including over heavy echoes.
-        map.appearance = NSAppearance(named: .darkAqua)
-        let config = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
-        config.pointOfInterestFilter = .excludingAll
-        map.preferredConfiguration = config
+        // City and state names stay MapKit's, drawn above this overlay (`.aboveRoads`), including over
+        // heavy echoes. `.muted` was the dim basemap: it desaturates and darkens the map so an overlay
+        // wins, and it still looked dim with the screen at full brightness. `.default` is the normal
+        // Apple map. The app forces darkAqua, so a light map sets this view's own appearance to aqua.
+        applyMapStyle(.dark)
         // Radar is meaningless at street level (NEXRAD's finest tiles are ~1 km) and MapKit's vector
         // data for dense street-level and continent-wide views is the app's biggest memory cost, so
         // keep the camera between "metro area" and "half a continent".
@@ -292,6 +298,25 @@ final class RadarMapContainer: NSView {
         map.removeFromSuperview()
         ownedMap = nil
         Self.liveMaps -= 1
+    }
+
+    /// Last basemap applied. Nil until the first `applyMapStyle`, which does not restore the camera.
+    private var appliedStyle: RadarMapStyle?
+
+    /// Standard (not muted) basemap in dark or light. Restores the camera when the style changes so
+    /// MapKit replacing `preferredConfiguration` does not jump the view.
+    func applyMapStyle(_ style: RadarMapStyle) {
+        guard appliedStyle != style else { return }
+        // Copy: MKMapCamera is a reference, and replacing the configuration can move the live one.
+        let saved = appliedStyle == nil ? nil : map.camera.copy() as? MKMapCamera
+        appliedStyle = style
+        rangeRings.applyMapStyle(style)
+        alertOverlay.applyMapStyle(style)
+        map.appearance = NSAppearance(named: style == .light ? .aqua : .darkAqua)
+        let config = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .default)
+        config.pointOfInterestFilter = .excludingAll
+        map.preferredConfiguration = config
+        if let saved { map.camera = saved }
     }
 
     private(set) var overscan: CGFloat = 0
@@ -371,16 +396,22 @@ final class AlertOverlayView: NSView {
     struct Shape: Equatable {
         let id: String
         let rings: [[Coordinate]]
-        let color: CGColor
+        private let severity: AlertSeverity
 
         init(alert: WeatherAlert) {
             id = alert.id
             rings = alert.polygons
-            color = switch alert.severity {
+            severity = alert.severity
+        }
+
+        /// Yellow and white disappear on the light map, so the outlines there are darker.
+        func color(on style: RadarMapStyle) -> CGColor {
+            let light = style == .light
+            return switch severity {
             case .extreme: NSColor.systemRed.cgColor
-            case .severe: NSColor.systemOrange.cgColor
-            case .moderate: NSColor.systemYellow.cgColor
-            case .minor, .unknown: NSColor.white.cgColor
+            case .severe: (light ? NSColor(srgbRed: 0.80, green: 0.36, blue: 0, alpha: 1) : .systemOrange).cgColor
+            case .moderate: (light ? NSColor(srgbRed: 0.56, green: 0.40, blue: 0, alpha: 1) : .systemYellow).cgColor
+            case .minor, .unknown: (light ? NSColor(srgbRed: 0.25, green: 0.25, blue: 0.28, alpha: 1) : .white).cgColor
             }
         }
         static func == (a: Shape, b: Shape) -> Bool { a.id == b.id && a.rings == b.rings }
@@ -394,6 +425,7 @@ final class AlertOverlayView: NSView {
     private var layers: [String: CAShapeLayer] = [:]
     private var paths: [String: CGPath] = [:]
     private var clickRecognizer: NSClickGestureRecognizer?
+    private var mapStyle = RadarMapStyle.dark
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -438,6 +470,21 @@ final class AlertOverlayView: NSView {
         return nil
     }
 
+    func applyMapStyle(_ style: RadarMapStyle) {
+        guard style != mapStyle else { return }
+        mapStyle = style
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for shape in shapes { layers[shape.id].map { paint(shape, on: $0) } }
+        CATransaction.commit()
+    }
+
+    private func paint(_ shape: Shape, on l: CAShapeLayer) {
+        let color = shape.color(on: mapStyle)
+        l.strokeColor = color
+        l.fillColor = color.copy(alpha: shape.id == focused ? 0.22 : 0.10)
+    }
+
     func setAlerts(_ new: [Shape], focused newFocus: String?) {
         let withOutlines = new.filter { !$0.rings.isEmpty }
         guard withOutlines != shapes || newFocus != focused else { return }
@@ -456,8 +503,7 @@ final class AlertOverlayView: NSView {
                 return l
             }()
             let isFocused = shape.id == focused
-            l.strokeColor = shape.color
-            l.fillColor = shape.color.copy(alpha: isFocused ? 0.22 : 0.10)
+            paint(shape, on: l)
             l.lineWidth = isFocused ? 3 : 1.6
             l.lineJoin = .round
             l.lineDashPattern = isFocused ? nil : [6, 3]
@@ -525,6 +571,17 @@ final class RangeRingsOverlay: NSView {
 
     private var screenScale: CGFloat {
         window?.screen?.backingScaleFactor ?? 2
+    }
+
+    /// White rings and labels vanish on the light map, so they are dark there.
+    func applyMapStyle(_ style: RadarMapStyle) {
+        let light = style == .light
+        let ink: NSColor = light ? .black : .white
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for ring in ringLayers { ring.strokeColor = ink.withAlphaComponent(light ? 0.5 : 0.35).cgColor }
+        for label in labels { label.foregroundColor = ink.withAlphaComponent(light ? 0.75 : 0.7).cgColor }
+        CATransaction.commit()
     }
 
     func setCenter(_ c: Coordinate) {
@@ -986,6 +1043,11 @@ final class RadarLayerView: NSView {
     private var proposedKeep: Set<TileKey> = []
     private var index = 0
     private var opacity: Float = Float(RadarOpacity.defaultValue)
+    /// Basemap the tiles and sweeps on screen were painted for.
+    private var mapStyle = RadarMapStyle.dark
+    /// One pass of `request` ignores the failure cache so a style change can repaint tiles that are
+    /// still inside a network back-off.
+    private var reloadingForMapStyle = false
     /// Level the slider has settled on. `shownSmoothing` is the level of the frame on screen; it lags
     /// while a new local or RainViewer generation is loading so raw pixels aren't blurred in the meantime.
     private var targetSmoothing = RadarSmoothing.defaultValue
@@ -1003,8 +1065,12 @@ final class RadarLayerView: NSView {
         wantsLayer = true
         layer?.masksToBounds = true
         retryObserver = NotificationCenter.default.addObserver(forName: RadarImageCache.retryNotification, object: nil,
-                                                               queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.retryMissingTiles() }
+                                                               queue: .main) { [weak self] note in
+            let slot = note.userInfo?[RadarImageCache.precipSlotKey] as? Date
+            MainActor.assumeIsolated {
+                if let slot { self?.precipMaskArrived(slot) }
+                self?.retryMissingTiles()
+            }
         }
     }
 
@@ -1057,9 +1123,22 @@ final class RadarLayerView: NSView {
         if let g = active, let i = shownFrame, g.hasGrid(i) { presentGrid(g, i) }
     }
 
-    /// Playback started/stopped needing the whole loop. The zoom is kept (playing never drops resolution).
+    /// Playback started/stopped needing the whole loop. The tile zoom is kept; only the bitmap size
+    /// changes while the loop is moving. Once the loop is let go (45 s after the last play or scrub, or
+    /// the window hides), only the picture on screen stays, like the tiles.
     func loopHoldChanged() {
+        if playback?.holdsLoop != true {
+            let shown = active.flatMap { g in shownFrame.map { paintToken(g, $0) } }
+            frameCache.trim(keeping: shown)
+        }
         updateTiles(allowZoomChange: false)
+    }
+
+    /// The MRMS snow and hail mask for `slot` arrived. Pictures painted without it are dropped, so the
+    /// frame on screen is painted again now (`retryMissingTiles`) and the others on their next pass.
+    private func precipMaskArrived(_ slot: Date) {
+        precipArrivals[slot, default: 0] += 1
+        frameCache.dropPending(precipSlot: slot)
     }
 
     // MARK: Playback connection
@@ -1109,6 +1188,47 @@ final class RadarLayerView: NSView {
         index = newIndex
         if let g = active { request(ringTiles(), in: g, frames: [shownIndex(g)]) }
         showTarget(animated: animated)
+    }
+
+    /// Repaint when the basemap changes. Level II / MRMS pictures carry the style on the render
+    /// request; IEM tiles are dropped and fetched again in the new ramp.
+    func setMapStyle(_ style: RadarMapStyle) {
+        guard style != mapStyle else { return }
+        mapStyle = style
+        // A paint for the other basemap is not wanted. Pictures already painted stay in the cache: a
+        // request only matches a picture painted for its own style, so switching back is instant.
+        paintEpoch.invalidateAll()
+        inFlight.removeAll()
+        var dropped = false
+        for g in [active, pending].compactMap({ $0 }) where dropRidgeTiles(in: g) {
+            dropped = true
+        }
+        if let g = active, let i = shownFrame, g.hasGrid(i) {
+            presentGrid(g, i)
+        }
+        if dropped {
+            reloadingForMapStyle = true
+            updateTiles(allowZoomChange: false, prune: false)
+            reloadingForMapStyle = false
+        }
+        renderers[0]?.setNeedsDisplay()
+    }
+
+    /// Clears IEM tiles (the ones painted with `RadarPalette`). RainViewer and HRRR keep their own colours.
+    private func dropRidgeTiles(in g: Generation) -> Bool {
+        var dropped = false
+        for i in g.tiles.indices {
+            guard g.frames[i].urlTemplate.contains("ridge::") else { continue }
+            let count = g.tiles[i].count
+            guard count > 0 || !g.missing[i].isEmpty || !g.requested[i].isEmpty || !g.provisional[i].isEmpty else { continue }
+            Self.liveTiles -= count
+            g.tiles[i] = [:]
+            g.requested[i] = []
+            g.missing[i] = []
+            g.provisional[i] = []
+            dropped = true
+        }
+        return dropped
     }
 
     /// Applied smoothing from playback. URL changes wait for the pending generation (the old frame stays).
@@ -1212,73 +1332,105 @@ final class RadarLayerView: NSView {
     }
 
     /// Paints a Level II sweep or MRMS field for the visible map off the main thread, then hard-cuts
-    /// to it inside the overlay. Nothing is added above the map. A picture painted ahead for this frame
-    /// and this view is used at once.
+    /// to it inside the overlay. Nothing is added above the map. A picture already painted for this
+    /// frame and this view is shown at once; the loop does not paint it again.
     private func presentGrid(_ g: Generation, _ i: Int) {
         guard g.hasGrid(i), let request = gridRequest(g, i) else { return }
         states[0].setHidden(false)
         fade.show(i, at: CACurrentMediaTime(), animated: false)
         shownFrame = i
         fade.finish()
-        let token = Self.token(g, i)
-        // The same frame for about the same view is already painting (a resize and the settle after it).
-        if let flying = gridInFlight, flying.token == token, flying.request.covers(request) { return }
-        if let ready = preparedGrid, ready.token == token, ready.request.covers(request) {
-            preparedGrid = nil
-            gridInFlight = nil
-            _ = paintTickets.next() // a paint still queued for another frame is not wanted now
-            show(ready.picture, request: ready.request, source: ready.source, token: token, generation: g, index: i)
+        let token = paintToken(g, i)
+        if let hit = frameCache.picture(token: token, covering: request) {
+            show(hit.picture, request: hit.request, source: pictureSource(g, i), token: Self.token(g, i),
+                 generation: g, index: i, cached: true)
             prepareNextGrid(after: i, in: g)
             return
         }
-        let ticket = paintTickets.next()
-        let tickets = paintTickets
-        gridInFlight = (token, request)
-        let job = gridJob(g, i)
-        Task { [weak self, weak g] in
-            let painted = await job.paint(request, ticket: ticket, of: tickets)
-            DispatchQueue.main.async { [weak self, weak g] in
-                guard let self, tickets.isCurrent(ticket) else { return }
-                self.gridInFlight = nil
-                guard let g, self.active === g, self.shownFrame == i else { return }
-                guard let painted else {
-                    SkylineLog.radarLevel2("radar level2 site=\(job.site) index=\(i) source=\(job.source == .mrms ? "mrms" : "level2") draw=failed")
-                    return
-                }
-                self.show(painted, request: request, source: job.source, token: token, generation: g, index: i)
-                self.prepareNextGrid(after: i, in: g)
-            }
-        }
+        // The same frame for about the same view is already painting (a resize and the settle after it,
+        // or the frame prepared ahead). Its completion shows it.
+        if let flying = inFlight[token], flying.covers(request) { return }
+        startPaint(g, i, request: request)
+    }
+
+    /// Play, pause, or the end of a scrub changed how many pixels the frame on screen should use.
+    func playbackMotionChanged() {
+        guard follows, let g = active, let i = shownFrame, g.hasGrid(i) else { return }
+        presentGrid(g, i)
     }
 
     private func show(_ picture: RadarGridPicture, request: RadarRenderRequest, source: RadarPictureSource,
-                      token: AnyHashable, generation g: Generation, index i: Int) {
+                      token: AnyHashable, generation g: Generation, index i: Int, cached: Bool) {
         let kind = source == .mrms ? "source=mrms draw=field" : "source=level2 draw=sweep"
-        SkylineLog.radarLevel2("radar level2 site=\(g.sweeps[i]?.site ?? "USCOMP") index=\(i) \(kind) px=\(picture.image.width)x\(picture.image.height) smooth=\(request.smooth)")
+        SkylineLog.radarLevel2("radar level2 site=\(g.sweeps[i]?.site ?? "USCOMP") index=\(i) \(kind) px=\(picture.image.width)x\(picture.image.height) smooth=\(request.smooth) cached=\(cached ? "hit" : "miss")")
         publish(source)
         states[0].setSweep(picture.image, rect: picture.rect, request: request, token: token)
         renderers[0]?.setNeedsDisplay()
     }
 
-    /// While the loop plays, paints the next frame for the same view in the background, so the step
-    /// to it is a swap rather than a paint. One frame ahead at most.
+    /// While the loop plays, paints the next uncached frame for the same view so the step to it is a
+    /// swap. One frame ahead; the cache keeps every frame of this view after the first pass.
     private func prepareNextGrid(after i: Int, in g: Generation) {
-        guard playback?.isPlaying == true, follows, g.frames.count > 1 else { return }
+        guard playback?.isRunning == true, follows, g.frames.count > 1 else { return }
         let next = (i + 1) % g.frames.count
         guard g.hasGrid(next), let request = gridRequest(g, next) else { return }
-        let token = Self.token(g, next)
-        if let ready = preparedGrid, ready.token == token, ready.request.covers(request) { return }
-        preparedGrid = nil
-        let ticket = prepareTickets.next()
-        let tickets = prepareTickets
-        let job = gridJob(g, next)
+        let token = paintToken(g, next)
+        if frameCache.picture(token: token, covering: request) != nil { return }
+        if let flying = inFlight[token], flying.covers(request) { return }
+        startPaint(g, next, request: request)
+    }
+
+    /// Starts one paint for `i`. A newer paint of the same frame, or a dropped generation, makes
+    /// `wanted` false so a queued paint does not run.
+    private func startPaint(_ g: Generation, _ i: Int, request: RadarRenderRequest) {
+        let token = paintToken(g, i)
+        let epoch = paintEpoch.begin(token)
+        inFlight[token] = request
+        let job = gridJob(g, i)
+        let arrivals = job.precipSlot.map { precipArrivals[$0, default: 0] } ?? 0
+        let site = job.site
+        let source = job.source
+        let epochs = paintEpoch
         Task { [weak self, weak g] in
-            let painted = await job.paint(request, ticket: ticket, of: tickets)
+            let painted = await job.paint(request) { epochs.isLive(token, epoch) }
             DispatchQueue.main.async { [weak self, weak g] in
-                guard let self, let g, let painted, tickets.isCurrent(ticket), self.active === g else { return }
-                self.preparedGrid = (token, request, painted, job.source)
+                guard let self, let g else { return }
+                self.finishPaint(painted, token: token, request: request, epoch: epoch, arrivals: arrivals,
+                                 generation: g, index: i, site: site, source: source)
             }
         }
+    }
+
+    private func finishPaint(_ paint: RadarGridPaint, token: RadarFrameToken, request: RadarRenderRequest,
+                             epoch: Int, arrivals: Int, generation g: Generation, index i: Int, site: String,
+                             source: RadarPictureSource) {
+        guard paintEpoch.isLive(token, epoch) else { return }
+        inFlight[token] = nil
+        guard let painted = paint.picture else {
+            if active === g, shownFrame == i {
+                SkylineLog.radarLevel2("radar level2 site=\(site) index=\(i) source=\(source == .mrms ? "mrms" : "level2") draw=failed")
+            }
+            return
+        }
+        // The snow and hail mask landed while this was painting without it. Show it for now, but paint
+        // the frame once more with the mask instead of keeping this picture.
+        let late = paint.pendingPrecip.map { precipArrivals[$0, default: 0] != arrivals } ?? false
+        let again = late && precipRepaints.insert(token).inserted
+        if !again {
+            frameCache.store(painted, token: token, request: request,
+                             bytes: painted.image.width * painted.image.height * 4, pendingPrecip: paint.pendingPrecip)
+        }
+        guard active === g, shownFrame == i else { return }
+        show(painted, request: request, source: source, token: Self.token(g, i), generation: g, index: i, cached: false)
+        if again { presentGrid(g, i) } else { prepareNextGrid(after: i, in: g) }
+    }
+
+    private func pictureSource(_ g: Generation, _ i: Int) -> RadarPictureSource {
+        g.sweeps.indices.contains(i) && g.sweeps[i] != nil ? .level2 : .mrms
+    }
+
+    private func paintToken(_ g: Generation, _ i: Int) -> RadarFrameToken {
+        RadarFrameToken(generation: g.level2ID, index: i)
     }
 
     /// Everything a background paint needs from frame `i`, copied so the paint never touches the view.
@@ -1298,11 +1450,16 @@ final class RadarLayerView: NSView {
         let dataMeters = g.sweeps[i]?.gateSpacingMeters
             ?? (g.mrms[i].map { $0.spec.delta * 111_000 * cos(centre.latitude * .pi / 180) } ?? 1_000)
         let scale = Double(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
+        // A moving loop paints at most one pixel per point and under the playback cap. Pausing or
+        // finishing a scrub paints the frame on screen at the still-frame scale. Play pressed while
+        // the loop is still loading is not moving yet: the frame waiting on screen stays sharp.
+        let moving = follows && (playback?.isRunning == true || playback?.isScrubbingRadar == true)
         let ppp = RadarRenderRequest.pixelsPerPoint(dataMeters: dataMeters, pointMeters: pointMeters,
-                                                    backingScale: scale, smooth: smooth)
+                                                    backingScale: scale, smooth: smooth, playing: moving)
+        let cap = moving ? RadarPaintBudget.playbackMaxPixels : RadarPaintBudget.restMaxPixels
         return RadarRenderRequest.padded(visibleX: visible.x, visibleY: visible.y, visibleWidth: visible.width,
                                          visibleHeight: visible.height, viewWidth: viewWidth, viewHeight: viewHeight,
-                                         pixelsPerPoint: ppp, smooth: smooth)
+                                         pixelsPerPoint: ppp, maxPixels: cap, smooth: smooth, mapStyle: mapStyle)
     }
 
     /// A pan that leaves the painted margin, or (once settled) a zoom that changes the resolution the
@@ -1312,7 +1469,7 @@ final class RadarLayerView: NSView {
         guard let g = active, let i = shownFrame, g.hasGrid(i), states[0].isSweep, let map else { return }
         if !settled {
             // One paint at a time while a gesture moves the map; the margin covers the rest of it.
-            guard gridInFlight == nil else { return }
+            guard inFlight[paintToken(g, i)] == nil else { return }
             let seen = visibleRect(map.visibleMapRect)
             if !states[0].sweepContains(MKMapRect(x: seen.x, y: seen.y, width: seen.width, height: seen.height)) {
                 presentGrid(g, i)
@@ -1356,14 +1513,16 @@ final class RadarLayerView: NSView {
         if shownFrame == i || (shownFrame == nil && shownIndex(g) == i) { presentGrid(g, i) }
     }
 
-    /// The latest paint for the frame on screen, and the latest paint ahead. A paint that is no longer
-    /// the latest is skipped before it starts, or dropped when it lands.
-    private let paintTickets = RadarPaintTicket()
-    private let prepareTickets = RadarPaintTicket()
-    /// The frame and view the on-screen paint is working on.
-    private var gridInFlight: (token: AnyHashable, request: RadarRenderRequest)?
-    /// The next frame painted ahead while playing: its token, the view it was painted for, the picture.
-    private var preparedGrid: (token: AnyHashable, request: RadarRenderRequest, picture: RadarGridPicture, source: RadarPictureSource)?
+    /// Painted frames for this view. A second pass over the loop reuses them.
+    private let frameCache = RadarFrameCache<RadarGridPicture>()
+    /// Bumped per frame so a replaced paint does not run, and cleared when the generation is dropped.
+    private let paintEpoch = RadarPaintEpoch()
+    /// Requests whose paint has been queued or is running.
+    private var inFlight: [RadarFrameToken: RadarRenderRequest] = [:]
+    /// Times each snow and hail mask has arrived, so a paint can tell one landed while it ran.
+    private var precipArrivals: [Date: Int] = [:]
+    /// Frames already painted again for a mask that landed mid-paint; once each per set of scans.
+    private var precipRepaints: Set<RadarFrameToken> = []
 
     private static func token(_ g: Generation, _ i: Int) -> AnyHashable { AnyHashable([ObjectIdentifier(g).hashValue, i]) }
 
@@ -1486,7 +1645,8 @@ final class RadarLayerView: NSView {
     /// at the new size.
     func sizeDidChange() {
         renderers[0]?.setNeedsDisplay()
-        preparedGrid = nil
+        paintEpoch.invalidateAll()
+        inFlight.removeAll()
         guard let g = active, let i = shownFrame, g.hasGrid(i) else { return }
         presentGrid(g, i)
     }
@@ -1562,14 +1722,15 @@ final class RadarLayerView: NSView {
     /// prepared frame with its ring is 40-80 MB. Memory only: the prepared frame is still ready in time.
     private var aheadLimit: Int { bounds.width * bounds.height > 2_000_000 ? 1 : 2 }
 
-    /// Also drops the grid painted ahead and forgets an in-flight paint: tokens name a generation by
-    /// its object identity, which a new generation can reuse.
+    /// Also drops painted frames and forgets an in-flight paint. The next generation has its own id.
     private func dropAhead() {
         ahead = [:]
         aheadOrder = []
-        preparedGrid = nil
-        gridInFlight = nil
-        _ = prepareTickets.next()
+        paintEpoch.invalidateAll()
+        inFlight.removeAll()
+        frameCache.removeAll()
+        precipArrivals.removeAll()
+        precipRepaints.removeAll()
     }
 
     private func applyAlphas() {
@@ -1694,24 +1855,29 @@ final class RadarLayerView: NSView {
             for key in keys where (g.tiles[i][key] == nil || g.provisional[i].contains(key))
                 && !g.missing[i].contains(key) && !g.requested[i].contains(key) {
                 guard let url = frame.url(z: key.z, x: key.x, y: key.y) else { continue }
+                // Only IEM reflectivity tiles are painted per basemap. RainViewer and HRRR tiles look
+                // the same on both, so a style change must neither cancel nor ignore their downloads.
+                let perStyle = frame.urlTemplate.contains("ridge::")
+                let style = perStyle ? mapStyle : .dark
                 // A provisional (unmasked) tile stays on screen until its back-off is over.
-                if g.tiles[i][key] != nil, RadarImageCache.shared.recentlyFailed(url) { continue }
-                if let image = RadarImageCache.shared.image(for: url) {
+                if g.tiles[i][key] != nil, RadarImageCache.shared.recentlyFailed(url), !reloadingForMapStyle { continue }
+                if let image = RadarImageCache.shared.image(for: url, style: style) {
                     addTile(image, key: key, frame: i, in: g)
-                } else if RadarImageCache.shared.recentlyFailed(url) {
-                    if let unmasked = RadarImageCache.shared.provisionalImage(for: url) {
+                } else if RadarImageCache.shared.recentlyFailed(url), !reloadingForMapStyle {
+                    if let unmasked = RadarImageCache.shared.provisionalImage(for: url, style: style) {
                         addTile(unmasked, key: key, frame: i, in: g, provisional: true)
                     } else { g.missing[i].insert(key) }
                 } else {
                     g.requested[i].insert(key)
-                    RadarImageCache.shared.load(url, wanted: { [weak self, weak g] in
-                        guard let self, let g, self.active === g || self.pending === g else { return false }
+                    RadarImageCache.shared.load(url, style: style, wanted: { [weak self, weak g] in
+                        guard let self, !perStyle || self.mapStyle == style, let g, self.active === g || self.pending === g else { return false }
                         let zoomOK = key.z == self.zoom || key.z == self.pendingZoom
                         return zoomOK && self.neededFrames(g).contains(i)
                     }, cancelled: { [weak g] in
                         g?.requested[i].remove(key)
                     }) { [weak self, weak g] image in
                         guard let self, let g else { return }
+                        guard !perStyle || self.mapStyle == style else { return }
                         g.requested[i].remove(key)
                         if let image {
                             self.addTile(image, key: key, frame: i, in: g, provisional: RadarImageCache.shared.isProvisional(url))

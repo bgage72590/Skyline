@@ -100,6 +100,8 @@ final class AskSkylineModel {
     var answer = ""
     var running = false
     var gate: ForecastAssistantGate.Presentation = .hidden
+    /// What was already asked about this city, so "what about Thursday?" has something to follow.
+    private var earlier: [String] = []
     private var generation = UUID()
     private var task: Task<Void, Never>?
 
@@ -127,13 +129,15 @@ final class AskSkylineModel {
         let snapshot = ForecastGroundingSnapshot(report: report, units: units, now: Date(), accuracy: accuracy)
         let preference = ForecastAssistantPreferenceStore.read(.standard)
         let providers = AskSkylineAvailabilityReader.providers()
+        let earlier = earlier
+        self.earlier = (earlier + [trimmed]).suffix(6)
         task = Task { @MainActor in
             let outcome = await ForecastAssistantSession.ask(
                 question: trimmed,
+                earlier: earlier,
                 snapshot: snapshot,
                 providers: providers,
-                preference: preference,
-                onSnapshot: { _ in }
+                preference: preference
             )
             guard token == self.generation else { return }
             self.running = false
