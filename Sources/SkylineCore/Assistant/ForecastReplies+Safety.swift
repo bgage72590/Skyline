@@ -137,7 +137,7 @@ extension ForecastReplies {
         let p = q.period ?? ahead
         if let alert = v.report.activeAlerts(at: v.now).first(where: { $0.event.lowercased().contains("flood") }) { return say(.yes, alertLine(alert), act) }
         guard let wet = spells(in: p).filter({ !$0.isFrozen }).max(by: { strength($0) < strength($1) }) else { return say(.unlikely, looks("dry", p), act) }
-        let isRisky = wet.rainMM >= 25 || wet.kind == .storms
+        let isRisky = wet.rainMM >= 25 || wet.kind == .storms || !wet.isSized
         return say(!isRisky ? .unlikely : wet.rainMM >= 50 ? .yes : .maybe, tell(wet, p), v.heaviest(shown(wet, p)).map { "The heaviest of it is \($0)" }, act)
     }
 

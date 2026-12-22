@@ -133,7 +133,7 @@ extension ForecastReplies {
         let dews = hours.compactMap(\.dewPoint), damp = hours.compactMap(\.humidity)
         let isNow = q.period == nil || q.period?.shape == .now || (dews.isEmpty && damp.isEmpty)
         guard let dew = isNow ? now.dewPoint : dews.max() else {
-            return now.humidity > 0 ? say(nil, "The humidity is \(Int(now.humidity.rounded()))% right now") : nil
+            return say(nil, now.humidity > 0 ? "The humidity is \(Int(now.humidity.rounded()))% right now" : "Humidity isn't in this forecast")
         }
         // "How hot and humid?" is two questions.
         let heat: String? = !q.has(#"\b(hot|warm|heat|temp\w*|cold)\b"#) ? nil : isNow ? rightNow : hours.map(\.temperature).max().flatMap { high in

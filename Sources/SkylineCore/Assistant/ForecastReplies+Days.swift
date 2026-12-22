@@ -220,6 +220,8 @@ extension ForecastReplies {
         guard days.count > 1 else { return nil }
         func top(_ score: (DailyForecast) -> Double) -> DailyForecast { days.max { score($0) < score($1) } ?? days[0] }
         func named(_ day: DailyForecast) -> String { v.day(day.date).prefix(1).uppercased() + v.day(day.date).dropFirst() }
+        // For a day card without a chance.
+        func topSpell(_ day: DailyForecast) -> Double { Double(spells(in: AskQuestion.day(v.offset(day.date), v)).map(\.chance).max() ?? 0) }
         // With a plan in the question, the rest of that day matters too.
         let isPlan = q.has(#"\bdays? (\w+ )?(to|for)\b"#)
         func rest(_ day: DailyForecast) -> String? { isPlan ? dayLine(AskQuestion.day(v.offset(day.date), v)) : nil }
@@ -238,7 +240,7 @@ extension ForecastReplies {
             let day = top { -gust($0) }
             return say(nil, "\(named(day)), with \(v.wind(day.date, day.date.addingTimeInterval(86_400)).map(v.windWords) ?? "the lightest wind")", rest(day))
         case "driest":
-            let chances = days.map { $0.precipitationProbability ?? 0 }, low = chances.min() ?? 0
+            let chances = days.map { $0.precipitationProbability ?? topSpell($0) }, low = chances.min() ?? 0
             let dry = zip(days, chances).filter { $0.1 <= low + 3 }.map(\.0)
             if dry.count == days.count { return say(nil, low < Double(HourlyDisplay.popCutoff) ? "Every day looks dry" : "They all look about the same, with \(v.percent(Int(low.rounded()))) chance of rain") }
             let chance = low < Double(HourlyDisplay.popCutoff) ? "with no rain in the forecast" : "with only \(v.percent(Int(low.rounded()))) chance of rain"
@@ -247,7 +249,10 @@ extension ForecastReplies {
             let day = top { v.wind($0.date, $0.date.addingTimeInterval(86_400))?.gust ?? 0 }
             return say(nil, "\(named(day)), with \(v.wind(day.date, day.date.addingTimeInterval(86_400)).map(v.windWords) ?? "the strongest wind")")
         case "wettest", "rainiest":
-            let day = top { ($0.precipitationSum ?? 0) + ($0.precipitationProbability ?? 0) / 100 }
+            let day = top { day in
+                let hours = day.precipitationSum == nil ? spells(in: AskQuestion.day(v.offset(day.date), v)) : []
+                return (day.precipitationSum ?? hours.map(\.rainMM).reduce(0, +)) + (day.precipitationProbability ?? topSpell(day)) / 100
+            }
             return say(nil, named(day), dayLine(AskQuestion.day(v.offset(day.date), v)))
         case "least humid", "most humid":
             func dew(_ day: DailyForecast) -> Double? { v.hours(day.date, day.date.addingTimeInterval(86_400)).compactMap(\.dewPoint).max() }
@@ -256,7 +261,8 @@ extension ForecastReplies {
             let comfort = MenuSummary.comfort(dewPointC: pick.dew).map { ", which feels \($0.lowercased())" } ?? ""
             return say(nil, "\(named(pick.day)), with a dew point \(word == "least humid" ? "no higher than" : "up to") \(v.temp(pick.dew))\(comfort)", rest(pick.day))
         case "snowiest":
-            let day = top { $0.snowfallSum ?? 0 }
+            // The chance breaks a tie, and is all there is when the forecast has no amounts.
+            let day = top { day in (day.snowfallSum ?? 0) + Double(spells(in: AskQuestion.day(v.offset(day.date), v)).filter(\.isFrozen).map(\.chance).max() ?? 0) / 1000 }
             return say(nil, spells(in: p).contains(where: \.isFrozen) ? named(day) : "There's no snow in the forecast \(p.isNamed ? p.phrase : horizon)", spells(in: p).first(where: \.isFrozen).map { tell($0) })
         default:
             let isBad = word == "worst"
@@ -393,7 +399,7 @@ extension ForecastReplies {
         if q.has(#"\b(feels? like|real ?feel)\b"#), !q.isYesNo, let low = feels.min(), let high = feels.max() {
             return say(nil, "It feels like \(v.temps(low, high)) \(p.phrase)", "The actual temperature is \(v.temps(s.hours.map(\.temperature).min() ?? low, s.hours.map(\.temperature).max() ?? high))")
         }
-        if p.isNight, !wantsHigh || wantsLow { return say(judge(feels.min() ?? low, true, false, isNight: true), nightLow(p)) }
+        if p.isNight, !wantsHigh || wantsLow { return say(judge(feels.min() ?? low, true, false, isNight: true), nightLow(p) ?? "The low is \(v.temp(low))") }
         if p.shape == .days {
             let days = v.dailies(p.start, p.end)
             guard let warm = days.max(by: { $0.high < $1.high }), let cold = days.min(by: { $0.low < $1.low }) else { return nil }

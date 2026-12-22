@@ -93,6 +93,7 @@ extension ForecastReplies {
         let fallen = p.start <= v.now ? max(0, (days.first?.precipitationSum ?? 0) - left) : 0
         let ahead = rain.map(\.rainMM).reduce(0, +)
         let total = p.shape == .day && p.start > v.now ? max(ahead, days.first?.precipitationSum ?? 0) : ahead + (fallen >= 1 ? fallen : 0)
+        if let first = rain.first(where: { $0.isLikely }) ?? rain.first, !first.isSized { return say(first.isLikely ? .no : .maybe, v.says(shown(first, p), chance: first.chance), first.isLikely ? nil : "If it misses you, water") }
         if let first = rain.first(where: { $0.isLikely }) ?? rain.first, total >= 4 {
             return say(first.isLikely ? .no : .maybe, v.says(shown(first, p), chance: first.chance), "The total is about \(v.rain(total))\(first.isLikely ? "" : " if it falls")")
         }
@@ -184,7 +185,7 @@ extension ForecastReplies {
         if gust >= 93 { return say(.maybe, "Gusts reach \(v.speed(gust))\(when), strong enough to bring down trees and lines", note) }
         if gust >= 72 { return say(.maybe, "Gusts reach \(v.speed(gust))\(when), which can bring down branches and lines", note) }
         if let storms = spells(in: p).first(where: { $0.kind == .storms && $0.isLikely }) { return say(.maybe, v.says(whole(storms), chance: storms.chance), note) }
-        return warns(.unlikely, "The strongest gusts are \(v.speed(gust))\(when), and that rarely \(isTree ? "brings anything down" : "causes outages")")
+        return warns(.unlikely, "The strongest gusts are \(v.speed(gust))\(when), and that rarely \(isTree ? "brings anything down" : "causes outages")", v.hasGusts ? nil : "This forecast doesn't include gusts, which can be much stronger")
     }
 
     private func flooding() -> Reply? {
@@ -194,6 +195,9 @@ extension ForecastReplies {
         // "Is the road flooded?" is about now.
         if q.period == nil || q.period?.shape == .now, q.has(#"^ (is|are) (the |my |our )?(\w+ )?(roads?|streets?|highway|basement|bridge|\w+ expressway|\w+ parkway) flooded\b"#) {
             return say(nil, "I can't see roads, only the weather", v.report.current.condition.isPrecipitation ? rightNow : "It's dry right now", spells(in: ahead).first.map { tell($0) })
+        }
+        if let wet = spells(in: p).filter({ !$0.isFrozen && !$0.isSized }).max(by: { strength($0) < strength($1) }) {
+            return warns(.maybe, tell(wet, p), v.heaviest(shown(wet, p)).map { "It's heaviest \($0)" }, v.toldAmount(wet) ?? "This forecast doesn't say how much, so watch for flood alerts")
         }
         guard let wet = spells(in: p).filter({ !$0.isFrozen }).max(by: { $0.rainMM < $1.rainMM }), wet.rainMM >= 12 else {
             return warns(.no, "There isn't enough rain to flood \(q.period?.phrase ?? horizon)", spells(in: p).first.map { tell($0, p) })
@@ -247,13 +251,15 @@ extension ForecastReplies {
         // Cans that go out at night have to stand until the morning pickup.
         if p.isNight, q.has(#"\b(trash|garbage|recycling|bins?|cans?|curb)\b"#) { p.end = max(p.end, v.time(day: v.offset(p.start) + 1, hour: 10)) }
         guard let wind = v.wind(p.start, p.end) else { return nil }
+        // A steady 22 mph wind has gusts strong enough to matter, whether or not the forecast gives them.
+        let strength = v.hasGusts ? 56.0 : 35
         let calm = wind.gust < 32 ? "The wind stays light" : "The wind shouldn't be strong enough to blow things around"
         if isPuttingOut {
             let wet = spells(in: p).first.map { v.says(shown($0, p), chance: $0.chance) }
-            if wind.gust >= 56 { return say(.no, "Gusts reach \(v.speed(wind.gust))\(wind.gustAt.map { " around \(v.at($0))" } ?? ""), enough to blow things around", wet) }
+            if wind.gust >= strength { return say(.no, "Gusts reach \(v.speed(wind.gust))\(wind.gustAt.map { " around \(v.at($0))" } ?? ""), enough to blow things around", wet) }
             return say(.yes, "\(calm) \(p.phrase), \(lightly(wind))", wet)
         }
-        guard wind.gust >= 56, let strong = v.gusty(p.start, p.end, over: 56) else {
+        guard wind.gust >= strength, let strong = v.gusty(p.start, p.end, over: strength) else {
             return warns(.no, "\(calm) \(q.period?.phrase ?? horizon), \(lightly(wind))", spells(in: p).first.map { v.says(whole($0), chance: $0.chance) })
         }
         let when = strong.0 == strong.1 ? "around \(v.at(strong.0))" : "from \(v.range(strong.0, strong.1))"

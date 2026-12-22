@@ -517,7 +517,20 @@ extension ForecastReplies {
         if count(.wet) > 0, main == .wet || isStormy, let wet { return isStormy ? tell(wet, p) : v.says(shown(wet, p), chance: wet.chance) }
         // Wind and rain are both reasons.
         if main == .wind, count(.wet) > 0, let wet, let wind = v.wind(p.start, p.end) { return "\(v.says(shown(wet, p), chance: wet.chance)), and gusts reach \(v.speed(wind.gust))" }
-        if main == .cold, count(.cold) > 0 { return "It only reaches \(v.temp(light.map(\.temperature).max() ?? 0)) \(p.phrase)" + (need(a).map { ", and \($0)" } ?? "") }
+        if main == .cold, count(.cold) > 0 {
+            let high = light.map(\.temperature).max() ?? 0
+            if f(high) < a.floor { return "It only reaches \(v.temp(high)) \(p.phrase)" + (need(a).map { ", and \($0)" } ?? "") }
+            // A night out lasts through its coldest hour.
+            if a.name == "camping", let low = light.min(by: { $0.temperature < $1.temperature }) { return "It gets down to \(v.temp(low.temperature)) around \(v.at(low.time))" + (need(a).map { ", and \($0)" } ?? "") }
+            // It does get warm enough, so something else spoils those hours.
+            if let close = tooSoonWet(a, light) { return close }
+            let warm = light.filter { f($0.temperature) >= a.floor }, fine = warm.filter { stop(a, $0) == nil }
+            if let hour = warm.first?.time, warm.allSatisfy(ForecastVoice.isWet), let wet = spells(in: p).first(where: { $0.start <= hour && $0.end >= hour }) {
+                return "\(v.says(shown(wet, p), chance: wet.chance)), and it's too cold the rest of the time"
+            }
+            if let from = fine.first?.time, let to = fine.last?.time, v.offset(from) == v.offset(to) { return "It only works \(from == to ? "around \(v.at(from))" : "from \(v.range(from, to))"), and that's too short\(a.forIt)" }
+            return "No stretch is dry, calm, and above \(mark(a.floor)) for long enough"
+        }
         if main == .wind, count(.wind) > 0, let wind = v.wind(p.start, p.end) { return "Gusts reach \(v.speed(wind.gust))\(wind.gustAt.map { " around \(v.at($0))" } ?? "")" }
         if main == .cloudy, count(.cloudy) > 0 { return "It's \(v.sky(light)) \(p.phrase)" }
         if main == .hot, count(.hot) > 0 { return "It feels like \(v.temp(light.map { $0.apparentTemperature ?? $0.temperature }.max() ?? 0)) at its hottest" }
@@ -578,18 +591,29 @@ extension ForecastReplies {
         return say(nil, "\(choice): \(conditions(pick))", caution(a, pick), around(a, pick, p), airNote(a, pick), alertNote(after: pick[0].time), snowNote(a))
     }
 
+    /// The hours that would work if rain didn't follow them too soon.
+    private func tooSoonWet(_ a: Activity, _ hours: [HourlyForecast]) -> String? {
+        guard a.dryAfter > 0, let close = windows(a, hours, needsDryAfter: false).first(where: { $0.count >= a.length }).map({ best(a, $0) }), let to = close.last?.time,
+              let wet = v.spells(to, to.addingTimeInterval(Double(a.dryAfter + 24) * 3600)).first(where: { $0.chance >= 50 }) else { return nil }
+        return "\(span(close)) comes closest: \(conditions(close)). But \(v.says(whole(wet), chance: wet.chance).lowercasedFirst), and it should stay dry for about \(a.dryAfter) hours afterward"
+    }
+
     /// Why no time works: the closest one and what is wrong with it.
     private func nearMiss(_ a: Activity, _ p: AskPeriod) -> String {
         let hours = open(a, p)
-        if a.dryAfter > 0, let close = windows(a, hours, needsDryAfter: false).first(where: { $0.count >= a.length }).map({ best(a, $0) }), let to = close.last?.time,
-           let wet = v.spells(to, to.addingTimeInterval(Double(a.dryAfter + 24) * 3600)).first(where: { $0.chance >= 50 }) {
-            return "\(span(close)) comes closest: \(conditions(close)). But \(v.says(whole(wet), chance: wet.chance).lowercasedFirst), and it should stay dry for about \(a.dryAfter) hours afterward"
-        }
+        if let close = tooSoonWet(a, hours) { return close }
         let dry = hours.filter { !ForecastVoice.isWet($0) && (!a.needsDaylight || $0.isDay) }
         if let warmest = dry.max(by: { $0.temperature < $1.temperature }), f(warmest.temperature) < a.floor {
             return "The warmest it gets while it's dry is \(v.temp(warmest.temperature)), around \(v.at(warmest.time))" + (need(a).map { ", and \($0)" } ?? "")
         }
         return why(a, p, hours)
+    }
+
+    /// Going by the day card alone. Nil when the day doesn't work.
+    private func misfit(_ a: Activity, _ day: DailyForecast) -> Double? {
+        let chance = day.precipitationProbability ?? 0, gust = (day.windGustMax ?? day.windSpeedMax ?? 0) / 1.609
+        guard chance < 50, f(day.high) >= a.floor, gust <= a.gust + 5 else { return nil }
+        return abs(f(day.high) - a.ideal) * 0.5 + max(0, gust - 15) * 0.4 + chance * 0.15
     }
 
     private func bestDay(_ a: Activity) -> Reply {
@@ -608,9 +632,8 @@ extension ForecastReplies {
                 let blocked = hours.filter { [.wet, .wind].contains(stop(a, $0)) && ($0.isDay || !a.needsDaylight) }.count
                 ranked.append(Option(day: day, run: run, cost: misfit(a, run) + Double(blocked) * 1.5))
             } else {
-                let chance = day.precipitationProbability ?? 0, gust = (day.windGustMax ?? day.windSpeedMax ?? 0) / 1.609
-                guard chance < 50, f(day.high) >= a.floor, gust <= a.gust + 5 else { continue }
-                ranked.append(Option(day: day, run: [], cost: abs(f(day.high) - a.ideal) * 0.5 + max(0, gust - 15) * 0.4 + chance * 0.15))
+                guard let cost = misfit(a, day) else { continue }
+                ranked.append(Option(day: day, run: [], cost: cost))
             }
         }
         ranked.sort { $0.cost < $1.cost }
@@ -641,6 +664,10 @@ extension ForecastReplies {
         func period(_ offset: Int) -> AskPeriod { part(offset).map { AskQuestion.part($0, offset, v) } ?? AskQuestion.day(offset, v) }
         let options = offsets.prefix(2).map { offset -> Option in
             let hours = open(a, period(offset))
+            if hours.isEmpty, let card = v.dailies(v.start(ofDay: offset), v.start(ofDay: offset + 1)).first {
+                let cost = misfit(a, card)
+                return Option(offset: offset, run: [], works: cost != nil, cost: cost ?? 60)
+            }
             let run = windows(a, hours).filter { $0.count >= a.length }.map { best(a, $0) }.min { misfit(a, $0) < misfit(a, $1) }
             let blocked = Double(hours.filter { [.wet, .wind].contains(stop(a, $0)) && ($0.isDay || !a.needsDaylight) }.count)
             if let run { return Option(offset: offset, run: run, works: true, cost: misfit(a, run) + blocked) }
@@ -673,6 +700,7 @@ extension ForecastReplies {
     private func sledding() -> Reply {
         let p = q.period ?? ahead
         let snow = v.spells(v.now, p.end).filter { $0.kind == .snow && $0.isLikely }.max { $0.snowCM < $1.snowCM }
+        if let snow, !snow.isSized { return say(.maybe, v.says(whole(snow), chance: snow.chance), unsized(snow)) }
         guard let snow, let amount = v.amount(snow) else { return say(.no, "No snow shows up \(q.period?.phrase ?? horizon)", "I can't see how much is already on the ground") }
         return say(snow.snowCM >= 4.5 ? .yes : .unlikely, "\(amount) is expected \(v.when(whole(snow)))", snow.snowCM >= 4.5 ? nil : "\(q.has(#"\bsnow(man|ball|balls| fort)\b"#) ? "You'd want" : "Sledding takes") at least \(v.units.precipitation == .inches ? "2 inches" : "5 cm")")
     }
@@ -816,8 +844,8 @@ extension ForecastReplies {
         let hours = v.hours(p.start, p.end)
         // Boots are for snow, or for a soaking.
         if item.name == "boots" {
-            let wet = spells(in: p).first { $0.isFrozen } ?? spells(in: p).first { $0.isLikely && $0.rainMM >= 6 }
-            if let wet { return say(wet.isLikely ? .yes : .maybe, v.says(shown(wet, p), chance: wet.chance), v.amount(shown(wet, p)).map { "Expect \($0)" }) }
+            let wet = spells(in: p).first { $0.isFrozen } ?? spells(in: p).first { $0.isLikely && ($0.rainMM >= 6 || !$0.isSized) }
+            if let wet { return say(wet.isLikely && (wet.isFrozen || wet.isSized) ? .yes : .maybe, v.says(shown(wet, p), chance: wet.chance), v.amount(shown(wet, p)).map { "Expect \($0)" }) }
         }
         // "Can I go in just a hoodie?", "can I go without a coat?"
         if q.isYesNo, item.enough > 0, let coldest = hours.map(feels).min().map(f) {
@@ -909,7 +937,7 @@ extension ForecastReplies {
             let note = "I can't see closings, so check with the school"
             let isOpen = q.has(#"\bopen\b"#)
             if let snow = spells(in: p).filter(\.isFrozen).max(by: { strength($0) < strength($1) }) {
-                return say(isOpen ? nil : snow.kind == .ice || snow.snowCM >= 5 ? .maybe : .unlikely, tell(snow, p), note)
+                return say(isOpen ? nil : snow.kind == .ice || snow.snowCM >= 5 || !snow.isSized ? .maybe : .unlikely, tell(snow, p), note)
             }
             let dry = q.has(#"\bsnow day\b"#) ? "There's no snow in the forecast \(q.period?.phrase ?? horizon)" : nil
             guard let trouble else { return say(isOpen ? nil : .unlikely, dry ?? "Nothing in the weather should cause one: \(calm(p))", note) }

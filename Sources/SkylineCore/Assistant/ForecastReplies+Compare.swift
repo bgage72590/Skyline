@@ -103,7 +103,7 @@ extension ForecastReplies {
             return (v.units.speed(wind.gust).rounded(), v.speed(wind.gust))
         case .rain:
             guard !isNow, let wet = spells(in: p).max(by: { strength($0) < strength($1) }) else { return (0, "dry") }
-            return (max(1, wet.rainMM + wet.snowCM), "\(wet.noun) (\(wet.chance)%)\(v.amount(shown(wet, p)).map { ", \($0)" } ?? "")")
+            return (wet.isSized ? max(1, wet.rainMM + wet.snowCM) : max(1, Double(wet.chance) / 10), "\(wet.noun) (\(wet.chance)%)\(v.amount(shown(wet, p)).map { ", \($0)" } ?? "")")
         }
     }
 

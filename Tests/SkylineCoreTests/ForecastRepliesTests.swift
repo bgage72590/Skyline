@@ -192,6 +192,42 @@ struct ForecastRepliesTests {
     ])
     func theLastMileInJuly(_ ask: Ask) { check(ask, Self.july) }
 
+    /// With Open-Meteo down, a US city gets the National Weather Service alone: no gusts, and no amounts outside its text.
+    /// A number that's missing is not a zero.
+    @Test(arguments: [
+        Ask("how much rain are we getting", "The daytime forecast for Thursday says “New rainfall amounts between 1 and 2 inches possible”.", ["2 PM Thursday"], not: ["Hardly"]),
+        Ask("how much snow on friday", "This forecast doesn't say how much.", ["5 to 10 AM Friday", "75%"], not: ["dusting"]),
+        Ask("will my basement flood", "Possibly.", ["5 to 11 AM Thursday", "1 and 2 inches"], not: ["isn't enough"]),
+        Ask("should i water the plants", "No.", ["4 PM tomorrow"]),
+        Ask("will the snow stick", "Possibly.", ["cold enough to stick"], not: ["trace"]),
+        Ask("is there a storm coming", "Yes.", ["5 to 11 AM Thursday"]),
+        Ask("how strong will the gusts be thursday", "This forecast doesn't include gusts.", ["The wind reaches 26 mph"]),
+        Ask("could we lose power this week", "Probably not.", ["doesn't include gusts"], not: ["strongest gusts"]),
+        Ask("is it humid tomorrow", "No.", ["dew point"], not: ["right now"]),
+    ])
+    func weatherServiceAlone(_ ask: Ask) { check(ask, Self.weatherService) }
+
+    /// Elsewhere it gets MET Norway: rain for two and a half days with no chances, and only temperatures after that.
+    @Test(arguments: [
+        Ask("Will it rain tomorrow?", "Yes.", ["4 PM tomorrow"], not: ["%"]),
+        Ask("is there a storm coming", "Yes.", ["1.56 inches"]),
+        Ask("how many dry days this week", "One: today.", ["doesn't cover rain or snow after Thursday"]),
+        Ask("what's the driest day this week", "Today", ["after Thursday"]),
+        Ask("will it rain saturday", "I can't say", ["after Thursday", "33°F"], not: ["dry"]),
+        Ask("best day for a hike this week", "Tomorrow", ["after Thursday"], not: ["Saturday", "Sunday"]),
+        Ask("how hot will it be saturday", "Saturday's high is 33°F", [], not: ["rain"]),
+        Ask("is it muggy out", "Humidity isn't in this forecast.", []),
+    ])
+    func metNorwayAlone(_ ask: Ask) { check(ask, Self.metNorway) }
+
+    /// The reason a plan fails is the one that rules it out. Tomorrow is warm enough to paint, but not dry for long enough.
+    @Test(arguments: [
+        Ask("is tomorrow a good day to paint the deck", "No.", ["11 AM to 3 PM", "4 PM tomorrow", "12 hours"], not: ["only reaches"]),
+        Ask("can i paint the fence friday", "No.", ["only reaches 37°F"]),
+        Ask("is it good camping weather this weekend", "No.", ["down to 19°F"]),
+    ])
+    func givesTheRealReason(_ ask: Ask) { check(ask, Self.december) }
+
     /// The 15-minute forecast says when rain starts, but one wet reading an hour off isn't rain now.
     @Test func quarterHoursSayWhenItStarts() {
         var soon = Self.july
@@ -363,4 +399,38 @@ struct ForecastRepliesTests {
                                       instruction: nil, effective: now.addingTimeInterval(-3600), expires: date(7, 15, 20), ends: date(7, 15, 20), senderName: nil)]
         return ForecastGroundingSnapshot(report: report, units: .imperial, now: now, accuracy: nil)
     }()
+
+    /// The December week as the National Weather Service alone would have it, through the app's own code for that.
+    private static let weatherService: ForecastGroundingSnapshot = {
+        let words = [0: "Sunny", 1: "Mostly Sunny", 2: "Partly Cloudy", 61: "Light Rain", 63: "Rain", 65: "Heavy Rain", 73: "Snow"]
+        let hours = december.report.hourly.map { hour in
+            NWSPeriod(name: "", startTime: hour.time, endTime: hour.time.addingTimeInterval(3600), isDaytime: hour.isDay, temperatureC: hour.temperature,
+                      probabilityOfPrecipitation: hour.precipitationProbability, relativeHumidity: hour.humidity, windSpeedKmh: hour.windSpeed, windDirection: hour.windDirection,
+                      shortForecast: words[hour.weatherCode] ?? "Cloudy", detailedForecast: "")
+        }
+        let days = december.report.daily.map { day in
+            NWSPeriod(name: "", startTime: day.date.addingTimeInterval(6 * 3600), endTime: day.date.addingTimeInterval(18 * 3600), isDaytime: true, temperatureC: day.high,
+                      probabilityOfPrecipitation: day.precipitationProbability, relativeHumidity: nil, windSpeedKmh: nil, windDirection: nil, shortForecast: words[day.weatherCode] ?? "Cloudy",
+                      detailedForecast: day.date == date(12, 24, 0) ? "Rain, mainly before 2pm. High near 61. New rainfall amounts between 1 and 2 inches possible." : "")
+        }
+        let parts = NWSOnlyForecast.build(periods: days, hourlyPeriods: hours, coordinate: place.coordinate, timeZone: tz, now: december.now)!
+        return backup(parts.current, parts.hourly, parts.daily)
+    }()
+
+    /// The same week from MET Norway: hourly for 60 hours, then every six hours with no rain or sky.
+    private static let metNorway: ForecastGroundingSnapshot = {
+        let symbols = [0: "clearsky_day", 61: "lightrain", 63: "rain", 65: "heavyrain", 73: "snow"]
+        let ahead = december.report.hourly.filter { $0.time > december.now.addingTimeInterval(-3600) }
+        let hours = ahead.enumerated().filter { $0.offset < 60 || $0.offset % 6 == 0 }.map { i, hour in
+            MetNorwayDisplay.Hour(time: hour.time, temperatureC: hour.temperature, windKmh: hour.windSpeed, precipMM: i < 60 ? hour.precipitation : nil,
+                                  symbolCode: i < 60 ? symbols[hour.weatherCode] ?? "cloudy" : nil)
+        }
+        let parts = MetNorwayDisplay.build(hours: hours, coordinate: place.coordinate, timeZone: tz, now: december.now)!
+        return backup(parts.current, parts.hourly, parts.daily)
+    }()
+
+    private static func backup(_ current: CurrentConditions, _ hourly: [HourlyForecast], _ daily: [DailyForecast]) -> ForecastGroundingSnapshot {
+        let report = WeatherReport(location: place, fetchedAt: december.now, timeZoneIdentifier: tz.identifier, current: current, hourly: hourly, daily: daily, minutely: [], isOfflineFallback: false)
+        return ForecastGroundingSnapshot(report: report, units: .imperial, now: december.now, accuracy: nil)
+    }
 }

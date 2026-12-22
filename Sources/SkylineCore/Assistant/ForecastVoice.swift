@@ -19,6 +19,9 @@ struct WetSpell: Equatable, Sendable {
     var isWholeDay = false
     /// Already falling when the day asked about begins, so only its end is news.
     var isOngoing = false
+    /// False when the forecast leaves out how much, as the National Weather Service's hourly one does. The zeros above
+    /// then mean "not said", never "hardly any".
+    var isSized = true
 
     var isFrozen: Bool { kind == .snow || kind == .mix || kind == .ice }
     /// A person would call it off, or at least pack for it.
@@ -54,6 +57,13 @@ struct ForecastVoice: Sendable {
     let calendar: Calendar
     /// What the 15-minute forecast says is coming. Nil without one.
     let soon: Soon?
+    /// The sources Skyline falls back on leave things out: neither has gusts, and MET Norway has no chances.
+    let hasGusts: Bool
+    let hasChances: Bool
+    /// When the forecast stops covering rain and snow, if its temperatures go on after that. MET Norway's do.
+    let rainEnds: Date?
+    /// Days with a day card and no hours.
+    private let bareDays: [DailyForecast]
     /// Days to call by another name, by days after today: "Christmas Day" for a question about Christmas.
     var names: [Int: String] = [:]
 
@@ -62,7 +72,26 @@ struct ForecastVoice: Sendable {
         calendar = ForecastGrounding.calendar(snapshot.report.timeZone)
         soon = Self.soon(snapshot.report, snapshot.now)
         var report = snapshot.report
+        hasGusts = report.hourly.contains { $0.windGust != nil } || report.daily.contains { $0.windGustMax != nil }
+        hasChances = report.hourly.contains { $0.precipitationProbability != nil } || report.daily.contains { $0.precipitationProbability != nil }
         report.hourly = Self.settled(snapshot.report, soon, snapshot.now)
+        var rainEnds: Date?
+        if !hasChances {
+            // Rain with no chance beside it is still a forecast of rain.
+            let covered = report.hourly.indices.filter { report.hourly[$0].precipitation != nil || report.hourly[$0].condition.isPrecipitation }
+            for i in covered { report.hourly[i].precipitationProbability = Self.isWet(report.hourly[i]) ? 100 : 0 }
+            let last = covered.last.map { report.hourly[$0].time } ?? snapshot.now
+            if let end = report.hourly.last?.time, end > last.addingTimeInterval(6 * 3600) { rainEnds = last }
+        }
+        self.rainEnds = rainEnds
+        // The National Weather Service's hours have the humidity and no dew point. One gives the other.
+        for i in report.hourly.indices where report.hourly[i].dewPoint == nil { report.hourly[i].dewPoint = Self.dewPoint(report.hourly[i].temperature, report.hourly[i].humidity) }
+        if report.current.dewPoint == nil { report.current.dewPoint = Self.dewPoint(report.current.temperature, report.current.humidity) }
+        let days = self.calendar
+        bareDays = report.daily.filter { day in
+            guard day.date > snapshot.now, let next = days.date(byAdding: .day, value: 1, to: day.date) else { return false }
+            return !report.hourly.contains { $0.time >= day.date && $0.time < next }
+        }
         self.report = report
     }
 
@@ -167,6 +196,13 @@ struct ForecastVoice: Sendable {
     /// Whether an amount is worth printing: a hundredth of an inch, or a tenth of a millimetre.
     func isMeasurable(_ mm: Double) -> Bool { units.precipitation == .inches ? mm / 25.4 >= 0.01 : mm >= 0.1 }
 
+    /// The Magnus formula, in °C.
+    private static func dewPoint(_ temperature: Double, _ humidity: Double?) -> Double? {
+        guard let humidity, humidity > 0 else { return nil }
+        let x = log(min(humidity, 100) / 100) + 17.625 * temperature / (243.04 + temperature)
+        return 243.04 * x / (17.625 - x)
+    }
+
     // MARK: Now and the next two hours
 
     enum Soon: Equatable, Sendable {
@@ -196,7 +232,9 @@ struct ForecastVoice: Sendable {
                 hour.windSpeed = current.windSpeed; hour.windGust = current.windGust ?? hour.windGust; hour.windDirection = current.windDirection ?? hour.windDirection
                 hour.visibility = current.visibility ?? hour.visibility; hour.uvIndex = current.uvIndex ?? hour.uvIndex
                 hour.weatherCode = current.weatherCode; hour.isDay = current.isDay
-                hour.precipitationProbability = isWetNow ? 100 : nil; hour.precipitation = 0; hour.snowfall = 0
+                hour.precipitationProbability = isWetNow ? 100 : nil
+                // What's left of the hour under way is next to nothing. An amount the forecast never had stays unknown.
+                hour.precipitation = hour.precipitation.map { _ in 0 }; hour.snowfall = hour.snowfall.map { _ in 0 }
                 return hour
             }
             // It's falling, so the chance for the hour under way is settled.
@@ -278,7 +316,8 @@ struct ForecastVoice: Sendable {
         return WetSpell(kind: kind, start: first.time, end: last.time,
                         chance: Int((wet.compactMap(\.precipitationProbability).max() ?? 0).rounded()),
                         rainMM: wet.compactMap(\.precipitation).reduce(0, +), snowCM: wet.compactMap(\.snowfall).reduce(0, +),
-                        heavyStart: heavy.first?.time, heavyEnd: heavy.last?.time)
+                        heavyStart: heavy.first?.time, heavyEnd: heavy.last?.time,
+                        isSized: wet.allSatisfy { kind == .snow ? $0.snowfall != nil : $0.precipitation != nil })
     }
 
     /// The day card can show a higher chance than any one hour (60% over hours of 40%), or a slightly different
@@ -286,7 +325,7 @@ struct ForecastVoice: Sendable {
     /// screen. Today is left alone: its numbers may be for rain that already fell.
     func spells(_ from: Date, _ end: Date) -> [WetSpell] {
         let found = Self.spells(hours(from, end))
-        return found.map { spell in
+        let told = found.map { spell in
             var spell = spell
             for day in dailies(spell.start, spell.end.addingTimeInterval(1)) where offset(day.date) > 0 {
                 guard let next = calendar.date(byAdding: .day, value: 1, to: day.date) else { continue }
@@ -294,12 +333,14 @@ struct ForecastVoice: Sendable {
                 guard sameDay.count == 1 else { continue }
                 spell.chance = max(spell.chance, Int((day.precipitationProbability ?? 0).rounded()))
                 if from <= day.date, end > spell.end, spell.start >= day.date, spell.end < next {
-                    if let rain = day.precipitationSum, rain > 0 { spell.rainMM = rain }
-                    if let snow = day.snowfallSum, snow > 0, spell.isFrozen { spell.snowCM = snow }
+                    if let rain = day.precipitationSum, rain > 0 { spell.rainMM = rain; spell.isSized = spell.isSized || spell.kind != .snow }
+                    if let snow = day.snowfallSum, snow > 0, spell.isFrozen { spell.snowCM = snow; spell.isSized = true }
                 }
             }
             return spell
         }
+        let unhoured = bareDays.filter { $0.date >= calendar.startOfDay(for: from) && $0.date < end }.compactMap(daySpell)
+        return unhoured.isEmpty ? told : (told + unhoured).sorted { $0.start < $1.start }
     }
 
     /// Every spell from now to the end of the hourly forecast.
@@ -376,6 +417,17 @@ struct ForecastVoice: Sendable {
     func heaviest(_ spell: WetSpell) -> String? {
         guard let from = spell.heavyStart, let to = spell.heavyEnd, from > spell.start || to < spell.end else { return nil }
         return from == to ? "around \(at(from))" : "from \(range(from, to))"
+    }
+
+    /// The forecaster's own words, when the numbers leave out the amount: "New rainfall amounts between 1 and 2 inches possible".
+    func toldAmount(_ spell: WetSpell) -> String? {
+        for card in dailies(calendar.startOfDay(for: spell.start), spell.end.addingTimeInterval(1)) {
+            guard let text = card.summary, let hit = text.range(of: #"\b\w+ (\w+ )*(rainfall|precipitation|snow|ice|sleet) (amounts?|accumulation)\b([^.]|\.\d)*"#, options: .regularExpression) else { continue }
+            // A day card carries the daytime text, or tonight's once the day is done.
+            let when = offset(card.date) == 0 && hour(now) >= 18 ? "forecast for tonight" : "daytime forecast for \(day(card.date))"
+            return "The \(when) says “\(text[hit])”"
+        }
+        return nil
     }
 
     // MARK: Wind
@@ -460,7 +512,7 @@ struct ForecastVoice: Sendable {
         var isDamagingWind: Bool { (wind?.gust ?? 0) >= 72 }
         /// Half an inch of rain, two inches of snow, thunder, or gusts near 45 mph with rain.
         var isStormy: Bool {
-            spells.contains { $0.isLikely && ($0.rainMM >= 12 || $0.snowCM >= 5 || $0.kind == .storms || $0.kind == .ice) }
+            spells.contains { $0.isLikely && ($0.rainMM >= 12 || $0.snowCM >= 5 || $0.kind == .storms || $0.kind == .ice || (!$0.isSized && $0.heavyStart != nil)) }
                 || (isDamagingWind && spells.contains(where: \.isLikely))
         }
     }
@@ -500,6 +552,7 @@ struct ForecastVoice: Sendable {
             }
         }
         return WetSpell(kind: kind, start: day.date, end: end, chance: chance, rainMM: day.precipitationSum ?? 0,
-                        snowCM: day.snowfallSum ?? 0, heavyStart: nil, heavyEnd: nil, isWholeDay: true)
+                        snowCM: day.snowfallSum ?? 0, heavyStart: nil, heavyEnd: nil, isWholeDay: true,
+                        isSized: kind == .snow ? day.snowfallSum != nil : day.precipitationSum != nil)
     }
 }

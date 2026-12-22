@@ -218,6 +218,19 @@ struct AskQuestion: Sendable {
         return out
     }
 
+    /// The same question, asked of a forecast that ends sooner.
+    func within(_ end: Date) -> AskQuestion {
+        var snapshot = voice.snapshot
+        let last = voice.offset(end.addingTimeInterval(-3600))
+        snapshot.report.hourly.removeAll { $0.time > end }
+        snapshot.report.daily.removeAll { voice.offset($0.date) > last }
+        var out = self
+        out.voice = ForecastVoice(snapshot)
+        out.voice.names = voice.names
+        if let period { out.period?.end = min(period.end, end) }
+        return out
+    }
+
     /// "What about Thursday?" keeps the last question's topic. "And the wind?" keeps its time.
     func following(_ last: AskQuestion?) -> AskQuestion {
         guard let last, has(#"^ (?:(?:ok|okay|so|and|or|then|but) )*(?:what|how) about\b|^ (?:and|or|then)\b"#) else { return self }
