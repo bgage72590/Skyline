@@ -15,7 +15,9 @@ rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS"; cp "$(swift build -c release --pr
 go first; sleep 12; end; echo "asked for permission with notifications off: $(asked)"
 defaults write "$SUITE" selectedLocationID "25.7617,-80.1918"
 defaults write "$SUITE" notifications.prefs.v1 -data "$(printf '{"alerts":true,"minimumSeverity":"Severe"}' | xxd -p | tr -d '\n')"
-go synced; sleep 5; shot permission; sleep 10; echo "asked for permission once another Mac turned them on: $(asked)"; end
+began="$(date '+%Y-%m-%d %H:%M:%S')"; go synced; sleep 4; shot permission; sleep 12; defaults read "$SUITE" notifications.prefs.v1 | head -c 200; echo
+/usr/bin/log show --start "$began" --info --predicate 'eventMessage CONTAINS[c] "citest" AND (subsystem CONTAINS[c] "usernotif" OR process == "usernoted" OR process == "NotificationCenter" OR process == "usernotificationsd")' --style compact 2>/dev/null | grep -iE "authoriz|permission|prompt|request" | cut -c1-260 | head -12; end
+# The weather service is out of reach only for the last part.
 # The weather service can't be reached, and nothing is saved from before.
 echo "127.0.0.1 api.weather.gov" | sudo tee -a /etc/hosts >/dev/null; sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder; sleep 2
 rm -rf "$HOME/Library/Caches/com.briangage.Skyline.qa" "$HOME/Library/Caches/$ID"
