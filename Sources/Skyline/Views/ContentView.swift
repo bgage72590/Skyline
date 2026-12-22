@@ -5,6 +5,7 @@ import SkylineCore
 struct ContentView: View {
     @Environment(WeatherStore.self) private var store
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         Group {
@@ -23,6 +24,8 @@ struct ContentView: View {
         .onAppear {
             let open = openWindow
             AppActions.openMainWindow = { open(id: SceneID.main) }
+            let showSettings = openSettings
+            AppActions.openSettings = { showSettings() }
             AppActions.installSpaceShortcut(store: store)
         }
     }
