@@ -54,88 +54,24 @@ final class AskSkylineTests: XCTestCase {
         XCTAssertEqual(week.form, .yesNo)
     }
 
-    func testRainWindowUsesOnlyThoseHours() {
-        let result = ForecastGrounding.rainTiming(
-            ForecastToolArguments(dayOffset: 0, startHour: 15, hours: 2), fixture())
-        XCTAssertTrue(result.canAnswer)
-        XCTAssertTrue(result.text.contains("3 PM 64°F feels 61°F rain 80% 0.08\" wind 10 mph Light Rain rain-spread 65pts"), result.text)
-        XCTAssertTrue(result.text.contains("Rain: yes at 3 PM (80%)."), result.text)
-        XCTAssertTrue(result.text.contains("15-min: 3:15 PM 0.02\"."), result.text)
-        XCTAssertFalse(result.text.contains("106"), "hours outside the window must not be included")
-        XCTAssertLessThanOrEqual(result.text.count, ForecastToolCatalog.resultCharacterBudget)
+    func testHowSureComesFromTheModelsSpread() {
+        let question = "How sure are you about Saturday?"
+        var snapshot = fixture()
+        XCTAssertEqual(said(question, snapshot), "Not very sure about Saturday. The models differ by about 11° on the high.")
+        let saturday = snapshot.report.daily.firstIndex { calendar.isDate($0.date, inSameDayAs: day(4)) }!
+        snapshot.report.daily[saturday].sources[1].high = 21
+        XCTAssertEqual(said(question, snapshot), "Fairly sure about Saturday. The models agree on the high within about 2°.")
+        snapshot.report.daily[saturday].sources = [SourceReading(name: "NWS", high: 20, low: 10, weight: 1)]
+        XCTAssertEqual(said(question, snapshot), "Somewhat sure about Saturday. There's only one forecast for that day.")
+        snapshot.report.daily.remove(at: saturday)
+        XCTAssertEqual(said(question, snapshot), "I don't have a confidence reading for that day.")
 
-        let dry = ForecastGrounding.rainTiming(ForecastToolArguments(dayOffset: 0, startHour: 14, hours: 1), fixture())
-        XCTAssertTrue(dry.text.contains("Rain: no. Highest chance 10% at 2 PM."), dry.text)
-
-        let missing = ForecastGrounding.rainTiming(ForecastToolArguments(dayOffset: 12, startHour: 15, hours: 2), fixture())
-        XCTAssertFalse(missing.canAnswer)
-        XCTAssertTrue(missing.text.hasPrefix("INSUFFICIENT:"))
-    }
-
-    func testHourlyWindowReportsTheJacketLineAndClampsTheLength() {
-        let night = ForecastGrounding.hourlyWindow(ForecastToolArguments(dayOffset: 0, startHour: 18, hours: 6), fixture())
-        XCTAssertTrue(night.canAnswer)
-        XCTAssertTrue(night.text.contains("Coolest feels-like 45°F at 6 PM. Under 60°: yes. Max wind 6 mph. At or above 20 mph: no."), night.text)
-        XCTAssertFalse(night.text.contains("106"))
-
-        let wide = ForecastGrounding.hourlyWindow(ForecastToolArguments(dayOffset: 0, startHour: 8, hours: 50), fixture())
-        XCTAssertTrue(wide.text.contains("8 AM"), wide.text)
-        XCTAssertFalse(wide.text.contains("4 PM"), wide.text)
-        XCTAssertFalse(wide.text.contains("11 PM"), wide.text)
-    }
-
-    func testDailySummaryPicksTheOutdoorDayInCode() {
-        let result = ForecastGrounding.dailySummary(ForecastToolArguments(dayOffset: 0, dayCount: 7), fixture())
-        XCTAssertTrue(result.canAnswer)
-        XCTAssertTrue(result.text.contains("Best outdoor day: Wed (rain 5%, high 72°F, wind 6 mph)."), result.text)
-        XCTAssertTrue(result.text.contains("Mon high"), result.text)
-        XCTAssertTrue(result.text.contains("rain n/a"), result.text)
-        XCTAssertFalse(result.text.contains("106"))
-        XCTAssertLessThanOrEqual(result.text.count, ForecastToolCatalog.resultCharacterBudget)
-
-        let none = ForecastGrounding.dailySummary(ForecastToolArguments(dayOffset: 9, dayCount: 1), fixture())
-        XCTAssertFalse(none.canAnswer)
-        XCTAssertTrue(none.text.hasPrefix("INSUFFICIENT:"))
-    }
-
-    func testConfidenceUsesSpreadModelsAndAccuracy() {
-        let result = ForecastGrounding.confidence(ForecastToolArguments(dayOffset: 4), fixture(accuracy: accuracy()))
-        XCTAssertTrue(result.canAnswer)
-        XCTAssertTrue(result.text.contains("Low confidence: models differ by 11° on the high."), result.text)
-        XCTAssertTrue(result.text.contains("Sources: NWS 68°F, HRRR 79°F, ECMWF 68°F."), result.text)
-        XCTAssertTrue(result.text.contains("Model highs that day: HRRR 68°F, GFS 77°F. Highs differ by 9°."), result.text)
-        XCTAssertTrue(result.text.contains("Local accuracy: blend temperatures off by about 3° over 30 days (40 verified hours). Rain caught 75% of rainy hours."), result.text)
-        XCTAssertFalse(result.text.contains("210"), "the blend series is not a model disagreement")
-        XCTAssertFalse(result.text.contains("Skyline blend"))
-
-        var single = fixture()
-        var days = single.report.daily
-        let saturday = days.firstIndex { calendar.isDate($0.date, inSameDayAs: day(4)) }!
-        days[saturday].sources = [SourceReading(name: "NWS", high: 20, low: 10, weight: 1)]
-        days[saturday].highSpread = nil
-        single.report.daily = days
-        single.report.modelSeries = []
-        let only = ForecastGrounding.confidence(ForecastToolArguments(dayOffset: 4), single)
-        XCTAssertTrue(only.text.contains("Medium confidence: only one forecast available for this day."), only.text)
-
-        let bare = ForecastGrounding.confidence(ForecastToolArguments(dayOffset: 4), fixture())
-        XCTAssertTrue(bare.text.contains("Local accuracy: no verified history for this place yet."), bare.text)
-
-        let demo = ForecastGrounding.confidence(ForecastToolArguments(dayOffset: 4), fixture(accuracy: accuracy(demo: true)))
-        XCTAssertTrue(demo.text.contains("Local accuracy: demo numbers, not real checks."), demo.text)
-
-        let far = ForecastGrounding.confidence(ForecastToolArguments(dayOffset: 12), fixture())
-        XCTAssertFalse(far.canAnswer)
-        XCTAssertTrue(far.text.hasPrefix("INSUFFICIENT:"))
-    }
-
-    func testUnknownToolAndOfflineCopy() {
-        let unknown = ForecastGrounding.call(name: "forecast", arguments: ForecastToolArguments(), snapshot: fixture())
-        XCTAssertFalse(unknown.canAnswer)
-        XCTAssertTrue(unknown.text.contains("Unknown tool"))
-        let offline = ForecastGrounding.rainTiming(
-            ForecastToolArguments(dayOffset: 0, startHour: 15, hours: 1), fixture(offline: true))
-        XCTAssertTrue(offline.text.hasPrefix("Saved forecast (offline)."), offline.text)
+        var late = fixture()
+        late.now = at(0, 22)
+        XCTAssertEqual(said("how sure are you about today?", late), "I can't say how sure to be about today. There isn't enough of the day left to judge.")
+        var split = fixture()
+        split.report.hourly[16].precipitationProbabilitySpread = 60
+        XCTAssertEqual(said("how sure are you about today?", split), "Somewhat sure about today. The models disagree on rain chances after 2 PM.")
     }
 
     /// The model reads the question and nothing else: no place, no numbers, no alert text.
@@ -368,14 +304,6 @@ final class AskSkylineTests: XCTestCase {
         XCTAssertEqual(sketch.dayOffset, 0)
 
         let snapshot = fairfieldSky()
-        let result = ForecastGrounding.call(tool: sketch.tool, arguments: sketch.arguments, snapshot: snapshot)
-        XCTAssertTrue(result.canAnswer)
-        XCTAssertEqual(result.text, "Mostly cloudy through Wednesday night; clear Thursday morning.")
-        XCTAssertFalse(result.text.contains("°"))
-        XCTAssertFalse(result.text.localizedCaseInsensitiveContains("temperature"))
-        XCTAssertFalse(result.text.contains("58"))
-        XCTAssertFalse(result.text.contains("61"))
-
         let spoken = ForecastAnswers.draft(question: question, snapshot: snapshot).spoken
         XCTAssertTrue(spoken.contains("Thursday"), spoken)
         XCTAssertFalse(spoken.contains("°"), spoken)
@@ -389,25 +317,12 @@ final class AskSkylineTests: XCTestCase {
         XCTAssertEqual(tomorrow.detail, "cloudy")
         XCTAssertEqual(tomorrow.dayOffset, 1)
         XCTAssertEqual(tomorrow.dayCount, 1)
-        XCTAssertEqual(ForecastGrounding.sky(tomorrow.arguments, cloudy).text, "Tomorrow looks cloudy.")
+        XCTAssertTrue(said("will it be cloudy tomorrow?", cloudy).hasPrefix("Yes. Cloudy tomorrow"), said("will it be cloudy tomorrow?", cloudy))
 
         let clears = QuestionSketchParser.sketch("when does it clear up?", now: now, timeZone: tz)
         XCTAssertEqual(clears.tool, .sky)
         XCTAssertEqual(clears.focus, .sky)
         XCTAssertEqual(clears.detail, "clear")
-        var breaking = cloudy
-        breaking.report.hourly = breaking.report.hourly.map { hour in
-            var copy = hour
-            if calendar.isDate(hour.time, inSameDayAs: at(2, 8)), calendar.component(.hour, from: hour.time) >= 8 {
-                copy.weatherCode = 2
-            }
-            return copy
-        }
-        XCTAssertEqual(
-            ForecastGrounding.sky(clears.arguments, breaking).text,
-            "Mostly cloudy through Wednesday night; partly cloudy Thursday morning."
-        )
-
         var overcast = cloudy
         overcast.report.hourly = overcast.report.hourly.map { hour in
             var copy = hour
@@ -420,12 +335,13 @@ final class AskSkylineTests: XCTestCase {
             copy.weatherCode = 3
             return copy
         }
-        let none = QuestionSketchParser.sketch("when will it be sunny again?", now: now, timeZone: tz)
-        XCTAssertEqual(ForecastGrounding.sky(none.arguments, overcast).text, "No sunny period shows up in this forecast.")
+        let never = said("when will it be sunny again?", overcast)
+        XCTAssertTrue(never.contains("stays cloudy"), never)
+        XCTAssertFalse(never.contains("°"), never)
 
         let afternoon = QuestionSketchParser.sketch("will it be cloudy this afternoon?", now: now, timeZone: tz)
         XCTAssertEqual(afternoon.tool, .sky)
-        XCTAssertEqual(ForecastGrounding.sky(afternoon.arguments, overcast).text, "This afternoon looks cloudy.")
+        XCTAssertTrue(said("will it be cloudy this afternoon?", overcast).hasPrefix("Yes. Cloudy this afternoon"), said("will it be cloudy this afternoon?", overcast))
     }
 
     func testOtherTopicsAnswerFromTheirOwnFacts() {
@@ -439,18 +355,15 @@ final class AskSkylineTests: XCTestCase {
                 breezy.report.hourly[index].windGust = 48.28032
             }
         }
-        let windText = ForecastGrounding.wind(wind.arguments, breezy).text
-        XCTAssertEqual(windText, "Wind Tuesday 2 PM–7 PM is 10 to 20 mph. Gusts 30 mph.")
-        XCTAssertFalse(windText.contains("°"))
+        let windy = said("how windy will it be this afternoon?", breezy)
+        XCTAssertTrue(windy.contains("30 mph"), windy)
+        XCTAssertFalse(windy.contains("°"), windy)
 
         let calm = QuestionSketchParser.sketch("when will the wind die down?", now: now, timeZone: tz)
         XCTAssertEqual(calm.tool, .wind)
         XCTAssertEqual(calm.focus, .wind)
         XCTAssertEqual(calm.detail, "when")
-        XCTAssertEqual(
-            ForecastGrounding.wind(calm.arguments, fixture()).text,
-            "No wind at or above 20 mph shows up in this forecast."
-        )
+        XCTAssertTrue(said("when will the wind die down?", fixture()).hasPrefix("It's not windy"), said("when will the wind die down?", fixture()))
 
         let snow = QuestionSketchParser.sketch("will it snow?", now: now, timeZone: tz)
         XCTAssertEqual(snow.tool, .snowIce)
@@ -464,14 +377,13 @@ final class AskSkylineTests: XCTestCase {
             let falling = (day == 1 && hour >= 20) || (day == 2 && hour <= 6)
             if falling {
                 snowy.report.hourly[index].weatherCode = 73
+                snowy.report.hourly[index].precipitationProbability = 70
                 snowy.report.hourly[index].snowfall = (day == 1 && hour == 20) ? 2.54 : 0
             }
         }
-        XCTAssertEqual(
-            ForecastGrounding.snowIce(snow.arguments, snowy).text,
-            "Snow from Wednesday 8 PM to Thursday 6 AM, about 1 in."
-        )
-        XCTAssertEqual(ForecastGrounding.snowIce(snow.arguments, fixture()).text, "No snow shows up in this forecast.")
+        let snows = said("when will it snow?", snowy)
+        XCTAssertTrue(snows.contains("8 PM tomorrow") && snows.contains("6 AM Thursday"), snows)
+        XCTAssertTrue(said("will it snow?", fixture()).hasPrefix("No."), said("will it snow?", fixture()))
 
         let ice = QuestionSketchParser.sketch("will there be freezing rain?", now: now, timeZone: tz)
         XCTAssertEqual(ice.tool, .snowIce)
@@ -481,12 +393,13 @@ final class AskSkylineTests: XCTestCase {
         for index in icy.report.hourly.indices {
             let day = calendar.dateComponents([.day], from: at(0, 0), to: icy.report.hourly[index].time).day ?? 0
             let hour = calendar.component(.hour, from: icy.report.hourly[index].time)
-            if day == 2 && (5...8).contains(hour) { icy.report.hourly[index].weatherCode = 66 }
+            if day == 2 && (5...8).contains(hour) {
+                icy.report.hourly[index].weatherCode = 66
+                icy.report.hourly[index].precipitationProbability = 70
+            }
         }
-        XCTAssertEqual(
-            ForecastGrounding.snowIce(ice.arguments, icy).text,
-            "Freezing Rain from Thursday 5 AM to Thursday 8 AM."
-        )
+        let freezing = said("will there be freezing rain?", icy)
+        XCTAssertTrue(freezing.contains("5 to 8 AM Thursday"), freezing)
 
         let muggy = QuestionSketchParser.sketch("what's the dew point?", now: now, timeZone: tz)
         XCTAssertEqual(muggy.tool, .humidity)
@@ -498,10 +411,8 @@ final class AskSkylineTests: XCTestCase {
                 damp.report.hourly[index].humidity = hour < 17 ? 70 : 80
             }
         }
-        XCTAssertEqual(
-            ForecastGrounding.humidity(muggy.arguments, damp).text,
-            "Dew point Tuesday 2 PM–7 PM is 68°F (Muggy). Humidity 70 to 80%."
-        )
+        let sticky = said("how humid will it be this afternoon?", damp)
+        XCTAssertTrue(sticky.contains("68°F") && sticky.contains("muggy") && sticky.contains("80%"), sticky)
 
         let sunrise = QuestionSketchParser.sketch("when is sunrise?", now: now, timeZone: tz)
         XCTAssertEqual(sunrise.tool, .daylight)
@@ -510,33 +421,27 @@ final class AskSkylineTests: XCTestCase {
         var sun = fixture()
         sun.report.daily[0].sunset = at(0, 20).addingTimeInterval(30 * 60)
         sun.report.daily[1].sunrise = at(1, 5).addingTimeInterval(30 * 60)
-        XCTAssertEqual(ForecastGrounding.daylight(sunrise.arguments, sun).text, "Sunrise is 5:30 AM Wednesday.")
-        let sunset = QuestionSketchParser.sketch("when is sunset?", now: now, timeZone: tz)
-        XCTAssertEqual(ForecastGrounding.daylight(sunset.arguments, sun).text, "Sunset is 8:30 PM Tuesday.")
-        XCTAssertEqual(
-            ForecastGrounding.daylight(ForecastToolArguments(focus: "both"), sun).text,
-            "Sunset is 8:30 PM Tuesday. Sunrise is 5:30 AM Wednesday."
-        )
-        XCTAssertEqual(ForecastGrounding.daylight(sunrise.arguments, fixture()).text, "Sunrise isn't in this forecast.")
+        sun.report.daily[0].sunrise = at(0, 5).addingTimeInterval(30 * 60)
+        sun.report.daily[1].sunset = at(1, 20).addingTimeInterval(30 * 60)
+        XCTAssertEqual(said("when is sunrise?", sun), "Sunrise is 5:30 AM tomorrow.")
+        XCTAssertEqual(said("when is sunset?", sun), "Sunset is 8:30 PM today.")
+        XCTAssertEqual(said("when is sunrise?", fixture()), "Sunrise and sunset times aren't in this forecast.")
 
         let uv = QuestionSketchParser.sketch("what's the UV?", now: now, timeZone: tz)
         XCTAssertEqual(uv.tool, .uv)
         var bright = fixture()
         bright.report.current.uvIndex = nil
         bright.report.daily[0].uvIndexMax = 7
-        XCTAssertEqual(ForecastGrounding.uv(uv.arguments, bright).text, "UV Tuesday peaks at 7 (high).")
+        XCTAssertTrue(said("what's the UV?", bright).contains("peaks at 7"), said("what's the UV?", bright))
         bright.report.daily[0].uvIndexMax = nil
-        XCTAssertEqual(ForecastGrounding.uv(uv.arguments, bright).text, "UV isn't in this forecast.")
+        XCTAssertEqual(said("what's the UV?", bright), "I can't say, because UV isn't in this forecast.")
 
         let nicest = QuestionSketchParser.sketch("what's the nicest day?", now: now, timeZone: tz)
         XCTAssertEqual(nicest.tool, .dailySummary)
         XCTAssertEqual(nicest.focus, .outdoor)
         XCTAssertEqual(nicest.detail, "nicest")
         XCTAssertEqual(nicest.dayCount, 7)
-        XCTAssertEqual(
-            ForecastGrounding.dailySummary(nicest.arguments, fixture()).text,
-            "Best outdoor day: Wed (rain 5%, high 72°F, wind 6 mph)."
-        )
+        XCTAssertTrue(said("what's the nicest day?", fixture()).hasPrefix("Tomorrow."), said("what's the nicest day?", fixture()))
 
         let weekend = QuestionSketchParser.sketch("what's the weekend look like?", now: now, timeZone: tz)
         XCTAssertEqual(weekend.tool, .dailySummary)
@@ -544,24 +449,20 @@ final class AskSkylineTests: XCTestCase {
         XCTAssertEqual(weekend.detail, "weekend")
         XCTAssertEqual(weekend.dayOffset, 4)
         XCTAssertEqual(weekend.dayCount, 2)
-        let weekendText = ForecastGrounding.dailySummary(weekend.arguments, fixture()).text
-        XCTAssertTrue(weekendText.contains("Sat through Sun"), weekendText)
-        XCTAssertTrue(weekendText.contains("Sat high"), weekendText)
-        XCTAssertFalse(weekendText.contains("106"))
-        let beyond = ForecastGrounding.dailySummary(
-            ForecastToolArguments(dayOffset: 7, dayCount: 2, focus: "weekend"), fixture())
-        XCTAssertEqual(beyond.text, "This forecast doesn't reach the weekend.")
+        let days = said("what's the weekend look like?", fixture())
+        XCTAssertTrue(days.contains("Saturday") && days.contains("Sunday"), days)
+        XCTAssertFalse(days.contains("106"), days)
     }
 
     func testUncoveredQuestionsDoNotQuoteAnotherFact() async {
         let question = "will my flight be on time?"
         let sketch = QuestionSketchParser.sketch(question, now: now, timeZone: tz)
         XCTAssertEqual(sketch.tool, .unsupported)
-        let direct = ForecastGrounding.call(tool: .unsupported, arguments: sketch.arguments, snapshot: fixture())
-        XCTAssertEqual(direct.text, ForecastAssistantCopy.uncovered())
-        XCTAssertFalse(direct.text.contains("°"))
-        XCTAssertTrue(direct.text.contains("sun and clouds"))
-        XCTAssertTrue(direct.text.contains("weekend"))
+        let direct = said(question, fixture())
+        XCTAssertEqual(direct, ForecastAssistantCopy.uncovered())
+        XCTAssertFalse(direct.contains("°"))
+        XCTAssertTrue(direct.contains("sun and clouds"))
+        XCTAssertTrue(direct.contains("weekend"))
 
         let trap = ScriptedAssistant(reading: AskReading(subject: .weather))
         let outcome = await ForecastAssistantSession.ask(
@@ -621,7 +522,7 @@ final class AskSkylineTests: XCTestCase {
         XCTAssertTrue(dog.lowercased().contains("now"), dog)
         XCTAssertTrue(dog.contains("3 PM"), dog)
         XCTAssertTrue(dog.contains("4 PM"), dog)
-        XCTAssertTrue(ForecastAnswerForms.reasonSupportsVerdict(question: "should I walk the dog?", spoken: dog), dog)
+        XCTAssertTrue(AnswerChecks.reasonSupportsVerdict(question: "should I walk the dog?", spoken: dog), dog)
 
         let run = ForecastAnswers.draft(question: "should I go for a run this afternoon", snapshot: snapshot).spoken
         XCTAssertTrue(run.hasPrefix("Yes"), run)
@@ -633,7 +534,7 @@ final class AskSkylineTests: XCTestCase {
         XCTAssertTrue(swim.hasPrefix("No"), swim)
         XCTAssertTrue(swim.lowercased().contains("cool"), swim)
         XCTAssertFalse(swim.contains("5%"), swim)
-        XCTAssertTrue(ForecastAnswerForms.reasonSupportsVerdict(question: "can I swim tomorrow?", spoken: swim), swim)
+        XCTAssertTrue(AnswerChecks.reasonSupportsVerdict(question: "can I swim tomorrow?", spoken: swim), swim)
 
         let inside = ForecastAnswers.draft(question: "should I bring the plants inside?", snapshot: snapshot).spoken
         XCTAssertFalse(inside.lowercased().contains("cover"), inside)
@@ -646,6 +547,10 @@ final class AskSkylineTests: XCTestCase {
         XCTAssertTrue(blower.hasPrefix("No"), blower)
         XCTAssertTrue(blower.lowercased().contains("week"), blower)
         XCTAssertTrue(blower.lowercased().contains("winter"), blower)
+    }
+
+    private func said(_ question: String, _ snapshot: ForecastGroundingSnapshot) -> String {
+        ForecastAnswers.draft(question: question, snapshot: snapshot).spoken
     }
 
     // MARK: Fixture

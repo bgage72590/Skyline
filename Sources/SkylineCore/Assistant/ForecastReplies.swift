@@ -40,6 +40,7 @@ struct ForecastReplies {
     /// Nil when nothing here covers the question.
     func answer() -> Reply? {
         if let reply = danger() { return reply }
+        if let reply = settledByWords(), safety() == nil { return reply }
         guard !v.report.hourly.isEmpty, !v.report.daily.isEmpty else { return nil }
         if let converted = inOtherUnits() { return converted }
         guard var reply = safety() ?? explain() ?? (isDefinition ? nil : askedParts() ?? topic()), !reply.text.isEmpty else { return nil }

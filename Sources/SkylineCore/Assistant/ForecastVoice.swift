@@ -75,6 +75,7 @@ struct ForecastVoice: Sendable {
         hasGusts = report.hourly.contains { $0.windGust != nil } || report.daily.contains { $0.windGustMax != nil }
         hasChances = report.hourly.contains { $0.precipitationProbability != nil } || report.daily.contains { $0.precipitationProbability != nil }
         report.hourly = Self.settled(snapshot.report, soon, snapshot.now)
+        if report.daily.isEmpty { report.daily = Self.dayCards(report, calendar) }
         var rainEnds: Date?
         if !hasChances {
             // Rain with no chance beside it is still a forecast of rain.
@@ -93,6 +94,24 @@ struct ForecastVoice: Sendable {
             return !report.hourly.contains { $0.time >= day.date && $0.time < next }
         }
         self.report = report
+    }
+
+    /// Day cards made from the hours. With Open-Meteo down, the National Weather Service's hourly forecast can arrive without
+    /// its daily one. A last day that the hours only begin is left out, because its high would be a guess.
+    private static func dayCards(_ report: WeatherReport, _ calendar: Calendar) -> [DailyForecast] {
+        let byDay = Dictionary(grouping: report.hourly) { calendar.startOfDay(for: $0.time) }.sorted { $0.key < $1.key }
+        return byDay.enumerated().compactMap { i, entry in
+            let hours = entry.value, temps = hours.map(\.temperature), sun = Astronomy.sunTimes(on: entry.key, coordinate: report.location.coordinate, timeZone: report.timeZone)
+            guard i == 0 || hours.count >= 18, let high = temps.max(), let low = temps.min() else { return nil }
+            /// Nil when no hour has an amount, which isn't the same as none falling.
+            func total(_ amounts: [Double]) -> Double? { amounts.isEmpty ? nil : amounts.reduce(0, +) }
+            let wettest = hours.max { ($0.precipitationProbability ?? 0) < ($1.precipitationProbability ?? 0) }
+            var day = DailyForecast(date: entry.key, weatherCode: wettest?.weatherCode ?? 3, high: high, low: low, precipitationProbability: wettest?.precipitationProbability,
+                                    precipitationSum: total(hours.compactMap(\.precipitation)), sunrise: sun.sunrise, sunset: sun.sunset, uvIndexMax: hours.compactMap(\.uvIndex).max(),
+                                    windSpeedMax: hours.compactMap(\.windSpeed).max(), windGustMax: hours.compactMap(\.windGust).max())
+            day.snowfallSum = total(hours.compactMap(\.snowfall))
+            return day
+        }
     }
 
     var units: DisplayUnits { snapshot.units }

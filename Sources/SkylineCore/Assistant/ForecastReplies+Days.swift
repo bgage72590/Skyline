@@ -282,7 +282,7 @@ extension ForecastReplies {
     // MARK: One day against another
 
     func compare() -> Reply? {
-        guard !q.has(#"\bweekdays?\b"#), q.has(#"\b(than|vs|versus|compared?|or|better|nicer|warmer|colder|cooler|hotter|milder|wetter|drier|windier)\b"#) else { return nil }
+        guard q.has(#"\b(than|vs|versus|compared?|or|better|nicer|warmer|colder|cooler|hotter|milder|wetter|drier|windier)\b"#) else { return nil }
         let isWarmth = q.has(#"\b(warmer|colder|cooler|hotter|milder)\b"#)
         guard q.days.count >= 2 || (isWarmth && q.period != nil) else { return nil }
         let a = q.days.first ?? 0
