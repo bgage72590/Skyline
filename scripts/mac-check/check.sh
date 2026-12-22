@@ -53,7 +53,7 @@ saved_cities() { /usr/libexec/PlistBuddy -c "Print :savedLocations.v1" "$1" 2>/d
 if open_copies | grep -q .; then
   echo "Skyline is open:"
   open_copies | sed 's/^[0-9]*/ /'
-  echo "Quit it first (click its menu bar icon, then Quit), then run this again."
+  echo "Quit it first (click its menu bar icon, then Quit Skyline), then run this again."
   exit 2
 fi
 mkdir -p "$LOGS" "$HOME/SkylinePrefsBackup"
@@ -159,7 +159,7 @@ loop() { # speed, then build 225's average and peak on the MacBook Neo
   if [ "$out" = gone ] || [ -z "$out" ]; then
     row FAIL "Radar loop at $1x" "the test app closed early, see $log.err"
   elif [ "$count" -lt 15 ]; then # a covered window pauses the loop, and that would look like a very good number
-    row "?" "Radar loop at $1x" "not measured: only $count radar pictures in 30 seconds. Was the test window covered?"
+    row "?" "Radar loop at $1x" "not measured: only $count radar pictures in 30 seconds. Was the test window covered? (CPU read ${out%% *}%)"
   else
     # shellcheck disable=SC2086
     set -- "$@" $out
