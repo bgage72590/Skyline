@@ -32,12 +32,14 @@ final class Noted: ForecastAssistantProvider, @unchecked Sendable {
     private(set) var reading: AskReading?
     private(set) var seconds: Double?
     private(set) var failure: String?
+    private(set) var wasAsked = false
 
     init(_ app: any ForecastAssistantProvider) { self.app = app }
     var kind: ForecastAssistantKind { app.kind }
     func availability() -> ForecastAssistantAvailability { app.availability() }
 
     func read(_ question: String) async throws -> AskReading {
+        wasAsked = true
         let start = Date()
         defer { seconds = Date().timeIntervalSince(start) }
         do {
@@ -112,12 +114,17 @@ if let reason = app.availability().reason {
 }
 
 let snapshot = forecast()
-var (asExpected, slowest, first) = (0, 0.0, 0.0)
-var failures = 0
+var (asExpected, asked, failures) = (0, 0, 0)
+var (slowest, first) = (0.0, 0.0)
 for question in questions {
     let model = Noted(app)
     let outcome = await ForecastAssistantSession.ask(question: question.text, snapshot: snapshot, providers: [model], preference: .automatic)
     guard case .answered(let turn, _) = outcome else { continue }
+    guard model.wasAsked else { // Skyline's own rules have learned this one since
+        print("Q: \(question.text)\n   Skyline's own rules\nA: \(turn.text)")
+        continue
+    }
+    asked += 1
     let seconds = model.seconds ?? 8
     if first == 0 { first = seconds }
     slowest = max(slowest, seconds)
@@ -134,4 +141,4 @@ for question in questions {
     }
     print("Q: \(question.text)\n   model, \(String(format: "%.1f", seconds)) s, \(verdict)\nA: \(turn.text)")
 }
-print("RESULT on \(asExpected) \(questions.count) \(failures) \(String(format: "%.1f %.1f", first, slowest))")
+print("RESULT on \(asExpected) \(asked) \(failures) \(String(format: "%.1f %.1f", first, slowest))")

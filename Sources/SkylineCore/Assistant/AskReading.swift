@@ -35,18 +35,20 @@ public struct AskReading: Equatable, Sendable {
     }
 
     /// The plan in the terms the activity rules use. It has no name, because the model's words are never shown.
-    var activity: ForecastReplies.Activity {
+    /// Asked about ordinary plans, the model says most of them need mild, clear daylight. So its warmth only turns a
+    /// yes into a maybe, and what the person wrote decides about the light and the sky.
+    func activity(for q: AskQuestion) -> ForecastReplies.Activity {
         var a = ForecastReplies.Activity(name: "", pattern: "")
         a.gust = needsCalm ? 22 : 35
-        a.needsClear = needsClearSky
-        a.needsDaylight = light == .day
+        a.needsClear = needsClearSky && q.has(#"\b(see|watch\w*|view\w*|spot|catch|sky|skies|stars?|moon|sunrise|sunset|eclipse|comet|planets?|satellites?|space station|iss)\b"#)
+        a.needsDaylight = light == .day && q.period?.isNight != true
         a.needsDark = light == .night
         if light == .night { a.usual = 17..<24 }
         switch warmth {
         case .any: a.ceiling = 104
-        case .aboveFreezing: (a.floor, a.ceiling) = (34, 100)
-        case .mild: (a.floor, a.ceiling, a.ideal) = (48, 93, 68)
-        case .warm: (a.floor, a.ceiling, a.ideal) = (66, 100, 80)
+        case .aboveFreezing: (a.comfort, a.ceiling) = (34, 100)
+        case .mild: (a.comfort, a.ceiling, a.ideal) = (48, 93, 68)
+        case .warm: (a.floor, a.comfort, a.ceiling, a.ideal) = (50, 66, 100, 80)
         }
         return a
     }
@@ -80,7 +82,7 @@ extension ForecastReplies {
         case .weather:
             reply = general()
         case .plan:
-            reply = reading.isOutdoors || reading.needsClearSky ? decide(reading.activity) : getThere()
+            reply = reading.isOutdoors || reading.needsClearSky ? decide(reading.activity(for: q)) : getThere()
         }
         reply.text = tidy(reply.text)
         return reply

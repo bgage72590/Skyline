@@ -7,12 +7,27 @@ extension AskQuestion {
     /// Yes would mean the weather gets in the way: "will it be a problem?", "am I going to get soaked?",
     /// "is it too hot to run?", "should we move it inside?"
     var asksTrouble: Bool {
-        has(#"\b(problems?|issues?|trouble|worr(y|ied|ying)|concern(ed|s)?|nervous|dangerous|risky|unsafe|hazardous|sketchy|treacherous|mistake|regret\w*|crazy|stupid|dumb|insane|miserable|awful|horrible|terrible|brutal|rough|bad|nightmare|sucks?|soaked|drenched|sweat(y|ing)?|muddy|soggy|stuck|stranded|pushing (it|my luck|our luck))\b"#)
+        guard !isMovedTo else { return false }
+        return has(#"\b(problems?|issues?|trouble|worr(y|ied|ying)|concern(ed|s)?|nervous|dangerous|risky|unsafe|hazardous|sketchy|treacherous|mistake|regret\w*|crazy|stupid|dumb|insane|miserable|awful|horrible|terrible|brutal|rough|bad|nightmare|sucks?|soaked|drenched|sweat(y|ing)?|muddy|soggy|stuck|stranded|pushing (it|my luck|our luck))\b"#)
             || has(#"\b(ruin|spoil|affect|impact|delay|cancel|postpone|reschedul|interfer|interrupt|disrupt)\w*\b|\b(get in the way|mess(es|ed)? (up|with)|call(ed)? (it )?off|rain(ed)? (out|on)|push(ed)? (it )?back|slow (me|us|it|things|traffic|down)|hold (me|us) up)\b"#)
             || has(#"\bmake (me|us|him|her|them|my \w+|the \w+) (sick|ill|faint|pass out)\b|\bget (sick|heat ?stroke|sunburn\w*|burned)\b"#)
             || has(#"\btoo (hot|cold|warm|cool|chilly|freezing|wet|dry|damp|soggy|muddy|windy|gusty|breezy|humid|muggy|sticky|dark|bright|sunny|cloudy|foggy|hazy|smoky|rainy|snowy|stormy|icy|slick|slippery|late|early|soon|much|strong|high|low|deep|rough|bad|dangerous|risky)\b|\b(get|gets|getting|be) (wet|rained on|blown (away|around|over))\b"#)
-            || has(#"\b(should|do|does|need|have|better|smarter|wise|wiser) .*\b(skip|avoid|wait|hold off|move|switch|stay (home|in|inside|indoors)|(go|come|eat|sit|dine|be|do it|have it|hold it|bring (it|them|everything|everyone)|take (it|them)) (inside|indoors))\b"#)
+            // "Should we move the party?" but not "should we move the piano?"
+            || has(#"\b(should|do|does|need|have|better|smarter|wise|wiser) .*\b(skip|avoid|wait|hold off|move(?! (?:in|out|"# + Self.household + #")\b)|switch|stay (home|in|inside|indoors)|(go|come|eat|sit|dine|be|do it|have it|hold it|bring (it|them|everything|everyone)|take (it|them)) (inside|indoors))\b"#)
     }
+
+    /// "Should we move practice to Friday?" Yes would mean Friday suits it.
+    private var isMovedTo: Bool {
+        has(#"\b(should|could|can|better|smarter|wise|wiser|worth) .*\b(move|moving|push|pushing|switch|switching|change|bump|shift|postpone|reschedule) .*\bto (the |this |next )?(\w+day|today|tonight|tomorrow|weekend|morning|afternoon|evening|\d)"#)
+    }
+
+    /// Changing a plan's day, rather than carrying something: "should we move it from Friday to Saturday?"
+    var isRescheduling: Bool {
+        has(#"\b(switch|change|postpone|push|reschedule|wait|delay|cancel|move(?! "# + Self.household + #"))\b"#)
+    }
+
+    /// What people carry from one home to another, as opposed to a plan they move to another day.
+    static let household = #"(?:(?:the|a|an|my|our|some|all|this|that) ){0,2}(?:apartments?|houses?|homes|piano|couch|sofa|furniture|bed|mattress|dresser|desk|fridge|refrigerator|washer|dryer|boxes|stuff|hot tub)(?! (?:in|inside|indoors|back))"#
 
     /// Yes would mean all is well: "will the power stay on?", "are my pipes going to be ok?", "is it safe?"
     var asksFine: Bool {

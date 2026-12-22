@@ -14,6 +14,8 @@ extension ForecastReplies {
         var pattern: String
         /// Below this temperature (°F) it doesn't work at all. Merely cold is a warning, not a no.
         var floor: Double = -100
+        /// Below this one it's a maybe: the on-device model's guess at how warm a plan needs to be.
+        var comfort: Double = -100
         /// The feels-like temperature (°F) that rules it out: lower for hard effort. The weather service asks for
         /// extreme caution from 90 and calls 103 dangerous.
         var ceiling: Double = 100
@@ -75,7 +77,7 @@ extension ForecastReplies {
         Activity(name: "the market", pattern: #"\b(flea|farmers'?|christmas|holiday|outdoor) market\b"#, ideal: 65, gust: 30, usual: 9..<20, length: 2),
         Activity(name: "an outdoor party", pattern: #"\b(party|wedding|ceremony|reception|birthday|concert|parade|fireworks|festival|outdoor event)\b"#, floor: 45, ideal: 74, gust: 25, usual: 11..<22, length: 3, need: "that's cold for a party outside"),
         Activity(name: "caroling", pattern: #"\bcarol(s|ing|ers?)\b"#, ideal: 50, gust: 30, usual: 16..<21, length: 2),
-        Activity(name: "moving", pattern: #"\b(movers|u-?haul|moving (day|truck|van|apartments?|house|boxes|furniture)|(i am|we are) moving)\b"#, ceiling: 92, ideal: 62, gust: 35, usual: 8..<19, length: 4),
+        Activity(name: "moving", pattern: #"\b(movers|u-?haul|moving (day|truck|van|apartments?|house|boxes|furniture)|(i am|we are) moving|mov(?:e|ing) (?:in|out)(?= (?:on |this |next )?(?:\w+day|today|tomorrow|tonight|the \d))|mov(?:e|ing) "# + AskQuestion.household + #")\b"#, ceiling: 92, ideal: 62, gust: 35, usual: 8..<19, length: 4),
         Activity(name: "taking photos", pattern: #"\b(photo ?shoot|(engagement|family|holiday|outdoor|senior) (photos|pictures|portraits)|tak(e|ing) (\w+ )?(photos|pictures))\b"#, ideal: 65, gust: 22, needsDaylight: true, usual: 8..<20, length: 2),
         Activity(name: "a walk", pattern: #"\b(walk(s|ed|ing)?|stroll\w*)\b"#, ceiling: 95, ideal: 64, usual: 7..<21),
         Activity(name: "being outside", pattern: #"\b(outside|outdoors|outdoor|playground|the park|(the|petting) zoo|botanic\w* gardens?|(amusement|theme|water) park|county fair|carnival|play (out|in the|at the)|(kids?|children|toddler|son|daughter|grandkids) (\w+ ){0,4}play|recess|gone all day|stroller|(take|bring) (the |my |our )?(baby|newborn|infant|toddler|(grand)?kids?|(grand)?children) (out|outside|for))\b"#, ceiling: 97, ideal: 68)
@@ -438,7 +440,7 @@ extension ForecastReplies {
         // Dry, but colder than anyone would call good. A night out lasts through its coldest hour.
         let feel = pick.map(feels)
         let isBitter = a.floor < 0 && !a.wantsSnow && f((p.isNight ? feel.min() : feel.max()) ?? 10) < 22
-        if isBitter { return say(.maybe, "\(isAll ? p.title : span(pick)) is \(conditions(pick))", caution(a, pick), isAll ? nil : around(a, pick, p)) }
+        if isBitter || f(pick.map(\.temperature).max() ?? 0) < a.comfort { return say(.maybe, "\(isAll ? p.title : span(pick)) is \(conditions(pick))", caution(a, pick), isAll ? nil : around(a, pick, p)) }
         let water = q.has(#"\bsafe\b"#) && ["swimming", "the beach", "being on the water"].contains(a.name) && !q.has(#"\bpool\b"#) ? "Currents and water quality aren't in this forecast, so check locally" : nil
         return say(.yes, lead, caution(a, pick), lights(a, pick), isAll && a.dryAfter == 0 ? nil : around(a, pick, p), again, airNote(a, pick), alertNote(after: pick[0].time), snowNote(a), water)
     }
@@ -681,7 +683,7 @@ extension ForecastReplies {
             offset == 0 && q.has(#"\btonight\b"#) ? "tonight" : v.day(v.start(ofDay: offset)) + (part(offset).map { $0 == "evening" ? " night" : " \($0)" } ?? "")
         }
         let name = title(winner.offset), other = title(loser.offset)
-        let isMove = q.has(#"\b(move|switch|change|postpone|push|reschedule|wait|delay|cancel)\b"#)
+        let isMove = q.isRescheduling
         let isClose = winner.works == loser.works && abs(winner.cost - loser.cost) < 2.5
         let lead = isMove ? nil : isClose ? "They look about the same, with a slight edge to \(name)" : "\(name) looks better than \(other)"
         let day = period(loser.offset)
