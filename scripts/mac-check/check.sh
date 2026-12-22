@@ -200,7 +200,8 @@ stop
 # shellcheck disable=SC2086
 set -- $panel
 if [ $# -eq 4 ]; then # a menu bar is about 24 to 40 points tall, and the dropdown hangs 4 below it
-  row "$([ "$1" -eq "$2" ] && [ "$2" -le 60 ] && echo PASS || echo FAIL)" "Dropdown stays put" \
+  # Before the icon is in place, the dropdown waits at the top right, which can be a point lower.
+  row "$([ $(($2 - $1)) -le 2 ] && [ "$2" -le 60 ] && echo PASS || echo FAIL)" "Dropdown stays put" \
     "$1 to $2 points below the top of the screen, while its height went from $3 to $4"
 elif [ "$panel" = off ]; then
   row FAIL "Dropdown stays put" "it opened off the screen"

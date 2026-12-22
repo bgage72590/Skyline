@@ -38,17 +38,19 @@ public enum DropdownPlacement {
     public static let screenInset: Double = 8
 
     /// Until macOS puts a new status item in the menu bar, its window waits at the bottom left corner
-    /// of the screen. A panel hung from there is below the screen.
-    public static func isInMenuBar(_ status: DropdownBox, visible: DropdownBox) -> Bool {
-        status.maxY >= visible.maxY
+    /// of the screen, and then slides up into place. A panel hung from there is below the screen, or too
+    /// low. In place, the item reaches the top of the screen, even when the menu bar hides itself.
+    public static func isInMenuBar(_ status: DropdownBox, screenTop: Double) -> Bool {
+        status.maxY >= screenTop - 2
     }
 
     /// `content` contributes only its width and height. `status` is the status item's current
     /// screen rect (nil before the item exists). `visible` is the visible frame of the screen
-    /// that contains the item. The top of the result is `status.minY - gap` for every height, or
-    /// the top right of the screen while the item isn't in the menu bar.
-    public static func frame(content: DropdownBox, status item: DropdownBox?, visible: DropdownBox) -> DropdownBox {
-        let status = item.flatMap { isInMenuBar($0, visible: visible) ? $0 : nil }
+    /// that contains the item, and `screenTop` the top edge of that whole screen. The top of the
+    /// result is `status.minY - gap` for every height. While the item isn't in the menu bar, the
+    /// panel goes to the top right of the screen.
+    public static func frame(content: DropdownBox, status item: DropdownBox?, visible: DropdownBox, screenTop: Double) -> DropdownBox {
+        let status = item.flatMap { isInMenuBar($0, screenTop: screenTop) ? $0 : nil }
         let width = content.width
         let height = content.height
         let anchorX = status?.midX ?? (visible.maxX - 200)
