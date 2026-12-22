@@ -186,7 +186,7 @@ for n in 1 2; do
   start "$log" -SkylineHotkeyTest YES && shown="$("$TOOL" window "$P" 10)"
   for _ in $(seq 1 30); do grep -qE 'hotkey-test\] (PASS|FAIL)' "$log" 2>/dev/null && break; sleep 0.5; done
   if [ "$shown" != none ] && [ "$shown" != gone ] && grep -q 'hotkey-test\] PASS' "$log"; then
-    row PASS "Launch $n of 2" "window up, menu bar icon there, dropdown opens and closes"
+    row PASS "Launch $n of 2" "window up, one menu bar icon, dropdown opens and closes"
   else
     row FAIL "Launch $n of 2" "window: $shown. $(grep -h 'registered=' "$log" 2>/dev/null | cut -c1-150)"
   fi

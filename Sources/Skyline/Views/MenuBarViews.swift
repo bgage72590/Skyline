@@ -9,13 +9,6 @@ import SkylineCore
 /// offline the image is drawn at reduced strength.
 struct MenuBarLabel: View {
     let store: WeatherStore
-    /// The real status item draws this image itself. The short-lived menu extra that captures
-    /// `openWindow` passes false so it does not add a second icon.
-    var showsImage: Bool = true
-    /// Called on the next main turn after the window and settings actions are registered.
-    var onReady: (() -> Void)? = nil
-    @Environment(\.openWindow) private var openWindow
-    @Environment(\.openSettings) private var openSettings
 
     struct Spec: Equatable {
         var symbol: String
@@ -24,25 +17,8 @@ struct MenuBarLabel: View {
         var key: String { symbol + "|" + text + (dimmed ? "|d" : "") }
     }
 
-    var body: some View {
-        labelContent
-            .onAppear {
-                // The label lives as long as the app, so the Dock icon, a relaunch and Shortcuts can
-                // reopen the window even before the dropdown or window has ever been shown (batch 6).
-                // Settings uses the same scene action: showSettingsWindow: does nothing with no window.
-                let open = openWindow
-                AppActions.openMainWindow = { open(id: SceneID.main) }
-                let showSettings = openSettings
-                AppActions.openSettings = { showSettings() }
-                // The extra can leave on the next turn. The actions above are values and stay.
-                DispatchQueue.main.async { MainActor.assumeIsolated { onReady?() } }
-            }
-    }
-
-    @ViewBuilder private var labelContent: some View {
-        if !showsImage {
-            Color.clear.frame(width: 1, height: 1)
-        } else if let image = store.menuBarImage {
+    @ViewBuilder var body: some View {
+        if let image = store.menuBarImage {
             Image(nsImage: image)
         } else if let spec = store.menuBarLabelSpec {
             Label(spec.text, systemImage: spec.symbol)

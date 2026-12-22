@@ -8,16 +8,12 @@ struct SkylineApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var store: WeatherStore
     @State private var updates = UpdateActivity.shared
-    /// Present only long enough for MenuBarLabel to capture openWindow and openSettings.
-    /// The dropdown itself is an NSPanel owned by MenuBarController.
-    @State private var swiftUIMenuBarInstalled: Bool
 
     init() {
         if CommandLine.arguments.contains("-SkylineStartProbe") {
             StartProbeRunner.exit()
         }
         // L23: start the request-rate clock at launch, not at the first request.
-        _swiftUIMenuBarInstalled = State(initialValue: true)
         _ = RequestStats.shared
         let created = WeatherStore.forApp()
         _store = State(initialValue: created)
@@ -37,7 +33,7 @@ struct SkylineApp: App {
         // for a manual launch; a login launch leaves it uncreated.
         .defaultLaunchBehavior(.suppressed)
         .commands {
-            CommandGroup(replacing: .newItem) {}
+            SceneActionCommands()
             CommandGroup(after: .appInfo) {
                 Button(updates.downloadingTitle ?? "Update Skyline…") {
                     UpdateAlerts.check()
@@ -90,16 +86,7 @@ struct SkylineApp: App {
             }
         }
 
-        // Not the dropdown. MenuBarExtra(.window) keeps one window for the process lifetime;
-        // on macOS 27 that window grows from the bottom-left and the status item's expanded
-        // session stays active after the panel resigns key to the main window. The label
-        // removes this extra once the scene actions are stored.
-        MenuBarExtra(isInserted: $swiftUIMenuBarInstalled) {
-            Button("Open Skyline") { AppActions.presentMainWindow() }
-        } label: {
-            MenuBarLabel(store: store, showsImage: false, onReady: { swiftUIMenuBarInstalled = false })
-        }
-
+        // There is no MenuBarExtra on purpose. MenuBarController owns the menu bar icon and its dropdown.
         Settings {
             SettingsView()
                 .environment(store)
@@ -111,14 +98,31 @@ enum SceneID {
     static let main = "main"
 }
 
+/// Gives `AppActions` the actions that open the main window and Settings. SwiftUI builds the menus at launch even
+/// when no window opens, as at login. A short-lived MenuBarExtra used to do this, but macOS never took it away
+/// again, and it stayed in the menu bar as a blank space.
+private struct SceneActionCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some Commands {
+        let _ = AppActions.register(openWindow, openSettings)
+        CommandGroup(replacing: .newItem) {}
+    }
+}
+
 /// Bridges AppKit lifecycle events that SwiftUI scenes don't expose.
 @MainActor
 enum AppActions {
-    /// Set by views that have access to `openWindow`, used when the Dock icon is clicked with no window open.
+    /// Set by the menus and the main window, used when the Dock icon is clicked with no window open.
     static var openMainWindow: (() -> Void)?
-    /// Set by MenuBarLabel from the menu-bar scene. `showSettingsWindow:` does not present Settings
-    /// when Skyline has no window.
+    /// `showSettingsWindow:` does not present Settings when Skyline has no window.
     static var openSettings: (() -> Void)?
+
+    static func register(_ openWindow: OpenWindowAction, _ openSettings: OpenSettingsAction) {
+        openMainWindow = { openWindow(id: SceneID.main) }
+        self.openSettings = { openSettings() }
+    }
 
     /// Regular policy first, then the registered opener. An accessory app will not show a reused
     /// window, and the visibility reader then never reports the open.
@@ -306,7 +310,7 @@ struct LaunchEventSnapshot {
 }
 
 /// Clock and decision from did-finish, shared with the QA hooks. The window opens through
-/// `AppActions.openMainWindow`, which MenuBarLabel registers; that registration stays where it is.
+/// `AppActions.openMainWindow`, which SceneActionCommands registers.
 @MainActor
 enum SlimLaunchRuntime {
     static var didFinishAt = Date()
@@ -314,7 +318,7 @@ enum SlimLaunchRuntime {
     static var handlerMissing = false
 
     /// Poll on the main actor. A nested run loop in the common-modes pseudo-mode returns immediately
-    /// and busy-spins, so MenuBarLabel never gets a turn to register the handler.
+    /// and busy-spins, so SwiftUI never gets a turn to build the menus, which register the handler.
     static func waitForHandler(seconds: TimeInterval = 2) async -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
         while AppActions.openMainWindow == nil {

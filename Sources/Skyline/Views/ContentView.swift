@@ -22,10 +22,7 @@ struct ContentView: View {
         .background(WindowVisibilityReader(onChange: { visible in store.setMainWindowVisible(visible) },
                                            onOpenChange: { open in store.setMainWindowOpen(open) }))
         .onAppear {
-            let open = openWindow
-            AppActions.openMainWindow = { open(id: SceneID.main) }
-            let showSettings = openSettings
-            AppActions.openSettings = { showSettings() }
+            AppActions.register(openWindow, openSettings)
             AppActions.installSpaceShortcut(store: store)
         }
     }

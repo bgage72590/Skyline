@@ -24,6 +24,13 @@ struct ForecastRepliesTests {
         Ask("Will the roads be ok Thursday morning?", "Yes, but take it slow.", ["48 mph"]),
         Ask("Is it a bad idea to run Thursday morning?", "Yes.", ["Rain"]),
         Ask("Can I go without a coat Thursday?", "No.", ["32°F"]),
+        // Moving a plan to a day, or moving a couch, isn't calling something off.
+        Ask("should we move the piano tomorrow", "Yes.", ["looks good for moving", "4 PM tomorrow"]),
+        Ask("would it be better to move practice to friday", "Yes.", ["Friday looks good"]),
+        Ask("should we move the couch thursday or saturday", "Saturday looks better", ["2 PM Thursday"], not: ["Yes"]),
+        Ask("should we move the picnic from thursday to saturday", "Yes.", ["Saturday"]),
+        Ask("should we postpone the game", "No.", ["Today looks good"]),
+        Ask("do we need to move the furniture inside before the storm", "Yes.", ["6 AM Thursday", "48 mph"]),
         Ask("Will the power stay on Thursday?", "Possibly.", ["48 mph"]),
         Ask("My mom walks to mass every morning at 7. Should I tell her to stay home Thursday because of ice?", "No.", ["no ice", "But rain", "48 mph"]),
         Ask("it doesnt warm up at all after christmas does it", "Sunday is warmer", ["39°F", "41°F"]),
@@ -117,6 +124,27 @@ struct ForecastRepliesTests {
         Ask("my son has asthma, is the air ok for soccer practice at 6:15", nil, ["112", "inhaler"], not: ["Yes"])
     ])
     func july(_ ask: Ask) { check(ask, Self.july) }
+
+    /// Apple's model, on a MacBook, said almost every plan needs mild, clear daylight, ice skating included. Its guess
+    /// may soften an answer. It doesn't rule out a cold day, a cloudy one, or an evening.
+    @Test func whatTheModelThinksAPlanNeeds() {
+        func say(_ question: String, _ warmth: AskReading.Warmth = .mild, clear: Bool = false) -> String {
+            let reading = AskReading(subject: .plan, isOutdoors: true, needsCalm: clear, needsClearSky: clear, warmth: warmth, light: .day)
+            return ForecastReplies(AskQuestion(question, Self.december)).answer(reading).text
+        }
+        for question in ["can the kids set up a lemonade stand saturday", "is saturday alright for tai chi in the park", "can I do cartwheels in the meadow sunday"] {
+            let text = say(question)
+            #expect(text.hasPrefix("Possibly.") && text.contains("bundle up"), "\(question): \(text)")
+        }
+        let skating = say("We have skating tickets at Bryant Park on the 28th, what's it looking like?")
+        #expect(skating.hasPrefix("Monday is dry") && skating.contains("41°F"), "\(skating)")
+        let cloudy = say("should I bring my drum set to the open air jam friday", clear: true)
+        #expect(cloudy.hasPrefix("Possibly. 11 AM to 4 PM Friday is dry, cloudy"), "\(cloudy)")
+        #expect(!say("can the band rehearse in the courtyard tonight").contains("It's dark"))
+        // Clouds do matter to someone who wants to see the sky, and T-shirt weather is out of the question.
+        #expect(say("could we see the space station go over friday", .any, clear: true).hasPrefix("No."))
+        #expect(say("can we have a water balloon fight saturday", .warm).hasPrefix("No. It only reaches 33°F"))
+    }
 
     /// Questions where a wrong answer could hurt someone. They're asked of both weeks.
     @Test(arguments: [
