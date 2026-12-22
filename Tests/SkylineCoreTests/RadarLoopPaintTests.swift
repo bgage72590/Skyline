@@ -96,6 +96,49 @@ struct RadarLoopPaintTests {
         #expect(cache.picture(token: token, covering: zoomed) == nil)
     }
 
+    @Test func aLateSnowMaskRepaintsOnlyTheFramesPaintedWithoutIt() {
+        let cache = RadarFrameCache<Int>()
+        let request = RadarRenderRequest(mapX: 0, mapY: 0, mapWidth: 1000, mapHeight: 640, width: 32, height: 20, smooth: true)
+        let generation = UUID()
+        let early = Date(timeIntervalSince1970: 1_800_000_000), late = early.addingTimeInterval(120)
+        func token(_ i: Int) -> RadarFrameToken { RadarFrameToken(generation: generation, index: i) }
+        // First pass: frames 0 and 1 painted before their masks, frame 2 with its mask, 3 has none.
+        cache.store(100, token: token(0), request: request, bytes: 8, pendingPrecip: early)
+        cache.store(101, token: token(1), request: request, bytes: 8, pendingPrecip: late)
+        cache.store(102, token: token(2), request: request, bytes: 8)
+        cache.store(103, token: token(3), request: request, bytes: 8)
+        // The mask for frame 0 lands. Only frame 0 needs painting again.
+        #expect(cache.dropPending(precipSlot: early) == 1)
+        #expect(cache.picture(token: token(0), covering: request) == nil)
+        #expect(cache.picture(token: token(1), covering: request)?.picture == 101)
+        #expect(cache.picture(token: token(2), covering: request)?.picture == 102)
+        #expect(cache.picture(token: token(3), covering: request)?.picture == 103)
+        // Painted again with the mask, it stays when the same slot is reported again.
+        cache.store(200, token: token(0), request: request, bytes: 8)
+        #expect(cache.dropPending(precipSlot: early) == 0)
+        #expect(cache.picture(token: token(0), covering: request)?.picture == 200)
+        #expect(cache.dropPending(precipSlot: late) == 1)
+    }
+
+    @Test func anIdleMapKeepsOnlyTheFrameOnScreen() {
+        let cache = RadarFrameCache<Int>()
+        let generation = UUID()
+        let playback = RadarRenderRequest(mapX: 0, mapY: 0, mapWidth: 1000, mapHeight: 640, width: 1600, height: 1000, smooth: true)
+        let rest = RadarRenderRequest(mapX: 0, mapY: 0, mapWidth: 1000, mapHeight: 640, width: 3000, height: 2000, smooth: true)
+        for index in 0..<13 {
+            cache.store(index, token: RadarFrameToken(generation: generation, index: index), request: playback,
+                        bytes: RadarPaintBudget.playbackFrameBytes)
+        }
+        let shown = RadarFrameToken(generation: generation, index: 5)
+        cache.store(50, token: shown, request: rest, bytes: RadarPaintBudget.restFrameBytes) // the paused, sharp picture
+        cache.trim(keeping: shown)
+        #expect(cache.count == 1)
+        #expect(cache.picture(token: shown, covering: rest)?.picture == 50)
+        #expect(cache.occupiedBytes == RadarPaintBudget.restFrameBytes)
+        cache.trim(keeping: nil)
+        #expect(cache.count == 0)
+    }
+
     @Test func stillFramesAreEvictedBeforeTheLoop() {
         let cache = RadarFrameCache<Int>(byteBudget: RadarPaintBudget.extraBytes)
         let generation = UUID()

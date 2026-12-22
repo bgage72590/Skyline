@@ -1031,8 +1031,12 @@ final class RadarLayerView: NSView {
         wantsLayer = true
         layer?.masksToBounds = true
         retryObserver = NotificationCenter.default.addObserver(forName: RadarImageCache.retryNotification, object: nil,
-                                                               queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.retryMissingTiles() }
+                                                               queue: .main) { [weak self] note in
+            let slot = note.userInfo?[RadarImageCache.precipSlotKey] as? Date
+            MainActor.assumeIsolated {
+                if let slot { self?.precipMaskArrived(slot) }
+                self?.retryMissingTiles()
+            }
         }
     }
 
@@ -1086,9 +1090,21 @@ final class RadarLayerView: NSView {
     }
 
     /// Playback started/stopped needing the whole loop. The tile zoom is kept; only the bitmap size
-    /// changes while the loop is moving.
+    /// changes while the loop is moving. Once the loop is let go (45 s after the last play or scrub, or
+    /// the window hides), only the picture on screen stays, like the tiles.
     func loopHoldChanged() {
+        if playback?.holdsLoop != true {
+            let shown = active.flatMap { g in shownFrame.map { paintToken(g, $0) } }
+            frameCache.trim(keeping: shown)
+        }
         updateTiles(allowZoomChange: false)
+    }
+
+    /// The MRMS snow and hail mask for `slot` arrived. Pictures painted without it are dropped, so the
+    /// frame on screen is painted again now (`retryMissingTiles`) and the others on their next pass.
+    private func precipMaskArrived(_ slot: Date) {
+        precipArrivals[slot, default: 0] += 1
+        frameCache.dropPending(precipSlot: slot)
     }
 
     // MARK: Playback connection
@@ -1321,7 +1337,7 @@ final class RadarLayerView: NSView {
     /// While the loop plays, paints the next uncached frame for the same view so the step to it is a
     /// swap. One frame ahead; the cache keeps every frame of this view after the first pass.
     private func prepareNextGrid(after i: Int, in g: Generation) {
-        guard playback?.isPlaying == true, follows, g.frames.count > 1 else { return }
+        guard playback?.isRunning == true, follows, g.frames.count > 1 else { return }
         let next = (i + 1) % g.frames.count
         guard g.hasGrid(next), let request = gridRequest(g, next) else { return }
         let token = paintToken(g, next)
@@ -1337,6 +1353,7 @@ final class RadarLayerView: NSView {
         let epoch = paintEpoch.begin(token)
         inFlight[token] = request
         let job = gridJob(g, i)
+        let arrivals = job.precipSlot.map { precipArrivals[$0, default: 0] } ?? 0
         let site = job.site
         let source = job.source
         let epochs = paintEpoch
@@ -1344,26 +1361,34 @@ final class RadarLayerView: NSView {
             let painted = await job.paint(request) { epochs.isLive(token, epoch) }
             DispatchQueue.main.async { [weak self, weak g] in
                 guard let self, let g else { return }
-                self.finishPaint(painted, token: token, request: request, epoch: epoch, generation: g, index: i,
-                                 site: site, source: source)
+                self.finishPaint(painted, token: token, request: request, epoch: epoch, arrivals: arrivals,
+                                 generation: g, index: i, site: site, source: source)
             }
         }
     }
 
-    private func finishPaint(_ painted: RadarGridPicture?, token: RadarFrameToken, request: RadarRenderRequest,
-                             epoch: Int, generation g: Generation, index i: Int, site: String, source: RadarPictureSource) {
+    private func finishPaint(_ paint: RadarGridPaint, token: RadarFrameToken, request: RadarRenderRequest,
+                             epoch: Int, arrivals: Int, generation g: Generation, index i: Int, site: String,
+                             source: RadarPictureSource) {
         guard paintEpoch.isLive(token, epoch) else { return }
         inFlight[token] = nil
-        guard let painted else {
+        guard let painted = paint.picture else {
             if active === g, shownFrame == i {
                 SkylineLog.radarLevel2("radar level2 site=\(site) index=\(i) source=\(source == .mrms ? "mrms" : "level2") draw=failed")
             }
             return
         }
-        frameCache.store(painted, token: token, request: request, bytes: painted.image.width * painted.image.height * 4)
+        // The snow and hail mask landed while this was painting without it. Show it for now, but paint
+        // the frame once more with the mask instead of keeping this picture.
+        let late = paint.pendingPrecip.map { precipArrivals[$0, default: 0] != arrivals } ?? false
+        let again = late && precipRepaints.insert(token).inserted
+        if !again {
+            frameCache.store(painted, token: token, request: request,
+                             bytes: painted.image.width * painted.image.height * 4, pendingPrecip: paint.pendingPrecip)
+        }
         guard active === g, shownFrame == i else { return }
         show(painted, request: request, source: source, token: Self.token(g, i), generation: g, index: i, cached: false)
-        prepareNextGrid(after: i, in: g)
+        if again { presentGrid(g, i) } else { prepareNextGrid(after: i, in: g) }
     }
 
     private func pictureSource(_ g: Generation, _ i: Int) -> RadarPictureSource {
@@ -1392,8 +1417,9 @@ final class RadarLayerView: NSView {
             ?? (g.mrms[i].map { $0.spec.delta * 111_000 * cos(centre.latitude * .pi / 180) } ?? 1_000)
         let scale = Double(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
         // A moving loop paints at most one pixel per point and under the playback cap. Pausing or
-        // finishing a scrub paints the frame on screen at the still-frame scale.
-        let moving = follows && (playback?.isPlaying == true || playback?.isScrubbingRadar == true)
+        // finishing a scrub paints the frame on screen at the still-frame scale. Play pressed while
+        // the loop is still loading is not moving yet: the frame waiting on screen stays sharp.
+        let moving = follows && (playback?.isRunning == true || playback?.isScrubbingRadar == true)
         let ppp = RadarRenderRequest.pixelsPerPoint(dataMeters: dataMeters, pointMeters: pointMeters,
                                                     backingScale: scale, smooth: smooth, playing: moving)
         let cap = moving ? RadarPaintBudget.playbackMaxPixels : RadarPaintBudget.restMaxPixels
@@ -1459,6 +1485,10 @@ final class RadarLayerView: NSView {
     private let paintEpoch = RadarPaintEpoch()
     /// Requests whose paint has been queued or is running.
     private var inFlight: [RadarFrameToken: RadarRenderRequest] = [:]
+    /// Times each snow and hail mask has arrived, so a paint can tell one landed while it ran.
+    private var precipArrivals: [Date: Int] = [:]
+    /// Frames already painted again for a mask that landed mid-paint; once each per set of scans.
+    private var precipRepaints: Set<RadarFrameToken> = []
 
     private static func token(_ g: Generation, _ i: Int) -> AnyHashable { AnyHashable([ObjectIdentifier(g).hashValue, i]) }
 
@@ -1665,6 +1695,8 @@ final class RadarLayerView: NSView {
         paintEpoch.invalidateAll()
         inFlight.removeAll()
         frameCache.removeAll()
+        precipArrivals.removeAll()
+        precipRepaints.removeAll()
     }
 
     private func applyAlphas() {

@@ -31,6 +31,8 @@ final class RadarImageCache {
     static let missingTTL: TimeInterval = 120
     /// Posted (main queue) when failed tiles should be requested again: wake, network back, back-off over.
     static let retryNotification = Notification.Name("SkylineRadarRetryTiles")
+    /// `userInfo` key: the slot (`Date`) of an MRMS snow and hail mask that just arrived.
+    static let precipSlotKey = "precipSlot"
     private var retryScheduled = false
     private let pathMonitor = NWPathMonitor()
     private var lastPathSatisfied = true
@@ -82,8 +84,8 @@ final class RadarImageCache {
         maskStore = RadarQCMaskStore { url in await Self.fetchMaskAlpha(session: s, url: url) }
         rasterStore = RadarRasterStoreBox(RidgeRasterStore { url in await Self.fetchData(session: s, url: url) })
         precipStore = PrecipFlagStore(fetch: { url in await Self.fetchData(session: s, url: url, maxBytes: 1 << 20) },
-                                      onResolved: { _ in
-            DispatchQueue.main.async { MainActor.assumeIsolated { RadarImageCache.shared.precipMaskArrived() } }
+                                      onResolved: { slot in
+            DispatchQueue.main.async { MainActor.assumeIsolated { RadarImageCache.shared.precipMaskArrived(slot) } }
         })
         // Decoded RGBA bytes; live tiles are held by the radar view anyway, so this bridges tiles pruned
         // after a pan and re-requested on pan-back without a network trip (24 MB ≈ 96 tiles; restored
@@ -144,11 +146,11 @@ final class RadarImageCache {
     /// The radar window became visible again: re-request tiles whose back-off expired while it was hidden.
     /// A precip mask landed. Provisional tiles that have not given up are asked again, so the typed
     /// tile replaces the normal-coloured one. A tile that already exhausted its retries stays untyped.
-    func precipMaskArrived() {
+    func precipMaskArrived(_ slot: Date) {
         for key in provisional where !gaveUp.contains(key) && key.contains("pt=") {
             transient[key] = nil
         }
-        NotificationCenter.default.post(name: Self.retryNotification, object: nil)
+        NotificationCenter.default.post(name: Self.retryNotification, object: nil, userInfo: [Self.precipSlotKey: slot])
     }
 
     func precipHeldBytes() async -> Int { await precipStore.heldBytes }

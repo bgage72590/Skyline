@@ -49,11 +49,21 @@ final class RadarPaintEpoch: @unchecked Sendable {
     }
 }
 
+/// One finished paint: the picture (nil when it was skipped or there was nothing to paint), and the
+/// MRMS snow and hail slot it was painted without when that mask was not ready.
+struct RadarGridPaint: Sendable {
+    var picture: RadarGridPicture?
+    var pendingPrecip: Date?
+}
+
 /// What a background paint needs from one frame, copied so the paint never touches the view.
 struct RadarGridJob: Sendable {
     let sweep: Level2Sweep?
     let field: MRMSField?
     let template: String
+
+    /// The MRMS snow and hail slot this frame colours from, if the toggle put one on it.
+    var precipSlot: Date? { URL(string: template).flatMap { RadarPrecipTag.slot(in: $0) } }
 
     var source: RadarPictureSource { sweep != nil ? .level2 : .mrms }
     var site: String { sweep?.site ?? "USCOMP" }
@@ -62,18 +72,19 @@ struct RadarGridJob: Sendable {
     /// once only fight for those cores.
     private static let queue = DispatchQueue(label: "skyline.radar.grid", qos: .userInitiated)
 
-    /// Paints off the main thread and off Swift's cooperative pool. Nil when `wanted` is false before
-    /// the paint starts, or when the frame has nothing to paint.
-    func paint(_ request: RadarRenderRequest, wanted: @escaping @Sendable () -> Bool) async -> RadarGridPicture? {
-        let precip = await Self.precipField(template)
-        guard wanted() else { return nil }
+    /// Paints off the main thread and off Swift's cooperative pool. No picture when `wanted` is false
+    /// before the paint starts, or when the frame has nothing to paint.
+    func paint(_ request: RadarRenderRequest, wanted: @escaping @Sendable () -> Bool) async -> RadarGridPaint {
+        let precip = await precipField()
+        guard wanted() else { return RadarGridPaint(picture: nil, pendingPrecip: nil) }
         let job = self
-        return await withCheckedContinuation { done in
+        let picture: RadarGridPicture? = await withCheckedContinuation { done in
             Self.queue.async {
                 guard wanted() else { done.resume(returning: nil); return }
                 done.resume(returning: job.render(request, precip: precip).flatMap(RadarGridPicture.init))
             }
         }
+        return RadarGridPaint(picture: picture, pendingPrecip: precip == nil ? precipSlot : nil)
     }
 
     private func render(_ request: RadarRenderRequest, precip: PrecipFlagField?) -> RadarImage? {
@@ -82,10 +93,10 @@ struct RadarGridJob: Sendable {
         return nil
     }
 
-    /// The frame's snow and hail classes when that MRMS mask is cached; a miss starts its fetch and
-    /// paints rain colours until the next paint.
-    private static func precipField(_ template: String) async -> PrecipFlagField? {
-        guard let url = URL(string: template), let slot = RadarPrecipTag.slot(in: url) else { return nil }
+    /// The frame's snow and hail classes when that MRMS mask is cached. A miss starts its fetch and
+    /// paints rain colours; the caller keeps the slot and paints again once the mask arrives.
+    private func precipField() async -> PrecipFlagField? {
+        guard let slot = precipSlot else { return nil }
         let store = await MainActor.run { RadarImageCache.shared.precipStore }
         await store.demand(slot: slot)
         return await store.fieldIfReady(slot: slot)

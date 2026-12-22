@@ -39,6 +39,10 @@ public struct RadarCachedPaint<Picture: Sendable>: Sendable {
 /// Painted loop frames. The second pass over the same frames and the same view returns the stored
 /// picture instead of painting again. Least-recently-used entries are dropped to stay within the
 /// byte budget; a still-frame picture is dropped before a playback one.
+///
+/// A picture painted before its frame's MRMS snow and hail mask was ready is stored with that mask's
+/// slot (`pendingPrecip`): it is right for now, but wrong once the mask lands. `dropPending` removes
+/// exactly those pictures when the mask arrives, so the next pass paints them with snow and hail.
 public final class RadarFrameCache<Picture: Sendable>: @unchecked Sendable {
     private struct Slot {
         var token: RadarFrameToken
@@ -46,6 +50,7 @@ public final class RadarFrameCache<Picture: Sendable>: @unchecked Sendable {
         var picture: Picture
         var bytes: Int
         var use: Int
+        var pendingPrecip: Date?
     }
 
     private let lock = NSLock()
@@ -97,7 +102,10 @@ public final class RadarFrameCache<Picture: Sendable>: @unchecked Sendable {
         return painted
     }
 
-    public func store(_ picture: Picture, token: RadarFrameToken, request: RadarRenderRequest, bytes: Int) {
+    /// `pendingPrecip`: the snow and hail slot this picture was painted without, if its mask was not
+    /// ready. Nil when it was painted with the mask, or the frame has none.
+    public func store(_ picture: Picture, token: RadarFrameToken, request: RadarRenderRequest, bytes: Int,
+                      pendingPrecip: Date? = nil) {
         guard bytes > 0 else { return }
         lock.lock(); defer { lock.unlock() }
         clock += 1
@@ -105,10 +113,29 @@ public final class RadarFrameCache<Picture: Sendable>: @unchecked Sendable {
             slots[index].picture = picture
             slots[index].bytes = bytes
             slots[index].use = clock
+            slots[index].pendingPrecip = pendingPrecip
         } else {
-            slots.append(Slot(token: token, request: request, picture: picture, bytes: bytes, use: clock))
+            slots.append(Slot(token: token, request: request, picture: picture, bytes: bytes, use: clock,
+                              pendingPrecip: pendingPrecip))
         }
         evictLocked()
+    }
+
+    /// The mask for `slot` arrived: drops the pictures painted without it. Returns how many.
+    @discardableResult
+    public func dropPending(precipSlot slot: Date) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        let before = slots.count
+        slots.removeAll { $0.pendingPrecip == slot }
+        return before - slots.count
+    }
+
+    /// The loop is no longer held: keeps only the most recently used picture of `token` (the frame on
+    /// screen), or nothing when it is nil.
+    public func trim(keeping token: RadarFrameToken?) {
+        lock.lock(); defer { lock.unlock() }
+        let kept = slots.filter { $0.token == token }.max { $0.use < $1.use }
+        slots = kept.map { [$0] } ?? []
     }
 
     public func removeAll() {
