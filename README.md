@@ -7,11 +7,16 @@ interactive MapKit map with an animated timeline. No API keys, nothing paid.
 
 ## Build / install
 
+**The short way:** on the MacBook Neo, double-click **Update Skyline.command** (its first run puts a link to it
+on the Desktop). It gets the newest `main`, backs up your settings and the installed app to
+`~/SkylinePrefsBackup`, then builds and installs. Answer y and it publishes too, and the other Macs update themselves.
+
 ```bash
 ./build-app.sh            # swift build (release) → build/Skyline.app → sign (Neo leaf only) →
                           # quit that exact app → replace /Applications/Skyline.app → launch
 ./build-app.sh --publish # the same, then zip to iCloud Drive/Skyline/Skyline.zip
 swift build && swift test # dev loop
+scripts/mac-check/check.sh # before publishing: radar CPU and memory, launching, the dropdown, the on-device model
 ```
 
 A plain `./build-app.sh` does not publish. Publishing is `--publish` (the default build) or
