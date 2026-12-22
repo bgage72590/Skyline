@@ -81,6 +81,24 @@ struct RadarMapStyleTests {
         #expect(light.0 != dark.0 || light.1 != dark.1 || light.2 != dark.2)
     }
 
+    /// The brighter dark map's land is teal-green (sampled from the app on macOS 27), close to the old
+    /// light-rain green. Build 225 measured 2.17:1 for light rain over inland Florida.
+    @Test func lightRainStandsOutOnTheDarkMapsGreenLand() {
+        let forest = (16.0, 111.0, 103.0)
+        let opacity = 0.8 // the app's default radar opacity
+        var last = 0.0
+        for dbz in stride(from: 10.0, through: 35, by: 1) {
+            let c = RadarPalette.color(dbz: dbz)
+            let a = Double(c.3) / 255 * opacity
+            let painted = (Double(c.0) * a + forest.0 * (1 - a), Double(c.1) * a + forest.1 * (1 - a),
+                           Double(c.2) * a + forest.2 * (1 - a))
+            let ratio = Self.contrast(painted, forest)
+            if dbz >= 15 { #expect(ratio >= 2.2, "rain \(dbz) dBZ contrast \(ratio)") }
+            #expect(ratio > last - 0.01, "rain \(dbz) dBZ is fainter than lighter rain")
+            last = ratio
+        }
+    }
+
     /// A flurry and a heavy band must not be the same blue: each 5 dBZ of snow looks different, and
     /// heavier snow is never lighter.
     @Test func heavierSnowLooksHeavierOnTheLightMap() {

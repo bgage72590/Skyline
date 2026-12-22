@@ -33,13 +33,13 @@ public enum RadarPalette {
 
     /// Rain (and untyped echo). Transparent at 5 dBZ, so clear-air return and clutter stay off the map.
     public static let rain: [Stop] = [
-        Stop(5, 80, 180, 160, 0),
-        Stop(10, 78, 186, 150, 0.38),
-        Stop(15, 66, 196, 118, 0.60),
-        Stop(20, 56, 206, 86, 0.78),
-        Stop(25, 48, 214, 64, 0.90),
-        Stop(30, 70, 226, 52, 0.97),
-        Stop(35, 180, 230, 40),
+        Stop(5, 130, 240, 160, 0),
+        Stop(10, 130, 240, 160, 0.42),
+        Stop(15, 118, 242, 132, 0.68),
+        Stop(20, 100, 240, 100, 0.84),
+        Stop(25, 80, 234, 66, 0.94),
+        Stop(30, 118, 236, 48, 0.98),
+        Stop(35, 186, 232, 40),
         Stop(38, 248, 228, 40),
         Stop(42, 255, 196, 32),
         Stop(46, 255, 138, 32),

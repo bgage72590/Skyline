@@ -310,6 +310,8 @@ final class RadarMapContainer: NSView {
         // Copy: MKMapCamera is a reference, and replacing the configuration can move the live one.
         let saved = appliedStyle == nil ? nil : map.camera.copy() as? MKMapCamera
         appliedStyle = style
+        rangeRings.applyMapStyle(style)
+        alertOverlay.applyMapStyle(style)
         map.appearance = NSAppearance(named: style == .light ? .aqua : .darkAqua)
         let config = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .default)
         config.pointOfInterestFilter = .excludingAll
@@ -394,16 +396,22 @@ final class AlertOverlayView: NSView {
     struct Shape: Equatable {
         let id: String
         let rings: [[Coordinate]]
-        let color: CGColor
+        private let severity: AlertSeverity
 
         init(alert: WeatherAlert) {
             id = alert.id
             rings = alert.polygons
-            color = switch alert.severity {
+            severity = alert.severity
+        }
+
+        /// Yellow and white disappear on the light map, so the outlines there are darker.
+        func color(on style: RadarMapStyle) -> CGColor {
+            let light = style == .light
+            return switch severity {
             case .extreme: NSColor.systemRed.cgColor
-            case .severe: NSColor.systemOrange.cgColor
-            case .moderate: NSColor.systemYellow.cgColor
-            case .minor, .unknown: NSColor.white.cgColor
+            case .severe: (light ? NSColor(srgbRed: 0.80, green: 0.36, blue: 0, alpha: 1) : .systemOrange).cgColor
+            case .moderate: (light ? NSColor(srgbRed: 0.56, green: 0.40, blue: 0, alpha: 1) : .systemYellow).cgColor
+            case .minor, .unknown: (light ? NSColor(srgbRed: 0.25, green: 0.25, blue: 0.28, alpha: 1) : .white).cgColor
             }
         }
         static func == (a: Shape, b: Shape) -> Bool { a.id == b.id && a.rings == b.rings }
@@ -417,6 +425,7 @@ final class AlertOverlayView: NSView {
     private var layers: [String: CAShapeLayer] = [:]
     private var paths: [String: CGPath] = [:]
     private var clickRecognizer: NSClickGestureRecognizer?
+    private var mapStyle = RadarMapStyle.dark
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -461,6 +470,21 @@ final class AlertOverlayView: NSView {
         return nil
     }
 
+    func applyMapStyle(_ style: RadarMapStyle) {
+        guard style != mapStyle else { return }
+        mapStyle = style
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for shape in shapes { layers[shape.id].map { paint(shape, on: $0) } }
+        CATransaction.commit()
+    }
+
+    private func paint(_ shape: Shape, on l: CAShapeLayer) {
+        let color = shape.color(on: mapStyle)
+        l.strokeColor = color
+        l.fillColor = color.copy(alpha: shape.id == focused ? 0.22 : 0.10)
+    }
+
     func setAlerts(_ new: [Shape], focused newFocus: String?) {
         let withOutlines = new.filter { !$0.rings.isEmpty }
         guard withOutlines != shapes || newFocus != focused else { return }
@@ -479,8 +503,7 @@ final class AlertOverlayView: NSView {
                 return l
             }()
             let isFocused = shape.id == focused
-            l.strokeColor = shape.color
-            l.fillColor = shape.color.copy(alpha: isFocused ? 0.22 : 0.10)
+            paint(shape, on: l)
             l.lineWidth = isFocused ? 3 : 1.6
             l.lineJoin = .round
             l.lineDashPattern = isFocused ? nil : [6, 3]
@@ -548,6 +571,17 @@ final class RangeRingsOverlay: NSView {
 
     private var screenScale: CGFloat {
         window?.screen?.backingScaleFactor ?? 2
+    }
+
+    /// White rings and labels vanish on the light map, so they are dark there.
+    func applyMapStyle(_ style: RadarMapStyle) {
+        let light = style == .light
+        let ink: NSColor = light ? .black : .white
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for ring in ringLayers { ring.strokeColor = ink.withAlphaComponent(light ? 0.5 : 0.35).cgColor }
+        for label in labels { label.foregroundColor = ink.withAlphaComponent(light ? 0.75 : 0.7).cgColor }
+        CATransaction.commit()
     }
 
     func setCenter(_ c: Coordinate) {
