@@ -79,6 +79,9 @@ public enum ForecastAssistantCopy {
         }
     }
 
+    /// Something that could hurt someone, and that no rule here knows about.
+    static let notWeather = "I can only speak for the weather, and this could be about someone's safety. If anyone is hurt or in danger, call 911. Otherwise, ask someone who knows, like a doctor or your fire department."
+
     /// A question the forecast does not cover. No temperature or other unrelated fact.
     public static func uncovered() -> String {
         "I can't answer that from the forecast. Try asking about rain or snow, sun and clouds, what to wear, the best day for something, or the weekend."

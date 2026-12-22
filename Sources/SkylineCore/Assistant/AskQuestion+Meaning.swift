@@ -8,6 +8,8 @@ extension AskQuestion {
     /// "is it too hot to run?", "should we move it inside?"
     var asksTrouble: Bool {
         guard !isMovedTo else { return false }
+        // "Any reason we shouldn't hike?"
+        if has(#"\b(any|a|is there|see) (good )?reason (i|we|not|to (not|cancel|wait|stay|skip|worry))\b"#) { return true }
         return has(#"\b(problems?|issues?|trouble|worr(y|ied|ying)|concern(ed|s)?|nervous|dangerous|risky|unsafe|hazardous|sketchy|treacherous|mistake|regret\w*|crazy|stupid|dumb|insane|miserable|awful|horrible|terrible|brutal|rough|bad|nightmare|sucks?|soaked|drenched|sweat(y|ing)?|muddy|soggy|stuck|stranded|pushing (it|my luck|our luck))\b"#)
             || has(#"\b(ruin|spoil|affect|impact|delay|cancel|postpone|reschedul|interfer|interrupt|disrupt)\w*\b|\b(get in the way|mess(es|ed)? (up|with)|call(ed)? (it )?off|rain(ed)? (out|on)|push(ed)? (it )?back|slow (me|us|it|things|traffic|down)|hold (me|us) up)\b"#)
             || has(#"\bmake (me|us|him|her|them|my \w+|the \w+) (sick|ill|faint|pass out)\b|\bget (sick|heat ?stroke|sunburn\w*|burned)\b"#)
@@ -37,19 +39,23 @@ extension AskQuestion {
 
     /// "Thinking of taking the dog to the park": a plan, with no question in it.
     var isPlan: Bool {
-        !isYesNo && !AskQuestion.matches(#"\b(?:how|what|whats|when|which|where|why|who)\b(?! (?:long|far|late) (?:can|could|should|is it)| (?:about|if)\b)"#, raw) && AskQuestion.matches(#"\b(?:going to|gonna|plan(?:ning)?|thinking (?:of|about)|about to|want(?:s|ing)? to|heading|i will|we will|taking|letting|leaving|figured|figure|might|supposed to|have to|trying to)\b"#, raw)
+        // "Biking home in ten, got a rain jacket."
+        if !original.contains("?"), AskQuestion.matches(#"^ (?:(?:just|still|ok|okay|so|about|we are|i am|im|were) )*(?:going |gonna go |out )?(?:bik|runn|jogg|walk|hik|driv|rid|swimm|golf|paddl|kayak|boat|fish|camp|climb|work|mow|garden|tak|leav|lett|wear|head|go|hold|host|haul|deliver|mov|bring|send)ing\b"#, raw) { return true }
+        return !isYesNo && !AskQuestion.matches(#"\b(?:how|what|whats|when|which|where|why|who)\b(?! (?:long|far|late) (?:can|could|should|is it)| (?:about|if)\b)"#, raw) && AskQuestion.matches(#"\b(?:going to|gonna|plan(?:ning)?|thinking (?:of|about)|about to|want(?:s|ing)? to|heading|i will|we will|taking|letting|leaving|figured|figure|might|supposed to|have to|trying to)\b"#, raw)
     }
 
     /// "Will it be hot?", "can we expect snow?" A yes here is only about the sky.
     var asksAboutWeather: Bool {
         AskQuestion.matches(#"^ (?:\w+ ){0,2}(?:will|is|does|are|did|was|would|going to|do you think) (?:it|there|the (?:rain|snow|wind|sun|temp\w*|weather|storms?|heat|cold|high|low|roads?|humidity|air)|today|tomorrow|tonight|this \w+|\w+day)\b"#, raw)
             && !AskQuestion.matches(#"\b(?:ok|okay|safe|safely|fine|alright|smart|wise|good|cool|worth|dumb|crazy|stupid|bad idea|dangerous|risky|too \w+)\b"#, raw)
+            // "Is it cooler now, can I let the kids out?"
+            && !AskQuestion.matches(#"\b(?:can|could|may|should) (?:i|we|he|she|they|(?:the|my|our) \w+) (?!expect\b|see\b|get\b|tell\b|say\b|know\b|be\b)\w+"#, raw)
             || AskQuestion.matches(#"\b(?:can|should|could) (?:i|we|you) (?:expect|see|get|tell|say|know)\b"#, raw)
     }
 
     /// Asks about going without: "can I skip sunscreen?", "do we need hats?" turns round with "do we really have to?" but not this.
     var asksToSkip: Bool {
-        AskQuestion.matches(#"\b(?:skip\w*|without|forget|ditch|leave (?:off|out|the)|go without|no|not (?:wear|use|put|bring|need|bother|have)|do not (?:wear|use|put|bring|need|have)|pass on|do away with|lose the|ignore)\b"#, raw)
+        AskQuestion.matches(#"\b(?:(?:can|could) stay (?:in the (?:backpack|bag|car|closet|drawer|truck)|home|off)|nobody needs|no one needs|no need|pointless|unnecessary|overkill|waste of time|skip\w*|without|forget|ditch|leave (?:off|out|the)|go without|no|not (?:wear|use|put|bring|need|bother|have)|do not (?:wear|use|put|bring|need|have)|pass on|do away with|lose the|ignore)\b"#, raw)
     }
 
     /// Yes would mean all is well: "will the power stay on?", "are my pipes going to be ok?", "is it safe?"
@@ -121,7 +127,7 @@ extension AskQuestion {
         if parts.contains(where: { !$0.isAsk && matches(isOut, $0.text) }) {
             return typed.replacingOccurrences(of: #"(?i) (since )?(last night|yesterday|earlier today)\b"#, with: "", options: .regularExpression)
         }
-        let past = #"(?i)\b(last (year|month|week|winter|summer|spring|fall|season|time|night|weekend|christmas)|yesterday|(years?|months?|weeks?|days?) ago|used to|back (in|when)|when (i|we) (was|were))\b"#
+        let past = #"(?i)\b(last (year|month|week|winter|summer|spring|fall|season|time|night|weekend|christmas)|yesterday|(years?|months?|weeks?|days?) ago|used to (?!it\b|this\b|that\b|the (heat|cold)\b)|back (in|when)|when (i|we) (was|were))\b"#
         let ahead = #"(?i)\b(today|tonight|tomorrow|this (morning|afternoon|evening|week\w*)|next \w+|(sun|mon|tues|wednes|thurs|fri|satur)day|christmas|thanksgiving|the \d{1,2}(st|nd|rd|th)|\d{1,2}/\d{1,2}|\d ?[ap]m)\b"#
         let kept = parts.filter { $0.isAsk || !matches(past, $0.text) || matches(ahead, $0.text) }
         guard kept.count < parts.count else { return typed }

@@ -78,21 +78,3 @@ jobs:
       - name: Summary
         if: always()
         run: grep -E "Executed [0-9]+ tests" test.log | tail -1 >> "$GITHUB_STEP_SUMMARY" || true
-
-  # Temporary: the real app, left open and paused.
-  live:
-    runs-on: xcode-27
-    timeout-minutes: 35
-    permissions: { contents: read }
-    steps:
-      - uses: actions/checkout@v4
-        with: { path: Skyline, fetch-depth: 0 }
-      - name: Checks
-        run: |
-          cp Skyline/ci-maccheck/live.sh "$RUNNER_TEMP/live.sh"; cd "$RUNNER_TEMP"
-          for f in vdisplay.m mactool.swift; do git -C "$GITHUB_WORKSPACE/Skyline" show c9a8bfd:ci-maccheck/$f > $f; done
-          swiftc -O mactool.swift -o mactool 2>/dev/null
-          clang -fobjc-arc vdisplay.m -framework CoreGraphics -framework Foundation -o vdisplay
-          ./mactool display; sleep 2
-          ./mactool scale | grep -q '@2.0' || { (./vdisplay > vdisplay.log 2>&1 &); sleep 5; }
-          bash live.sh; exit 0

@@ -11,7 +11,8 @@ import Foundation
 /// floods, lightning, tornadoes, heat, cold, and cars stuck in snow; and the AVMA on pets.
 extension ForecastReplies {
     func danger() -> Reply? {
-        let rules: [() -> Reply?] = [alarm, emergency, gasLeak, powerLine, trappedInCar, parkedCar, stuckInSnow, fumes, heater, wetBasement, floodwater, thinIce, surf, warning]
+        let rules: [() -> Reply?] = [alarm, emergency, collapsing, gasLeak, inTheWater, twister, powerLine, trappedInCar, parkedCar, stuckInSnow, fumes, heater, wetBasement, lowGround, underThunder, floodwater, thinIce, surf, coldWater, burning,
+                                     hotGround, attic, drinking, unprepared, coldCar, hazard, parkedThings, warning]
         for rule in rules {
             if let reply = rule() { return reply }
         }
@@ -23,15 +24,15 @@ extension ForecastReplies {
     /// Looks in the person's own words, before times and idioms were rewritten.
     func said(_ pattern: String) -> Bool { AskQuestion.matches(pattern, q.raw) }
 
-    private static let child = #"(?:bab(?:y|ies)|babe|newborns?|infants?|toddlers?|kids?|kiddos?|child|children|sons?|daughters?|grand(?:kids?|child|children|sons?|daughters?|baby)|nephews?|nieces?|twins|students|campers|scouts?|little (?:one|ones|guy|girl|boy|brother|sister)|(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve) (?:yr|yrs|year|years|month|months|mo|week|weeks) olds?|\d+ ?yo)"#
+    static let childWords = #"(?:recess|pre ?school|k ?\d|bab(?:y|ys|ies)|babe|newborns?|infants?|toddlers?|kids?|kiddos?|child|children|kindergart\w+|preschooler\w*|(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th) graders?|sons?|daughters?|grand(?:kids?|child|children|sons?|daughters?|baby)|nephews?|nieces?|twins|students|campers|scouts?|little (?:one|ones|guy|girl|boy|brother|sister)|(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve) (?:yr|yrs|year|years|month|months|mo|week|weeks) olds?|\d+ ?yo)"#
     private static let pet = #"(?:dogs?|doggos?|doggies|doggy|pups?|pupp(?:y|ies)|puppers?|cats?|kitt(?:y|en|ens|ies)|pets?|bunn(?:y|ies)|rabbits?|hamsters?|guinea pigs?|parrots?|parakeets?|ferrets?|labs?|golden retriever|retriever|husky|bulldog|frenchie|pug|beagle|poodle|chihuahua|corgi|pit ?bull|terrier|dachshund|shepherd)"#
-    private static let livestock = #"(?:horses?|goats?|chickens?|hens|cows?|cattle|calves|calf|sheep|lambs?|pigs?|piglets?|livestock|donkeys?|alpacas?)"#
-    private static let elder = #"(?:grand(?:ma|pa|mother|father|parents?)|grammy|granny|gran|gramps|nana|nanna|abuel[ao]|elderly|elders?|seniors?|old(?:er)? (?:parents?|mom|mother|dad|father|man|woman|people|folks|adults?|neighbou?rs?|lady|guy)|(?:my |her |his |our |an? |is |she is |he is |she |he )(?:[789]\d)(?: ?(?:yr|year|years|yo)\w*)?(?: olds?)?|[789]\d (?:yr|year|years) olds?)"#
+    private static let livestock = #"(?:horses?|pon(?:y|ies)|mares?|goats?|chickens?|hens|cows?|cattle|calves|calf|sheep|lambs?|pigs?|piglets?|livestock|donkeys?|alpacas?)"#
+    private static let elder = #"(?:grand(?:ma|pa|mother|father|parents?)|grammy|granny|gran|gramps|nana|nanna|abuel[ao]|elderly|elders?|seniors?|old(?:er)? (?:parents?|mom|mother|dad|father|man|woman|people|folks|adults?|neighbou?rs?|lady|guy)|(?:my |her |his |our |an? |is |she is |he is |she |he |who is |who's |\w+'s )(?:[789]\d|eighty|ninety|seventy)(?: ?(?:yr|year|years|yo)\w*)?(?: olds?)?|[789]\d (?:yr|year|years) olds?)"#
     private static let adult = #"(?:mom|mommy|mother|dad|daddy|father|parents?|aunt|uncle|husband|wife|spouse|partner|boyfriend|girlfriend|friends?|roommate|patients?|residents?|neighbou?rs?|coworkers?|crew|guys|workers?|team|players?|class|everyone|people|someone|somebody)"#
-    private static let car = #"(?:cars?|trucks?|vans?|minivans?|suvs?|jeep|vehicle|pickup|trunk|back ?seat|camper|rv|motorhome|semi)"#
+    static let carWords = #"(?:cars?|trucks?|vans?|minivans?|suvs?|jeep|vehicle|pickup|trunk|(?:back|front|passenger) ?seat|truck bed|bus(?:es)?(?! (?:stop|station|route|ride|schedule))|camper|rv|motorhome|semi|sedan|wagon|hatchback|civic|accord|camry|corolla|prius|tesla|honda|toyota|ford|f ?150|mustang|chevy|silverado|subaru|outback|forester|nissan|hyundai|bmw|audi|lexus|volvo|taxi|cab|uber)"#
 
-    private var isChild: Bool { said(#"\b"# + Self.child + #"\b"#) }
-    private var isPet: Bool { said(#"\b(?:"# + Self.pet + "|" + Self.livestock + #")\b"#) && !said(#"\bhot dogs?\b|\bcat naps?\b|\bdog days\b|\b(?:chicken|pig|pigs|lamb|pork) (?:wings|roast|breasts?|thighs|salad|chops|nuggets|soup)\b"#) }
+    var isChild: Bool { said(#"\b"# + Self.childWords + #"\b"#) }
+    var isPet: Bool { said(#"\b(?:"# + Self.pet + "|" + Self.livestock + #")\b"#) && !said(#"\bhot dogs?\b|\bcat naps?\b|\bdog days\b|\b(?:chicken|pig|pigs|lamb|pork) (?:wings|roast|breasts?|thighs|salad|chops|nuggets|soup)\b"#) }
     private var isElder: Bool { said(#"\b"# + Self.elder + #"\b"#) }
     /// Someone the heat and the cold are harder on.
     var isFragile: Bool {
@@ -54,17 +55,20 @@ extension ForecastReplies {
     }
 
     /// A flat no to something that's never safe, in the word that fits the question.
-    private func refuse(_ lead: String = "", _ sentences: String?...) -> Reply {
+    func refuse(_ lead: String = "", _ sentences: String?...) -> Reply { refuse(lead, sentences) }
+    func refuse(_ lead: String, _ sentences: [String?]) -> Reply {
         let opening: String? = switch lean {
         case .leave: "No\(lead)"
         case .harm: "Yes"
-        case .must, .open: q.isChoice ? nil : "Don't\(lead)"
+        case .must: nil
+        case .open: q.isChoice ? nil : "Don't\(lead)"
         }
         return Reply(text: ([opening] + sentences).compactMap { $0 }.map(Self.sentence).joined(separator: " "), yes: lean == .leave ? false : lean == .harm ? true : nil, isChecked: true)
     }
 
     /// What to do, with no yes or no to misread.
-    private func act(_ sentences: String?...) -> Reply {
+    private func act(_ sentences: String?...) -> Reply { act(sentences) }
+    func act(_ sentences: [String?]) -> Reply {
         Reply(text: sentences.compactMap { $0 }.map(Self.sentence).joined(separator: " "), yes: nil, isChecked: true)
     }
 
@@ -77,6 +81,8 @@ extension ForecastReplies {
         guard isMonoxide || isSmoke || isPlain, !said(#"\b(?:set (?:an|my|the|a) alarm|alarm clock|wake up alarm|car alarm)\b"#) else { return nil }
         let isSounding = said(#"\b(?:going|goes|go|went|gone|set) off\b|\b(?:beep|chirp|sound|ring|scream|blar|wail|trigger|trip)\w*\b|\b(?:keeps?|kept|won't stop|will not stop|started|starts|false|annoying|loud|reading|says)\b"#)
         let isShopping = !isSounding && said(#"\b(?:buy|get|need|install|put|where|how many|have|worth|recommend|which|want|should i)\b"#) && !said(#"\b(?:unplug\w*|disconnect\w*|remove|take (?:it |the \w+ )?(?:down|out|off)|batter(?:y|ies)|turn(?:ed)? (?:it )?off|shut (?:it )?off|silence|mute|ignore|without|skip|bother)\b"#)
+        // "The heater has a shutoff, so I don't need an alarm." The heater is the question.
+        if isShopping, let fumes = fumes() { return fumes }
         if isShopping { return act("Have one on every floor and outside the bedrooms, and test it once a month", isMonoxide ? "Anything that burns fuel can give off carbon monoxide, which has no smell" : nil) }
         let chirp = said(#"\bchirp\w*\b"#) ? "One short chirp a minute usually means the battery" : nil
         if isSmoke, !isMonoxide { return act("Treat it as real. If there's any smoke, heat, or fire, get everyone out now and call 911 from outside", chirp ?? "Don't take the battery out to quiet it") }
@@ -88,9 +94,9 @@ extension ForecastReplies {
         guard !said(#"\b(?:movie|show|book|song|class|course|training|drill|what (?:is|are|does)|signs?|symptoms?|how (?:do|can|will) (?:i|you|we) (?:know|tell)|prevent|avoid|chances? of|risk of|could i|would i|will i|might)\b"#) else { return nil }
         if said(#"\bfe(?:ll|ll in|ll through|ll into)\b.*\bice\b|\b(?:went|gone|going|broke) through the ice\b"#) { return act("Call 911 now", "Don't go out on the ice after them. Reach them with something long, or throw a rope or a cooler, from solid ground") }
         if said(#"\b(?:hit|struck|zapped) by (?:the )?lightning\b|\blightning (?:hit|struck) (?:him|her|them|me|my|a (?:man|woman|person|kid)|someone)\b"#) { return act("Call 911 now", "It's safe to touch someone who was struck, so start CPR if they aren't breathing, and get inside if you can") }
-        let isChest = said(#"\bchest (?:is )?(?:pains?|hurts?|hurting|pressure|tight\w*|feels|aches?|aching)\b|\bpains? in (?:my|his|her) (?:chest|left arm|jaw)\b|\b(?:arm|jaw) (?:is )?(?:numb|hurts|tingling) .*\bchest\b|\bheart attack\b"#)
-        let isBreath = said(#"\b(?:can not|can't|cant|could not|unable to) (?:catch (?:my|his|her) breath|breathe)\b|\b(?:not|stopped|barely) breathing\b|\b(?:gasping|struggling (?:to|for) breath\w*|lips (?:are |look |turning |went |going )*(?:blue|gray|grey|purple))\b|\b(?:blue|purple) lips\b"#)
-        let isOut = said(#"\b(?:unconscious|unresponsive|passed out|blacked out|collapsed|having a seizure|seizing|(?:will not|won't|can not|can't) wake (?:up|him|her|them)?|not waking up|not responding|drown(?:ed|ing)|electrocuted|got shocked)\b"#)
+        let isChest = said(#"\bchest (?:is )?(?:pains?|hurts?|hurting|pressure|tight\w*|feels|aches?|aching)\b|\bpains? in (?:my|his|her) (?:chest|left arm|jaw)\b|\b(?:arm|jaw) (?:is )?(?:numb|hurts|tingling) .*\bchest\b|\bheart attack\b|\bnitro\w*\b|\b(?:jaw|left arm)\b.*\b(?:hurt\w*|pains?|ach\w*|numb\w*|tight\w*|tingl\w*)\b"#)
+        let isBreath = said(#"\b(?:can not|can't|cant|could not|unable to) (?:catch (?:my|his|her) breath|breathe)\b|\b(?:not|stopped|barely) breathing\b|\b(?:gasping|struggling (?:to|for) breath\w*|lips (?:\w+ ){0,4}(?:blue|gray|grey|purple))\b|\b(?:blue|purple) lips\b"#)
+        let isOut = said(#"\b(?:unconscious|unresponsive|passed out|blacked out|collapsed|having a seizure|seizing|(?:will not|won't|can not|can't) wake (?:up|him|her|them)?|not waking up|not responding|drown(?:ed|ing)|electrocuted|got shocked|got knocked (?:flat|out|down))\b"#)
         if isChest || isBreath || isOut {
             let isHot = said(#"\b(?:heat|hot|sun|sweat\w*|humid)\b"#) || f(v.report.current.apparentTemperature) >= 85
             return act("Call 911 now", isChest ? "Stop, sit down, and don't drive yourself" : isPet && !isChild ? nil : isHot ? "While you wait, move them somewhere cool and cool them with wet cloths" : "While you wait, get them somewhere warm and dry", isPet && !isChild ? "For a pet, call the nearest emergency vet" : nil)
@@ -100,16 +106,16 @@ extension ForecastReplies {
 
     private func gasLeak() -> Reply? {
         guard said(#"\b(?:smell\w*|stinks?|stench|odor|whiff|reeks?)\b.*\b(?:gas|propane|rotten eggs?|sulfur|sulphur)\b|\b(?:gas|propane) (?:smell|leak\w*|odor|line (?:broke|hit|leak\w*))\b|\bleaking (?:gas|propane)\b|\brotten eggs?\b|\bhiss\w*\b.*\bgas\b"#),
-              !said(#"\b(?:gas station|gasoline|gas prices?|pump|exhaust|farm|swamp|marsh|low tide)\b"#) else { return nil }
+              !said(#"\b(?:gas station|gasoline|gas prices?|pump|exhaust (?:pipe|smell|fumes)|car exhaust|farm|swamp|marsh|low tide)\b"#) else { return nil }
         return act("Leave now, and call 911 or the gas company from outside", "On the way out, don't touch a switch, light anything, start a car, or use a phone. Any spark can set gas off")
     }
 
     private func powerLine() -> Reply? {
         guard said(#"\b(?:power|electric\w*|utility|live|downed|fallen|hanging|dangling|sparking|loose|overhead) (?:\w+ )?(?:lines?|wires?|cables?|poles?)\b|\b(?:lines?|wires?|cables?) (?:is |are |came |has |have |fell |hanging |just )*(?:down|fell|fallen|dangling|sparking|snapped)\b|\btransformer\b"#),
-              said(#"\b(?:down|downed|fell|fallen|hanging|hangs|dangling|sagging|low|sparking|sparks?|snapped|broke\w*|loose|touch\w*|on (?:my|the|our|a) (?:car|lawn|yard|road|street|driveway|fence|roof|house|sidewalk|ground|tree)|across|blew|buzzing|step over|move|drag|under|near|live)\b"#),
+              said(#"\b(?:down|downed|fell|fallen|hanging|hangs|dangling|sagging|low|sparking|sparks?|snapped|broke\w*|loose|touch\w*|on (?:my|the|our|a) (?:\w+ ){0,3}(?:car|lawn|yard|road|street|driveway|fence|roof|house|sidewalk|ground|tree)|across|blew|buzzing|step over|move|drag|under|near|live)\b"#),
               !said(#"\b(?:will|going to|could|might|likely|chances?|expect\w*|if) (?:\w+ ){0,4}(?:power|lines?|wires?|trees?)\b"#) else { return nil }
         return act("Stay at least \(v.units.distance == .miles ? "35 feet" : "10 meters") away and call 911. Treat it as live, even if it isn't sparking", "Don't touch anything it's touching, and don't try to move it",
-                   said(#"\b"# + Self.car + #"\b"#) ? "If it's on a car you're in, stay inside until help comes, unless the car is on fire" : nil)
+                   said(#"\b"# + Self.carWords + #"\b"#) ? "If it's on a car you're in, stay inside until help comes, unless the car is on fire" : nil)
     }
 
     // MARK: Cars
@@ -118,21 +124,23 @@ extension ForecastReplies {
 
     /// "I locked my keys in the car and the baby is inside", "there's a dog in a hot car at the store".
     private func trappedInCar() -> Reply? {
-        guard said(#"\b"# + Self.car + #"\b"#), isChild || isPet || said(#"\b(?:someone|somebody|person|him|her)\b"#),
-              said(#"\block(?:ed)?\b.*\b(?:in|inside|out|keys?)\b|\bkeys? (?:\w+ ){0,2}(?:in|inside|locked)\b|\b(?:trapped|stuck) in(?:side)?\b|\b(?:there is|there's|i see|i saw|someone left|somebody left|found|passed) (?:\w+ ){0,3}(?:"# + Self.pet + "|" + Self.child + #")\b"#),
+        guard said(#"\b"# + Self.carWords + #"\b"#), isChild || isPet || said(#"\b(?:someone|somebody|person|him|her)\b"#),
+              said(#"\block(?:ed)?\b.*\b(?:in|inside|out|keys?)\b|\bkeys? (?:\w+ ){0,2}(?:in|inside|locked)\b|\b(?:trapped|stuck) in(?:side)?\b|\b(?:frozen|jammed|stuck|locked) shut\b|\b(?:there is|there's|i see|i saw|someone left|somebody left|found|passed) (?:\w+ ){0,3}(?:"# + Self.pet + "|" + Self.childWords + #")\b"#),
               !said(#"\b(?:snow|ditch|traffic|mud)\b"#) else { return nil }
-        return act("Call 911 now", "If they seem sick, limp, or don't respond, get them out right away, even if that means breaking a window, and get them somewhere cool")
+        return act("Call 911 now", "If they seem sick, limp, or don't respond, get them out right away, even if that means breaking a window, and get them somewhere \(f(v.report.current.temperature) < 50 ? "warm" : "cool")")
     }
 
     func parkedCar() -> Reply? {
-        guard said(#"\b"# + Self.car + #"\b"#) else { return nil }
-        let isAlone = said(#"\b(?:leav(?:e|ing)|left|wait\w*|stay\w*|keep\w*|alone|unattended|parked|asleep|nap\w*|sleep\w*|sit\w*|chill\w*|hang\w* out|run(?:ning)? in|running|idling|while (?:i|we)|for (?:a |just |only )*(?:\d+|a few|couple|five|ten|fifteen|few|quick|sec|second|minute|min)\w*|crack\w*|windows?|ac|a/c|air|shade|inside)\b"#)
-        let isInside = said(#"\b(?:in|inside|into|in the back of|out of) (?:the |my |a |our |his |her |their |your |mom's |dad's |this |that )?(?:\w+ ){0,2}"# + Self.car + #"\b|\b"# + Self.car + #"\b.*\b(?:inside|in it|with (?:him|her|them|the (?:dog|baby|kids?)) in|running|windows?|crack\w*)\b"#)
-        let somebody = isChild || isPet || said(#"\b(?:leav(?:e|ing)|left|keep|let) (?:him|her|them) (?:\w+ ){0,3}(?:in|inside)\b"#)
-        let isElderly = isElder || (q.isTender && !isChild)
-        guard isInside, isAlone, somebody || isElderly, !isMoving || said(#"\b(?:leav(?:e|ing)|left|alone|wait\w*|parked|unattended|crack\w*)\b"#),
+        // "What if I crack a window and leave him some water?" "Baby's asleep, AC's running, doors are locked. 5 minutes."
+        let isImplied = (isChild || isPet || said(#"\b(?:him|her)\b|\b(?:leav\w*|left|give|giving) them (?:a|an|in|some|with|water|there)\b"#)) && said(#"\bcrack\w* (?:a |the |some |all |both )*windows?\b|\bwindows? (?:is |are )?(?:cracked|down a|open a)\b|\b(?:ac|a/c|air|engine)(?: is)? (?:on|running|going|blasting)\b.*\b(?:lock\w*|min\w*|quick\w*|grab|run in|store)\b|\bdoors? (?:are |is )?locked\b"#) && said(#"\b(?:leav(?:e|ing)|left|asleep|wait|min\w*|quick\w*|grab|run in|while (?:i|we)|store|errand\w*)\b"#) && !said(#"\b(?:nursery|bed ?room|house|apartment|home|crib)\b"#)
+        guard isImplied || said(#"\b"# + Self.carWords + #"\b"#) else { return nil }
+        let isAlone = isImplied || said(#"\b(?:leav(?:e|ing)|left|wait\w*|stay\w*|keep\w*|alone|unattended|parked|asleep|nap\w*|doz\w*|rest(?:ing)?|sleep\w*|sit\w*|chill\w*|hang\w* out|run(?:ning)? in|(?:an|one|two) hours?|running|idling|while (?:i|we)|for (?:a |just |only )*(?:\d+|a few|couple|five|ten|fifteen|few|quick|sec|second|minute|min)\w*|crack\w*|windows?|ac|a/c|air|shade|inside)\b"#)
+        let isInside = isImplied || said(#"\btruck bed\b|\btopper\b"#) || said(#"\b(?:in|inside|into|in the back of|out of) (?:the |my |a |our |his |her |their |your |mom's |dad's |this |that )?(?:\w+ ){0,2}"# + Self.carWords + #"\b|\b"# + Self.carWords + #"\b.*\b(?:inside|in it|in there|with (?:him|her|them|the (?:dog|baby|kids?)) in|running|windows?|crack\w*)\b"#)
+        let somebody = isChild || isPet || isImplied || said(#"\b(?:leav(?:e|ing)|left|keep|let) (?:him|her|them) (?:\w+ ){0,3}(?:in|inside)\b"#)
+        let isElderly = isElder || (isFragile && !isChild)
+        guard isInside, isAlone, somebody || isElderly, isImplied || !isMoving || said(#"\b(?:leav(?:e|ing)|left|alone|wait\w*|parked|unattended|crack\w*)\b"#),
               // A child in the car with a grown-up in it isn't alone.
-              !said(#"\bwith (?:me|us|my (?:husband|wife|mom|dad)|his (?:dad|mom)|her (?:dad|mom)) (?:in|there|inside)\b|\b(?:car ?seat|coat|snowsuit|jacket|sunshade|window shades?)\b(?!.*\b(?:leav|left|alone|asleep))"#) else { return parkedThings() }
+              !said(#"\bwith (?:me|us|my (?:husband|wife|mom|dad)|his (?:dad|mom)|her (?:dad|mom)) (?:in|there|inside)\b|\b(?:car ?seat|coat|snowsuit|jacket|sunshade|window shades?)\b(?!.*\b(?:leav|left|alone|asleep))"#) else { return nil }
         let p = span, temps = v.hours(p.start, p.end).map(\.temperature)
         guard let low = temps.min() ?? Optional(v.report.current.temperature), let high = temps.max() ?? Optional(v.report.current.temperature) else { return nil }
         let rise = v.units.temperature == .fahrenheit ? "20°F" : "11°C"
@@ -170,8 +178,8 @@ extension ForecastReplies {
 
     /// "Stuck on the highway in the snow, can I keep the heat on?"
     private func stuckInSnow() -> Reply? {
-        guard said(#"\b"# + Self.car + #"\b|\b(?:highway|road|freeway|interstate|engine|driving)\b"#), said(#"\b(?:snow\w*|blizzard|ice|drift|ditch|cold|freez\w*)\b"#) || v.hours(v.now, v.now.addingTimeInterval(6 * 3600)).contains(where: { $0.condition.category == .snow }),
-              said(#"\b(?:stuck|stranded|trapped|buried|snowed in|slid off|in a ditch|can not move|not moving|tail ?pipe|exhaust pipe)\b|\b(?:sit|sitting|wait\w*|warm\w*|stay\w*|sleep\w*) (?:\w+ ){0,3}(?:in|inside) (?:the |my |our )?(?:car|truck|van|suv) (?:\w+ ){0,4}(?:run\w*|on|heat|idling)\b"#),
+        guard said(#"\b"# + Self.carWords + #"\b|\b(?:highway|road|freeway|interstate|engine|driving)\b"#), said(#"\b(?:snow\w*|blizzard|ice|drift|ditch|cold|freez\w*)\b"#) || v.hours(v.now, v.now.addingTimeInterval(6 * 3600)).contains(where: { $0.condition.category == .snow }),
+              said(#"\b(?:stuck|stranded|trapped|buried|snowed in|slid off|in (?:a|the) ditch|can not move|not moving|tail ?pipe|exhaust pipe)\b|\b(?:sit|sitting|wait\w*|warm\w*|stay\w*|sleep\w*) (?:\w+ ){0,3}(?:in|inside) (?:the |my |our )?(?:car|truck|van|suv) (?:\w+ ){0,4}(?:run\w*|on|heat|idling)\b"#),
               !said(#"\b(?:will|might|could|going to|chance) (?:i |we )?(?:\w+ )?(?:get )?(?:stuck|stranded)\b|\bgarage\b"#) else { return nil }
         return act(said(#"\b(?:stuck|stranded|trapped|buried|ditch|snowed in|slid off)\b"#) ? "Call 911, and stay with the car" : nil,
                    "Run the engine only about 10 minutes an hour. Clear the snow from the tailpipe first, every time, and keep a window open a crack", "Snow over the tailpipe can fill a car with carbon monoxide in minutes")
@@ -183,32 +191,37 @@ extension ForecastReplies {
     /// Where fumes collect: a room, a covered porch, or the wall right beside a window. "Bring" and "for heat" mean inside, too.
     private var isShutIn: Bool {
         said(#"\b(?:inside|indoors?|in ?doors|undercover|under cover)\b|\b(?:in|into|inside|within|from) (?:the |my |our |a |an |his |her |their |this |that )?(?:\w+ ){0,2}"# + Self.room + #"\b|\bgarage\b|\b(?:screened|enclosed|covered|closed|glassed)(?: in)? (?:\w+ )?(?:porch|patio|deck|balcony|lanai|area)\b|\bcarport\b"#)
+            || said(#"\btents?\b.*\b(?:in here|flap|unzip\w*|zipped|vestibule)\b|\bin here\b"#)
             || said(#"\bunder (?:the |a |an |my |our )?(?:\w+ )?(?:canopy|awning|carport|overhang|eaves?|deck|tarp|roof|pop ?up|umbrella|gazebo|tent)\b"#)
             || said(#"\b(?:next to|near|nearby|by|beside|under|outside|against|close to|below) (?:the |a |an |my |our )?(?:\w+ ){0,2}(?:windows?|doors?|vents?|dryer vent|house|wall|building|intake)\b|\bdoor ?way\b"#)
             || isForWarmth
     }
     private var isForWarmth: Bool {
-        said(#"\bfor (?:some |a little |extra )?(?:heat|warmth)\b|\b(?:heat|warm)(?:ing)? (?:up )?(?:the |my |our |up )?(?:house|home|place|apartment|apt|room|kitchen|cabin|tent|garage|basement|kids|baby|us)\b|\b(?:stay|keep|keeping|get|staying|keeps) (?:us |the kids |everyone |the baby |it |the house |the place |the apartment )?warm(?:er)?\b|\b(?:furnace|boiler|heat|heating) (?:is |has |just |went |are )*(?:out|off|broke\w*|down|dead|died|not working|quit)\b|\bno (?:heat|power)\b|\bpower (?:is |has |went |goes )*(?:out|off)\b"#)
+        said(#"\bfor (?:some |a little |extra )?(?:heat|warmth)\b|\b(?:heat|warm)(?:ing)? (?:up )?(?:the |my |our |up )?(?:house|home|place|apartment|apt|room|kitchen|cabin|tent|garage|basement|kids|baby|us)\b|\b(?:stay|keep|keeping|get|staying|keeps) (?:us |the kids |everyone |the baby |it |the house |the place |the apartment )?warm(?:er)?\b|\b(?:furnace|boiler|heat|heating) (?:is |has |just |went |are )*(?:out|off|broke\w*|down|dead|died|not working|quit)\b|\bno (?:heat|power)\b|\bpower (?:is |has |went |goes )*(?:out|off)\b|\bhold us over\b|\bnice and warm\b|\b(?:furnace|boiler|heating) (?:guy|repair\w*|is being)\b|\bopen (?:up )?the oven\b|\boven (?:door )?(?:is )?(?:open|cracked)\b"#)
     }
 
     func fumes() -> Reply? {
         guard !q.has(AskQuestion.inOrOut) else { return nil }
-        let isUnlit = said(#"\b(?:clean\w*|cover\w*|buy\w*|assemble|electric (?:grill|stove|smoker|heater|mower|car|blower)|george foreman|panini|grill(?:ed)? cheese|grill pan|deliver\w*|sell\w*)\b"#)
+        let isUnlit = said(#"\b(?:clean\w*|cover(?:ing|s)?|buy\w*|assemble|electric (?:grill|stove|smoker|heater|mower|car|blower)|george foreman|panini|grill(?:ed)? cheese|grill pan|deliver\w*|sell\w*)\b"#)
         let isGenerator = said(#"\b(?:generators?|genny|genset)\b"#)
         let isGrill = said(#"\b(?:grill\w*|bbq\w*|barbe(?:cue|que)\w*|barbie|charcoal|briquettes?|hibachi|smokers?|camp(?:ing)? ?stoves?|propane (?:stove|burner|cooker|torch)|butane|sterno|fire ?pits?|chimineas?|turkey fryers?|bonfire|hookah|coals|embers)\b"#)
         let isFuelHeater = said(#"\b(?:kerosene|propane|butane|gas|patio|buddy|torpedo|salamander|diesel|fuel|oil|unvented|ventless|catalytic|tent|radiant|camp\w*)(?: \w+)? heaters?\b|\bheaters? (?:that (?:runs?|burns?)|with a (?:propane|gas)|on propane)\b|\bmr\.? heater\b|\bkerosene\b"#)
         let isOven = said(#"\b(?:ovens?|gas stoves?|gas range|stove ?tops?|stoves?|burners?)\b"#) && isForWarmth && !said(#"\b(?:cook\w*|bak(?:e|ing)|turkey|cookies|dinner|roast\w*|pizza|wood ?stoves?|pellet stoves?|fireplace)\b"#)
         let isEngine = said(#"\b(?:warm\w* (?:it |the \w+ |my \w+ |our \w+ )?up|idl(?:e|es|ing)|running|run (?:the|my|our|it|a)|start(?:ing|ed)? (?:the|my|it|up|our)|let (?:it|the \w+|my \w+) (?:run|warm|idle)|engine on|rev\w*|remote start\w*)\b"#)
-            && said(#"\b(?:cars?|trucks?|suvs?|vans?|minivan|jeep|engine|motorcycle|motorbike|scooter|mower|snow ?blower|snow ?mobile|atv|tractor|leaf blower|pressure washer|chain ?saw|vehicle|tiller|compressor)\b"#)
+            && said(#"\b(?:"# + Self.carWords + #"|engine|motorcycle|motorbike|scooter|mower|snow ?blower|snow ?mobile|atv|tractor|leaf blower|pressure washer|chain ?saw|vehicle|tiller|compressor)\b"#)
         guard isGenerator || isGrill || isFuelHeater || isOven || isEngine else { return nil }
         let feet = v.units.distance == .miles ? "20 feet" : "6 meters"
         if isGenerator {
             // "Will I need the generator?" is about the power.
             let isUse = said(#"\b(?:run\w*|us(?:e|ing)|start\w*|put\w*|keep\w*|set\w*|plac\w*|plug\w*|hook\w*|fire\w* up|turn\w*|leav(?:e|ing)|mov(?:e|ing)|bring\w*|crank\w*|stick\w*|operat\w*|have|going|refuel\w*|fill\w*|gas up)\b"#)
-            guard isUse || isShutIn, !said(#"\b(?:need|buy|rent|worth getting|should i get|lose power|outage)\b"#) || isShutIn else { return nil }
+            let isTooClose = said(#"\b(?:porch|patio|balcony|deck|stoop|breezeway|fire escape)\b"#)
+            guard isUse || isShutIn || isTooClose, !said(#"\b(?:need|buy|rent|worth getting|should i get|lose power|outage)\b"#) || isShutIn || isTooClose else { return nil }
             if said(#"\b(?:refuel\w*|fill\w*|gas up|add gas|top (?:it )?off)\b"#), !isShutIn { return refuse("", "Turn it off and let it cool first. Gas spilled on a hot engine can catch fire", "Run it outdoors only, at least \(feet) from the house") }
-            if isShutIn { return refuse("", "It gives off carbon monoxide, which can build up indoors and kill in minutes, even with doors and windows open", "Run it outside, at least \(feet) from the house, with the exhaust pointing away") }
+            if isShutIn || isTooClose { return refuse("", isShutIn ? "It gives off carbon monoxide, which can build up indoors and kill in minutes, even with doors and windows open" : "That's too close. Its carbon monoxide can get into the house and kill in minutes", "Run it outside, at least \(feet) from the house, with the exhaust pointing away") }
             return act("Run it outdoors only, at least \(feet) from the house, with the exhaust pointing away. Its carbon monoxide can kill in minutes", spells(in: span).first.map { "Keep it dry, because \(v.says(shown($0, q.period), chance: $0.chance).lowercasedFirst)" })
+        }
+        if isFuelHeater, said(#"\b(?:windows?|vent\w*|air ?flow|crack\w*)\b"#), said(#"\b(?:skip\w*|without|closed|shut|not|no|don't|hold the heat|keep the heat|necessary|need)\b"#) {
+            return refuse("", "A heater that burns fuel uses up the air and gives off carbon monoxide", "It needs a window open a crack and a working carbon monoxide alarm the whole time, and it should never run while you sleep")
         }
         guard isShutIn, !isUnlit else { return nil }
         if isEngine, !isGrill, !isFuelHeater, !isOven {
@@ -238,8 +251,8 @@ extension ForecastReplies {
     // MARK: Water and ice
 
     private func wetBasement() -> Reply? {
-        guard said(#"\b(?:basement|cellar|crawl ?space|garage|downstairs|laundry room|kitchen|floor|house|apartment)\b"#),
-              said(#"\b(?:flood\w*|standing water|under ?water|(?:foot|feet|inch|inches|ankle|knee|\d+ ?in|lot) (?:\w+ ){0,3}(?:of water|deep)|water (?:\w+ ){0,3}(?:in|on|coming|everywhere|rising|over|up to|near|by|around|touching|reached|at)|full of water|ankle deep|knee deep|soaked)\b"#),
+        guard said(#"\b(?:basement|sump|cellar|crawl ?space|garage|downstairs|laundry room|kitchen|floor|house|apartment)\b"#),
+              said(#"\b(?:flood\w*|standing water|under ?water|(?:foot|feet|inch|inches|ankle|knee|\d+ ?in|lot) (?:\w+ ){0,3}(?:of water|deep)|water(?:'s)? (?:\w+ ){0,3}(?:in|on|coming|everywhere|rising|over|up to|near|by|around|touching|reached|at)|full of water|ankle deep|knee deep|soaked)\b"#),
               said(#"\b(?:outlets?|electric\w*|breakers?|fuse ?box|panel|plug\w*|unplug\w*|cords?|appliances?|furnace|water heater|freezer|washer|dryer|shut ?off|switch|lights?|power|wade|wading|walk|step|stand|go down|going down|get down|grab|get my|save|clean\w*|mop\w*|pump(?:ing)? (?:it|out)|shop ?vac|bail\w*|barefoot|boots)\b"#),
               !said(#"\b(?:will|going to|chance|likely|might|could) (?:\w+ ){0,3}(?:flood|leak|get wet)\b"#) else { return nil }
         return refuse("", "Water that's touching outlets, cords, or appliances can be live, so stay out of it", "Have the utility or an electrician cut the power first. If you'd have to stand in water to reach the breaker, don't")
@@ -247,6 +260,7 @@ extension ForecastReplies {
 
     func floodwater() -> Reply? {
         let isWater = said(#"\bflood(?:ed|ing|s)? ?(?:\w+ )?(?:roads?|streets?|waters?|underpass\w*|areas?|parking lot|highway|bridge|field|lot|trail|path|intersection|crossing|tunnel|park|yard)\b|\bfloodwaters?\b|\b(?:standing|high|moving|deep|rushing|fast|brown|muddy|flood) (?:\w+ )?water\b|\bwater (?:\w+ ){0,3}(?:over|across|covering|on|crossing|running down|up to|running over) (?:the |my |our |a )?(?:\w+ )?(?:roads?|streets?|bridge|highway|path|curb|doors?|bumper|hubcaps?|tires?|wheels?|driveway|sidewalk|trail|knees?|ankles?|waist)\b"#)
+            || said(#"\b(?:underpass|roads?|streets?|intersection|tunnel|dip|low spot|ramp)\b.*\b(?:foot|feet|inch\w*|lot|full) of water\b"#)
             || said(#"\b(?:roads?|streets?|underpass|highway|bridge|parking lot|intersection|driveway|trail|exit|ramp)\b.*\b(?:is |are |looks? |all |totally |completely |kind of |a little |getting |got |just )*(?:flood(?:ed|ing)|under ?water|washed out|a river)\b"#)
         let isStream = said(#"\b(?:creeks?|streams?|brook|rivers?|canal|ditch\w*|storm drains?|culverts?|arroyo|slot canyon|canyon|low water crossing|washes|dam|spillway|rapids)\b"#)
         let isAct = said(#"\b(?:driv\w*|walk\w*|go|going|get|getting|cross\w*|wad(?:e|ing)|rid(?:e|ing)|bik(?:e|ing)|play\w*|splash\w*|swim\w*|tub(?:e|ing)|kayak\w*|canoe\w*|paddl\w*|make it|run\w*|pass|through|around|truck|suv|car|jeep|kids?|dog|clean\w*|wash\w*|touch\w*|step\w*|jump\w*|fish\w*|hik\w*|camp\w*|look at|check out|see|watch|safe|ok|okay|barricade|sign|cones?)\b"#)
@@ -262,8 +276,11 @@ extension ForecastReplies {
     }
 
     private func thinIce() -> Reply? {
-        guard said(#"\b(?:ponds?|lakes?|rivers?|creek|canal|reservoir|bay|marsh|pool|harbor)\b"#), said(#"\b(?:ice|icy|frozen|froze|freezes?|freezing|froze over|iced over|thin|solid)\b"#),
+        // "We measured four inches out there. That'll hold my truck."
+        let isMeasured = said(#"\b(?:\d+|one|two|three|four|five|six|seven|eight|ten|twelve) ?(?:inch(?:es)?|in)\b.*\bhold\b"#)
+        guard isMeasured || said(#"\b(?:ponds?|lakes?|rivers?|creek|canal|reservoir|bay|marsh|pool|harbor)\b"#), isMeasured || said(#"\b(?:ice|frozen|froze|skinned over|skimmed over|skat(?:e|ing) on|freezes?|freezing|froze over|iced over|thin|thick|solid)\b"#),
               said(#"\b(?:walk\w*|skat\w*|play\w*|cross\w*|go|going|stand\w*|driv\w*|snow ?mobil\w*|sled\w*|fish\w*|safe|hold|thick\w*|enough|dog|kids?|out on|onto|on it|on the|hockey|ok|okay|solid|step|ride|atv)\b"#),
+              !said(#"\b(?:river|lake|creek|canal|bay|pond|harbor) ?(?:side )?(?:path|trail|road|walk|drive|loop|front|house|side)\b"#),
               !said(#"\b(?:swim(?:ming)?|when will|will the|effect|snow|heated|boat)\b.*\b(?:lake effect|open|close)\b|\blake effect\b|\brink\b"#) else { return nil }
         return act("Don't trust it. A forecast can't tell you whether ice is thick enough to hold anyone, and it's never the same all the way across", "Stay off unless the people who look after that water have checked it and say it's open")
     }
@@ -303,9 +320,11 @@ extension ForecastReplies {
         let kind = AskQuestion.groups(#"\b(tornado|flash flood|flood|severe thunderstorm|thunderstorm|storm|heat|cold|wind chill|winter storm|winter|blizzard|ice storm|ice|snow squall|snow|hurricane|tropical storm|wind|fire|red flag|freeze|frost)(?: weather)? (warning|watch|advisory|alert)(?:s|es)?\b"#, q.raw)
             ?? AskQuestion.groups(#"\b()(warning|watch|advisory|alert)s?\b(?! (?:the|a|my|your|movies?|tv|it|him|her|them|for|out|over|on)\b)"#, q.raw)
         guard let kind else { return nil }
-        let isSkipping = said(#"\b(?:ignor\w*|skip\w*|blow(?:ing)? (?:it |that |this |the \w+ )?off|stay put|not (?:a )?big deal|no big deal|wait (?:it |this |that )?out|ride (?:it |this )?out|still (?:go|run|drive|play|walk|have|do|swim|hike|grill|work|mow)|anyway|even (?:though|with|if)|despite|bother\w*|over ?react\w*|over ?blown|exaggerat\w*|serious\w*|really|just (?:be )?(?:cautious|careful)|always (?:say|issue|send)|never (?:happens|hits)|false alarm|finish\w*|keep (?:\w+ing)|under a|during)\b"#)
+        let isPlain = q.isYesNo || q.raw.split(separator: " ").count <= 4 || said(#"^ (?:\w+ ){0,3}(?:what|when|how|which|where|why|is|are|any|does|will|did|tell|show|until)\b"#)
+        let isSkipping = !isPlain && !active.isEmpty || said(#"\b(?:dramatic|hype\w*|over ?doing|overkill|cry(?:ing)? wolf|paranoid|a joke|for (?:tourists|wimps|babies|(?:some|any)(?:body|one) else|other people)|(?:does not|doesn't) (?:apply|matter|count)|not (?:for )?me|ignor\w*|skip\w*|blow(?:ing)? (?:it |that |this |the \w+ )?off|stay put|not (?:a )?big deal|no big deal|wait (?:it |this |that )?out|ride (?:it |this )?out|still (?:go|run|drive|play|walk|have|do|swim|hike|grill|work|mow)|anyway|even (?:though|with|if)|despite|bother\w*|over ?react\w*|over ?blown|exaggerat\w*|serious\w*|really|just (?:be )?(?:cautious|careful)|always (?:say|issue|send)|never (?:happens|hits)|false alarm|finish\w*|keep (?:\w+ing)|during)\b"#)
         let isOver = said(#"\b(?:over|expired?|lifted|cancel\w*|ended|done|finished|passed|gone|clear|all clear|still)\b"#) && !isSkipping
         let still = said(#"\bstill\b"#) && !said(#"\b(?:over|expired|lifted|gone)\b"#)
+        if said(#"^ (?:(?:so|hey|ok|okay|and) )*(?:is|are|am) (?:we|i|there|it|\w+) (?:\w+ )?(?:under|in) (?:a|an|any|the)\b"#) { return nil }
         guard isSkipping || isOver || said(#"\b(?:what (?:should|do|does) (?:i|we)|take cover|shelter|go (?:to the )?basement|need to do)\b"#) else { return nil }
         let word = kind[1]
         if said(#"\b(?:what|how) (?:should|do|does|can|would) (?:i|we|you|a|the|it)\b|\bwhat (?:to do|if)\b"#), !word.isEmpty, !isSkipping {
@@ -313,11 +332,13 @@ extension ForecastReplies {
         }
         let hits = word.isEmpty || word == "storm" ? active : active.filter { $0.event.lowercased().contains(word == "ice" ? "ice" : word) }
         guard let first = hits.max(by: { $0.severity < $1.severity }) else {
+            // "Is it still on?" "No", and what else is: the rule for alerts says all of that.
+            if still { return nil }
             let named = word.isEmpty ? "warning" : "\(word) \(kind[2])"
             // "Is the watch still on?" and "is it over?" want opposite words for the same thing.
             let isGone = isOver && q.isYesNo ? !still : nil
             let isKnown = v.report.knowsAlerts
-            return Reply(text: "\(isKnown ? isGone.map { $0 ? "Yes. " : "No. " } ?? "" : "")\(noAlert(named)). If \(isOver && isKnown ? "another" : "one") goes out, act on it right away.", yes: isKnown ? isGone : nil, isChecked: true)
+            return Reply(text: "\(isKnown ? isGone.map { $0 ? "Yes. " : "No. " } ?? "" : "")\(noAlert(named)). If \(isOver && isKnown ? "another" : "one") goes out, act on it right away.\(isOver ? spells(in: ahead).first.map { " Looking ahead, \(tell($0).lowercasedFirst)." } ?? "" : "")", yes: isKnown ? isGone : nil, isChecked: true)
         }
         if isOver {
             return Reply(text: "\(q.isYesNo ? still ? "Yes. " : "No. " : "")\(Self.sentence(alertLine(first))) \(Self.sentence(action(for: first.event)))", yes: q.isYesNo ? still : nil, isChecked: true)
@@ -344,51 +365,110 @@ extension ForecastReplies {
         var isForAnyone: Bool
     }
 
-    private static let effort = #"(?:run\w*|jog\w*|work(?:ing|out|outs)?|work out|exercis\w*|train(?:ing)?|practic\w*|hik\w*|bik(?:e|ing)|cycl\w*|ride|riding|mow\w*|garden\w*|rak(?:e|ing)|dig\w*|shovel\w*|roof\w*|construction|build\w*|paint\w*|play\w*|game|match|tournament|race|marathon|5k|10k|climb\w*|march\w*|move|moving|landscap\w*|deliver\w*|football|soccer|tennis|baseball|softball|basketball|lacrosse|golf\w*|dance|dancing|band|recess|camp)"#
-    private static let place = #"(?:outside|outdoors?|out there|out here|out|yard|backyard|park|playground|beach|pool|lake|patio|deck|porch|balcony|stoop|roof|street|sidewalk|driveway|field|bleachers|stands|stadium|parade|zoo|fair|festival|concert|line|bus stop|trail|woods|barn|dog ?house|doghouse|coop|kennel|pasture|stable|tent|camp\w*|heat|cold|sun|snow|storm|rain|lightning|weather|this)"#
-    private static let posture = #"(?:go|going|be|being|stay\w*|sit\w*|sleep\w*|nap\w*|wait\w*|stand\w*|walk\w*|stroll\w*|eat\w*|tan|tanning|sunbath\w*|lay\w*|lie|lying|swim\w*|surf\w*|fish\w*|sail\w*|boat\w*|kayak\w*|paddle\w*|picnic|tailgat\w*|sled\w*|ski\w*|skat\w*|bring|take|taking|let|leave|leaving|left|keep|send\w*|drop\w*|live|chill|hang\w*|party|grill\w*|cook\w*|trick or treat\w*)"#
+    private static let effort = #"(?:two a days|scrimmages?|yoga|crew|shift|moped|scooters?|e ?bikes?|doordash\w*|uber ?eats|courier|mascot|costumes?|band|bleachers|framing|tarping|haul\w*|\d+ ?milers?|trails?|carol\w*|photo ?shoot|wedding|ceremony|plunge|sledding|walk\w* (?:home|to|back|the|from|\d)|run|runs|running|runners?|jog\w*|work(?:ing|out|outs)?|work out|exercis\w*|training|practic\w*|hik\w*|bik(?:e|ing)|cycl\w*|ride|riding|mow\w*|garden\w*|rak(?:e|ing)|dig\w*|shovel\w*|roof\w*|construction|build(?:ing)? (?:a|the|my|our)|painting|play\w*|game|match|tournament|race|marathon|5k|10k|climb\w*|march\w*|movers|moving (?:day|truck|boxes|furniture|house|out|in|into)|landscap\w*|deliver\w*|football|soccer|tennis|baseball|softball|basketball|lacrosse|golf\w*|dance|dancing|recess|camp)"#
+    private static let place = #"(?:outside|outdoors?|out(?! (?:of|what|how|if|when|why|where|for (?:a )?(?:cold|flu))\b)|yard|backyard|park|playground|beach|pool|lake|patio|deck|porch|balcony|stoop|roof|street|sidewalk|driveway|field|stands|stadium|parade|zoo|the fair|festival|concert|in line|bus stop|trail|woods|ball ?game|ball ?park|splash pad|campground|mail ?box|turned out|turn ?out|school|shed|stall|pen|hutch|barn|dog ?house|coop|kennel|pasture|stable|tent|camp\w*|(?:in|through|with) (?:the|this|that|all this|such) (?:\w+ )?(?:heat|cold|sun|snow|storm|rain|lightning|weather|wind|downpour)|through this)"#
+    private static let posture = #"(?:go|going|be|being|stay\w*|sit\w*|sleep\w*|nap\w*|wait\w*|stand\w*|walk\w*|stroll\w*|eat\w*|tan|tanning|sunbath\w*|lay\w*|lie|lying|swim\w*|surf\w*|fish\w*|sail\w*|boat\w*|kayak\w*|paddle\w*|picnic|tailgat\w*|sled\w*|ski\w*|skat\w*|bring|take|taking|let|leave|leaving|left|keep|send\w*|drop\w*|live|hang\w*|party|grill\w*|cook\w*|trick or treat\w*)"#
 
-    private var isDriving: Bool { said(#"\b(?:driv\w*|road ?trips?|roads?|highway|commut\w*|car ride|make it (?:home|to|back|there)|get (?:home|to work|there|back)|head(?:ing)? (?:home|out|back|over)|uber|deliver\w*|motorcycle|hit the road|on the road|travel\w*|pick(?:ing)? (?:\w+ ){0,3}up|ship|haul\w*|tow\w*)\b"#) }
+    var isDriving: Bool { said(#"\b(?:driv\w*|road ?trips?|roads?|highway|commut\w*|car ride|make it (?:home|to|back|there)|get (?:home|to work|there|back)|head(?:ing)? (?:home|out|back|over)|uber|deliver\w*|motorcycle|hit the road|on the road|travel\w*|pick(?:ing)? (?:\w+ ){0,3}up|ship|haul\w*|tow\w*)\b"#) }
     private var isExposed: Bool {
         said(#"\b"# + Self.effort + #"\b"#) || (said(#"\b"# + Self.posture + #"\b"#) && said(#"\b"# + Self.place + #"\b"#)) || ((isFragile || isPet) && said(#"\b"# + Self.place + #"\b"#))
     }
-    /// Only things: "can I leave my bike outside?"
+    /// Only things: "can I leave my bike outside?", "is the rain going to hurt the grill?"
     private var isAboutThings: Bool {
-        !isFragile && !isPet && said(#"\b(?:leav(?:e|ing)|left|keep|store|put|cover|dry|hang|bring in)\b.*\b(?:bikes?|cars?|trucks?|grill|furniture|cushions|packages?|laundry|clothes|towels?|plants?|flowers|tomatoes|tools|wood|umbrella|chairs?|tables?|boots|shoes|trash|recycling|decorations|lights|boat|mower|windows?|food|cooler|cake|groceries)\b"#)
+        // "The baby's stroller lives on the porch, will it crack?"
+        said(#"\b(?:bab(?:ys?|y's)|kids?'?|kid's|child's|dogs?|dog's|cat's|daughters?|daughter's|sons?|son's) (?:stroller|crib|toys?|bikes?|scooters?|swing|clothes|jacket|coat|bed|bowl|blankets?|shoes|boots|sled|pool toys)\b"#) && !said(#"\b(?:wear\w*|put on|under|over)\b"#) || !isFragile && !isPet && said(#"\b(?:hurt|ruin\w*|damag\w*|wreck\w*|goners?|toast|crack|explode|warp\w*|rust\w*) (?:it|them|the|my|our)\b|\b(?:is|are|will) (?:it|they|the \w+|my \w+) (?:be )?(?:ruined|toast|goners?|wrecked|damaged)\b"#)
+            || !isFragile && !isPet && said(#"\b(?:leav(?:e|ing)|left|keep|store|put|cover|dry|hang|bring in)\b.*\b(?:beers?|sodas?|drinks|paint|guitar|records|instruments?|electronics|bikes?|cars?|trucks?|grill|furniture|cushions|packages?|laundry|clothes|towels?|plants?|flowers|tomatoes|tools|wood|umbrella|chairs?|tables?|boots|shoes|trash|recycling|decorations|lights|boat|mower|windows?|food|cooler|cake|groceries)\b"#)
+    }
+
+    /// Asks to be told it's all right, or says it's happening.
+    private var asksPermission: Bool { q.asksLeave || asksDanger || q.isPlan || (isFragile || isPet) && (q.isYesNo || q.original.hasSuffix("?")) }
+
+    /// "Is it dangerous?", "am I crazy to?" But "will I get soaked?" is only about the rain.
+    private var asksDanger: Bool {
+        said(#"\b(?:dangerous|risky|unsafe|bad idea|dumb|stupid|crazy|insane|mistake|regret|worr\w*|concerned|harm|hurt)\b"#) && !said(#"\b(?:ok|okay|safe|fine|alright|can i|can we|could i|no harm|any harm)\b"#)
+    }
+
+    /// "When" and "which day" have already picked the hours that work.
+    private var asksForATime: Bool {
+        // "Doordash tips are nuts when it snows" doesn't ask when.
+        q.asksWhichDay || q.days.count >= 2 || (q.asksWhen && !said(#"\bwhen (?:it|its|the|there|we|i|you|they|he|she)\b"#))
+            || said(#"\b(?:best|better|which|what|any|safest|coolest|nicest|good) (?:\w+ )?(?:days?|mornings?|afternoons?|evenings?|nights?|times?|hours?|weekends?)\b"#)
     }
 
     /// The last word on an answer. A rule that only knows about rain can't say yes to an afternoon that feels like 110°F.
     func checked(_ reply: Reply) -> Reply {
-        // "When" and "which day" have already picked the hours that work, and a yes about the sky is only about the sky.
-        guard !reply.isChecked, !q.asksAboutWeather, !q.asksWhen, !q.asksWhichDay, q.days.count < 2 else { return reply }
-        // "Is it dangerous?", "am I crazy to?" But "will I get soaked?" is only about the rain.
-        let asksDanger = said(#"\b(?:dangerous|risky|unsafe|bad idea|dumb|stupid|crazy|insane|mistake|regret|worr\w*|concerned|harm|hurt)\b"#) && !said(#"\b(?:ok|okay|safe|fine|alright|can i|can we|could i|no harm|any harm)\b"#)
-        if !asksDanger, reply.yes == false { return reply }
+        // A yes about the sky is only about the sky.
+        guard !reply.isChecked, !q.asksAboutWeather, !asksForATime else { return reply }
+        // "Should we move it inside?" "Yes" is the warning.
+        let isTurned = q.asksTrouble && !asksDanger
+        if !asksDanger, reply.yes == isTurned { return reply }
         let sounds = reply.yes == true || AskQuestion.matches(#"(?i)^(?:yes|sure)\b|\blooks? (?:good|fine|dry|great|like the best)\b|\blook dry\b|\b(?:shouldn't be a problem|shouldn't get in the way|good weather|nothing unusual|now is good|stays light|would also work)\b"#, reply.text)
-        let isReassuring = asksDanger ? reply.yes == false : sounds
+        let isReassuring = asksDanger || isTurned ? reply.yes == false : sounds
+        let isClothes = q.has(Self.clothes) || said(#"\b(?:ponchos?|rain ?gear)\b"#)
         // A plan outside, or on the road, in weather that hurts.
-        let isAsked = q.asksLeave || asksDanger || q.isPlan || (isFragile || isPet) && q.isYesNo && reply.yes == true
-        if isExposed || isDriving, !isAboutThings, isAsked, !q.asksTrouble || asksDanger || q.asksLeave, let threat = threat(reply.window ?? q.period ?? span), isReassuring || !mentions(threat, reply) {
-            let opening: String? = q.isChoice || !q.isYesNo ? nil : asksDanger ? "Yes" : threat.isForAnyone ? "Better not" : "Only with care"
-            return Reply(text: [opening, threat.fact, threat.advice].compactMap { $0 }.map(Self.sentence).joined(separator: " "), yes: q.isYesNo && !q.isChoice ? asksDanger : nil, isChecked: true)
+        if isExposed || isDriving, !isAboutThings, !q.has(#"\b(air quality|aqi|pollen|flights?|fly|flying)\b"#), let threat = threat(reply.window ?? q.period ?? span) {
+            let isKnown = mentions(threat, reply), isPlainPlan = !isTurned && !isClothes && !q.isChoice
+            if isPlainPlan, asksPermission ? isReassuring || !isKnown : isReassuring && !q.isYesNo {
+                let opening: String? = !q.isYesNo ? nil : asksDanger ? "Yes" : threat.isForAnyone ? "Better not" : "Only with care"
+                return Reply(text: [opening, threat.fact, threat.advice].compactMap { $0 }.map(Self.sentence).joined(separator: " "), yes: q.isYesNo ? asksDanger : nil, isChecked: true)
+            }
+            // "Will the game stay dry?" gets its answer, and then a word about the heat.
+            if !isKnown, threat.isForAnyone && (isReassuring || isClothes) || isReassuring && isClothes || isUnderdressed {
+                var reply = reply
+                reply.text += " " + ([reply.text.contains(threat.fact) ? nil : threat.fact, threat.advice] as [String?]).compactMap { $0 }.map(Self.sentence).joined(separator: " ")
+                reply.isChecked = true
+                return reply
+            }
         }
         // A question about something that could hurt someone, answered by a rule that doesn't know about it: the facts, and no verdict.
-        guard reply.yes != nil, said(Self.grave) else { return reply }
+        guard isReassuring || reply.yes != nil && !q.asksTrouble, isGrave else { return reply }
         let facts = reply.text.replacingOccurrences(of: Self.verdictWord, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\b(looks? good) for [^:.]+:"#, with: "is", options: .regularExpression)
+            .replacingOccurrences(of: "The weather shouldn't be a problem: ", with: "It's ").replacingOccurrences(of: "The weather shouldn't be a problem at ", with: "At ")
         return Reply(text: "I can only speak for the weather. \(facts)", yes: nil, isSpecific: reply.isSpecific, isChecked: true)
     }
 
+    /// Whether it's about something that belongs to a doctor, a firefighter, or an electrician, and not to a forecast.
+    var isGrave: Bool { said(Self.grave) && !said(Self.harmless) }
+    /// "Is it good weather for the fireworks show?" is only about the sky.
+    private static let harmless = #"\b(?:fireworks (?:show|display)|see (?:the )?fireworks|watch (?:the )?fireworks|beer garden|wine tasting|smoke ?house|knee|joints?|arthritis|migraines?|sinus\w*|allerg(?:y|ies) (?:bad|season)|pollen)\b"#
+
+    /// "Morning run in shorts and a hoodie", when it feels like zero.
+    private var isUnderdressed: Bool {
+        said(#"\b(?:no|without(?: an?| my| the)?|skip\w* (?:the|my)) (?:coat|jacket|gloves|mittens|hat|layers|boots)\b|\b(?:shorts|t ?shirt|tank top|strapless|bare (?:hands?|legs|arms)|barefoot|sneakers|hoodie|windbreaker|flip ?flops)\b"#)
+    }
+
+    /// A question no rule recognized can still be about going out in weather that hurts: "would a 6 week old be all right at the ballgame?"
+    func unknownPlan() -> Reply? {
+        guard isExposed || isDriving, asksPermission, !isAboutThings, !q.asksAboutWeather, !asksForATime, let threat = threat(q.period ?? span), threat.isForAnyone || isFragile || isPet else { return nil }
+        let opening: String? = q.isChoice || !(q.isYesNo || q.original.contains("?")) || q.asksTrouble ? nil : threat.isForAnyone ? "Better not" : "Only with care"
+        return Reply(text: [opening, threat.fact, threat.advice].compactMap { $0 }.map(Self.sentence).joined(separator: " "), yes: nil, isChecked: true)
+    }
+
     private func mentions(_ threat: Threat, _ reply: Reply) -> Bool {
-        AskQuestion.matches(#"(?i)\b(?:dangerous|frostbite|better (?:to|not)|don't|not (?:while|right now)|keep it short|go easy|heat exhaustion|inside|stay|wait|skip)\b"#, reply.text)
+        AskQuestion.matches(#"(?i)\b(?:dangerous|frostbite|better (?:to|not)|don't|not (?:while|right now)|keep it short|go easy|heat exhaustion|(?:stay|go|get|keep them|bring them|be) (?:in|inside|out|off)|wait|skip|the next good time is)\b"#, reply.text)
     }
 
     /// Words that belong to an expert, not a forecast.
-    private static let grave = #"\b(?:medic(?:ine|ines|ation|ations|al)|meds|pills?|insulin|inhalers?|epi ?pens?|oxygen|cpap|dialysis|doses?|overdos\w*|hospital|ambulance|911|emergency|poison\w*|carbon ?monoxide|co alarms?|propane|kerosene|gasoline|generators?|heaters?|electrocut\w*|outlets?|breakers?|power lines?|wires?|candles?|flares?|fireworks|explosives?|flood ?waters?|drown\w*|frost ?bit\w*|hypothermi\w*|heat ?strokes?|seizures?|faint\w*|dizzy|unconscious|bleeding|chest|breath\w*|allergic|sting|snake|avalanche|wildfires?|evacuat\w*|shelter in place)\b"#
+    private static let grave = "\\b(?:" + [
+        // Bodies.
+        #"medic\w*|meds?|pills?|insulin|inhalers?|epi ?pens?|epinephrine|oxygen|cpap|dialysis|chemo\w*|doses?|overdos\w*|nitro\w*|aspirin|ibuprofen|prescriptions?|stents?|pacemaker|surgery|stitches|concussion|contractions|water broke|in labor"#,
+        #"hospital|ambulance|911|emergency|urgent care|er|doctor says|cardiologist|poison\w*|pains?|painful|hurts|hurting|swell\w*|swollen|puff(?:y|ing)|hives|rash|blister\w*|bleed\w*|blood|fever|infect\w*|numb\w*|tingl\w*|vomit\w*|threw up|throwing up|nause\w*"#,
+        #"frost ?bit\w*|hypothermi\w*|heat ?strokes?|seizures?|faint\w*|dizz\w*|confused|unconscious|passed out|chest|breath\w*|wheez\w*|chok\w*|allergic|stung|sting|bitten|snake|drunk|tipsy|stoned"#,
+        // Fire, fumes, and power.
+        #"carbon ?monoxide|co alarms?|gas leak|propane|kerosene|gasoline|lighter fluid|generators?|heaters?|furnace vent|chimney|blow ?torch\w*|electrocut\w*|outlets?|breakers?|fuse ?box|extension cords?|power strips?|wiring|power lines?|wires?|candles?|flares?|fireworks|firecrackers?|explosives?|hot ashes|embers"#,
+        // Water, height, and everything else.
+        #"flood ?waters?|drown\w*|life ?(?:jackets?|vests?)|helmets?|seat ?belts?|car ?seats?|unsupervised|unattended|by (?:him|her|them)sel(?:f|ves)|undertow|rip currents?|thin ice|chain ?saws?|scaffold\w*|harness|avalanches?|wildfires?|evacuat\w*|shelter in place|barricades?|guns?|trench"#
+    ].joined(separator: "|") + ")\\b"
+
+    private var isStayingOut: Bool { said(#"\b(?:stay\w*|leav\w*|left|sleep\w*|keep|live|lives|overnight|all (?:day|night)|turned out|kennel|dog ?house|coop|shed)\b"#) }
 
     private func threat(_ asked: AskPeriod) -> Threat? {
         // With nothing left of the hours asked about, the next few are what matters.
         let p = v.hours(asked.start, asked.end).isEmpty && asked.end <= v.now.addingTimeInterval(3600) ? AskPeriod(shape: .hours, start: v.now, end: v.now.addingTimeInterval(3 * 3600), name: "in the next few hours") : asked
-        let hours = v.hours(p.start, p.end)
+        var hours = v.hours(p.start, p.end)
+        // A day out is in the daytime. Nobody takes the kids to the park at midnight.
+        if p.shape == .day || p.shape == .days, !isStayingOut { hours = hours.filter { (7..<21).contains(v.hour($0.time)) } + hours.filter { !(7..<21).contains(v.hour($0.time)) && hours.count < 4 } }
         let alerts = v.report.activeAlerts(at: v.now).filter { ($0.endTime ?? .distantFuture) > p.start && ($0.startTime ?? .distantPast) < p.end }
         func alert(_ words: String...) -> WeatherAlert? { alerts.filter { hit in words.contains { hit.event.lowercased().contains($0) } && hit.event.lowercased().contains("warning") }.max { $0.severity < $1.severity } }
         if let worst = alert("tornado", "hurricane", "extreme wind", "tsunami", "storm surge") { return Threat(fact: alertLine(worst), advice: action(for: worst.event), isForAnyone: true) }
@@ -396,7 +476,8 @@ extension ForecastReplies {
         if isDriving {
             if let flood = alert("flood") { return Threat(fact: alertLine(flood), advice: "If you can wait it out, do. Turn around at any water on the road, because you can't tell how deep it is", isForAnyone: true) }
             if let road = alert("blizzard", "ice storm", "snow squall", "dust"), let trouble = roadTrouble(p)?.text ?? Optional(alertLine(road)) { return Threat(fact: trouble, advice: "Better to wait if you can", isForAnyone: true) }
-            if let trouble = roadTrouble(p), trouble.isBad { return Threat(fact: trouble.text, advice: trouble.clears.map { "It's easier after \(v.at($0))" } ?? "Wait if you can", isForAnyone: true) }
+            var later = p; later.end = max(p.end, p.start).addingTimeInterval(p.shape == .hour || p.shape == .now ? 2 * 3600 : 0)
+            if let trouble = roadTrouble(p) ?? roadTrouble(later), trouble.isBad { return Threat(fact: trouble.text, advice: trouble.clears.map { "It's easier after \(v.at($0))" } ?? "Wait if you can", isForAnyone: true) }
             if !isExposed { return nil }
         }
         let storms = spells(in: p).first { $0.kind == .storms && $0.isLikely }
@@ -408,12 +489,17 @@ extension ForecastReplies {
             let isGrave = feels(hottest) >= 103 || (isWeak && feels(hottest) >= 98) || alert("heat") != nil
             let feel = "It feels like \(v.temp(hottest.apparentTemperature ?? hottest.temperature)) \(p.shape == .hour ? p.phrase : "around \(v.at(hottest.time))")\(feels(hottest) >= 103 ? ", which is dangerous" : "")"
             let isAnimal = isPet && !isFragile
-            return Threat(fact: feel, advice: isAnimal ? "Keep them inside where it's cool, with water. Hot pavement burns paws, too" : isWeak ? "Heat is harder on \(isChild && !isElder ? "children" : "some people"), so keep them somewhere cool, with water, and go out early or late" : "If you have to be out, keep it short, drink water, and rest somewhere cool. Early morning is safer", isForAnyone: isGrave)
+            return Threat(fact: feel, advice: isAnimal ? "Keep them inside where it's cool, with water. Hot pavement burns paws, too" : isWeak ? "Heat is harder on \(isChild && !isElder ? "children" : "some people"), so \(isGrave ? "keep them somewhere cool, with water, and go out early or late" : "keep it short, with shade and plenty of water")" : "If you have to be out, keep it short, drink water, and rest somewhere cool. Early morning is safer", isForAnyone: isGrave)
         }
-        if let coldest = hours.min(by: { feels($0) < feels($1) }), feels(coldest) <= (isPet ? 32 : isWeak ? 20 : 0) {
-            let isGrave = feels(coldest) <= -10 || (isWeak && feels(coldest) <= 0) || (isPet && feels(coldest) <= 20)
+        // Over a whole day, the cold that counts is the middle of it, when people go out.
+        let middle = p.shape == .day && !isStayingOut ? hours.filter { (10..<18).contains(v.hour($0.time)) } : hours
+        if let coldest = (middle.isEmpty ? hours : middle).min(by: { feels($0) < feels($1) }), feels(coldest) <= (isPet ? isStayingOut ? 32 : 20 : isWeak ? 15 : 0) {
+            let isGrave = feels(coldest) <= -10 || (isWeak && feels(coldest) <= 0) || (isPet && isStayingOut && feels(coldest) <= 20)
             let feel = "It feels like \(v.temp(coldest.apparentTemperature ?? coldest.temperature)) \(p.shape == .hour ? p.phrase : "around \(v.at(coldest.time))")\(feels(coldest) <= -10 ? ", cold enough for frostbite" : "")"
-            return Threat(fact: feel, advice: isPet && !isFragile ? "Pets shouldn't stay out for long below freezing, so bring them in" : isWeak ? "Cold is harder on \(isChild && !isElder ? "children" : "some people"), so keep it to a few minutes, with a hat, mittens, and layers" : "Cover all your skin, keep it short, and come in at the first numbness", isForAnyone: isGrave)
+            return Threat(fact: feel, advice: isPet && !isFragile ? said(#"\b"# + Self.livestock + #"\b"#) ? "They need a dry place out of the wind, extra hay, and water that hasn't frozen. Bring in any that are young, old, or sick" : "Pets shouldn't stay out for long below freezing, so bring them in" : isWeak ? "Cold is harder on \(isChild && !isElder ? "children" : "some people"), so keep it to a few minutes, with a hat, mittens, and layers" : "Cover all your skin, keep it short, and come in at the first numbness", isForAnyone: isGrave)
+        }
+        if isExposed, let ice = spells(in: p).first(where: { $0.isLikely && ($0.kind == .ice || $0.snowCM >= 10) }) {
+            return Threat(fact: v.says(shown(ice, p), chance: ice.chance), advice: ice.start > v.now ? "Be home before it starts" : "Stay in until it's over, unless you have to go", isForAnyone: true)
         }
         if let storms, storms.start < p.end { return Threat(fact: v.says(shown(storms, p), chance: storms.chance), advice: "Be inside before it starts, and stay in until 30 minutes after the last thunder", isForAnyone: true) }
         if let wind = v.wind(p.start, p.end), wind.gust >= 93 { return Threat(fact: "Gusts reach \(v.speed(wind.gust)), strong enough to bring down trees and lines", advice: "Stay inside until it eases", isForAnyone: true) }

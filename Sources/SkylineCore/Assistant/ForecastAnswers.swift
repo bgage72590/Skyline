@@ -43,6 +43,13 @@ public enum ForecastAnswers {
             let form = sketch.form == .unsupported || !ForecastAnswerComposer.formMatches(reply.text.lowercased(), sketch.form) ? QuestionForm.describe : sketch.form
             return (ForecastAnswerDraft(toolText: reply.text, spoken: reply.text, canAnswer: true, anchors: [], expectsYes: reply.yes, form: form), reply.isSpecific)
         }
+        if let reply = ForecastReplies(question).unknownPlan() {
+            return (ForecastAnswerDraft(toolText: reply.text, spoken: reply.text, canAnswer: true, anchors: [], expectsYes: reply.yes, form: .describe), true)
+        }
+        if ForecastReplies(question).isGrave {
+            let text = ForecastAssistantCopy.notWeather
+            return (ForecastAnswerDraft(toolText: text, spoken: text, canAnswer: true, anchors: [], expectsYes: nil, form: sketch.form), true)
+        }
         let isEmpty = snapshot.report.hourly.isEmpty || snapshot.report.daily.isEmpty
         if isEmpty || QuestionSketchParser.isUnanswerable(question.original) { return (rules(question.reading.question, form: sketch.form, snapshot), true) }
         let text = ForecastAssistantCopy.uncovered()
@@ -54,7 +61,8 @@ public enum ForecastAnswers {
     private static func isOlderTopic(_ sketch: QuestionSketch, _ question: AskQuestion) -> Bool {
         switch sketch.focus {
         // What a chance means, and why it feels hotter than it says, have real answers.
-        case .explanation: ForecastReplies(question).explain() == nil
+        // "That means we're in the clear?" asks nothing about why.
+        case .explanation: ForecastReplies(question).explain() == nil && question.has(#"\b(why|how come|explain\w*|meaning|caus\w*|reason|what (does|do|is|are|makes?|made))\b"#)
         case .confidence: question.has(#"\bhow (sure|confident|certain|accurate|reliable|good)\b|\b(accura\w*|reliab\w*|confiden\w*|certainty|trust|agree\w*|disagree\w*)\b|\bare you (pretty |really |very )?(sure|certain) (about|of|on)\b|\bsure about\b"#)
             && !question.has(#"\b(rain\w*|snow\w*|storm\w*|wind\w*)\b"#) && !(question.period == nil && question.has(#"\b(accura\w*|reliab\w*|trust\w*)\b"#))
         case .conditions: question.has(#"\b(pollen|allerg\w*)\b"#)

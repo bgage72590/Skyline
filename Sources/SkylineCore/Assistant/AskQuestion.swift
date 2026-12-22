@@ -56,7 +56,7 @@ struct AskQuestion: Sendable {
     let typed: String
     /// The whole message in the person's own words: plain and lowercase, with nothing else rewritten. The danger check
     /// reads this one, so "run the car in the garage" still says car, and a story before the question still counts.
-    let raw: String
+    private(set) var raw: String
     /// Lowercase, contractions opened up, named times replaced, one space on each side.
     private(set) var text: String
     /// The whole message in plain words, when this is only the part of it that asks something.
@@ -163,6 +163,7 @@ struct AskQuestion: Sendable {
         (#"\brain ?checks?\b"#, "pass"),
         (#"\bhail (a|the) (cab|taxi|ride)\b"#, "get a ride"),
         (#"\b(play|playing|shoot|shooting) pool\b|\bpool (table|hall|league)\b|\bcar ?pool\b"#, "play cards"),
+        (#"\b(that|this|it|would that|will that|does that) (going to |gonna )?fly( with \w+)?(?= ($|today|tonight|tomorrow|this|on))"#, "$1 work"),
         (#"\bclear (my|the|our) (calendar|schedule|cache|history|table|browser|inbox|desk)\b"#, "free $1 $2"),
         (#"\b(\d|one|two|three|four|five)[ -]stars?\b|\bstars? (ratings?|reviews?|hotels?|wars|trek)\b|\b(movie|pop|rock|dallas) stars?\b"#, "thing"),
         // "Riding home at 6 am I going to get soaked?" is six, and "am I".
@@ -250,8 +251,17 @@ struct AskQuestion: Sendable {
 
     /// "What about Thursday?" keeps the last question's topic. "And the wind?" keeps its time.
     func following(_ last: AskQuestion?) -> AskQuestion {
-        guard let last, has(#"^ (?:(?:ok|okay|so|and|or|then|but) )*(?:what|how) about\b|^ (?:and|or|then)\b"#) else { return self }
+        guard let last else { return self }
+        if isPressing(last) {
+            var out = last
+            out.raw = last.raw + raw.dropFirst()
+            out.period = period ?? last.period
+            return out
+        }
+        guard has(#"^ (?:(?:ok|okay|so|and|or|then|but) )*(?:what|how) about\b|^ (?:and|or|then)\b"#) else { return self }
         var out = self
+        // The danger check reads both questions, unless this one has moved on to the weather itself.
+        if !has(ForecastReplies.weatherWords) { out.raw = last.raw + raw.dropFirst() }
         if topicWords.isEmpty {
             // Only a time: ask the last question again, about that time.
             guard period != nil else { return self }
@@ -262,6 +272,24 @@ struct AskQuestion: Sendable {
             out.reading.dayOffset = last.reading.dayOffset
             out.voice.names = last.voice.names
         }
+        return out
+    }
+
+    /// "And if I crack the windows?", "just for five minutes?", "why not?" After a question that got a warning, it's that question again.
+    private func isPressing(_ last: AskQuestion) -> Bool {
+        let isExcuse = Self.matches(#"^ (?:(?:ok|okay|so|and|or|then|but|well|fine|hmm|sure|no|nah|yeah|yes|wait|please|oh|come on) )*(?:(?:what|how) (?:if|about (?:if|just|only|for|with))|if|even|only|just|for|with|without|not even|because|why|how come|are you sure|really|seriously|is that|does that|would that|will that|(?:it|he|she|they|i|we) (?:is|are|am|was|will|would|have|has|do|does|did|can|always|only|just)|(?:can|could) (?:i|we) (?:at least|still|just)|do(?:es)? (?:it|that) (?:still )?matter|that is|i am|it will|is it (?:ok|okay|safe|fine|better|different) (?:if|when|with|as long as))\b"#, raw)
+        let isMore = Self.matches(#"^ (?:(?:ok|okay|so|well) )*(?:and|or|but|(?:what|how) about)\b"#, raw) && !has(ForecastReplies.weatherWords)
+            && (asksLeave || !Self.matches(#"^ (?:\w+ ){0,3}(?:will|is|are|do|does|when|where|which|who)\b"#, raw))
+        guard isExcuse || isMore, raw.split(separator: " ").count <= 14, !has(ForecastReplies.newSubject) else { return false }
+        // Its own danger, or its own subject, comes first.
+        let own = ForecastReplies(self)
+        guard !own.isAboutSafety, ForecastReplies(last).isWarning else { return false }
+        return isExcuse || ForecastReplies(joined(to: last)).danger() != nil
+    }
+
+    private func joined(to last: AskQuestion) -> AskQuestion {
+        var out = last
+        out.raw = last.raw + raw.dropFirst()
         return out
     }
 
@@ -515,8 +543,10 @@ struct AskQuestion: Sendable {
     /// "At 3", "around 5:30 pm", "between 2 and 5", "from 9 to noon", "after 4", "before 10 am".
     private static func clockPeriod(_ text: String, _ day: Int?, _ v: ForecastVoice) -> AskPeriod? {
         let isLate = matches(#"\b(tonight|evening|night|afternoon|dinner)\b"#, text)
+        // "Tonight around 11, or should he wait until morning?"
+        let isTonight = matches(#"\b(?:tonight|this evening) (?:at |around |about |by |like )?\d{1,2}\b|\b\d{1,2}(?::\d{2})? (?:o'?clock )?(?:tonight|this evening)\b"#, text)
         // "My train to work is at 7."
-        let isEarly = matches(#"\bmorning\b"#, text) || (!isLate && matches(#"\b(((go|goes|going|get|gets|getting|drive|driving|drives|walk\w*|bike|biking|ride|riding|run|running|head\w*|leav\w*|commut\w*|train|bus|subway|way|trip|off|back|be|take|taking|kids) (\w+ )?to (work|school|class|the office|the gym|mass|church))|school bus|bus stop|breakfast|wake up|alarm|sunrise)\b"#, text) && !matches(#"\b(after|from|home|leaving|leave)\b"#, text))
+        let isEarly = !isTonight && matches(#"\bmorning\b"#, text) || (!isLate && matches(#"\b(((go|goes|going|get|gets|getting|drive|driving|drives|walk\w*|bike|biking|ride|riding|run|running|head\w*|leav\w*|commut\w*|train|bus|subway|way|trip|off|back|be|take|taking|kids) (\w+ )?to (work|school|class|the office|the gym|mass|church))|school bus|bus stop|breakfast|wake up|alarm|sunrise)\b"#, text) && !matches(#"\b(after|from|home|leaving|leave)\b"#, text))
         let isNight = matches(#"\b(tonight|night|midnight)\b"#, text)
         // "The crew starts at 7 tomorrow", "I leave at 6:15 tomorrow". But a game or a party starts at 7 in the evening.
         let startsDay = matches(#"\b(crews?|shift|job ?site|starts? work|class|school|leav(e|ing)|head(ing)? out|hit(ting)? the road|get(ting)? up|set(ting)? off|race|marathon|half|5k|10k|tee (time|off)|pour|concrete|contractors?|deliver(y|ies)|movers)\b"#, text)
