@@ -292,6 +292,98 @@ struct ForecastRepliesTests {
         }
     }
 
+    /// A definition, why it's windy, how sure the forecast is, pollen, a snowblower, salted roads, and weekdays against the
+    /// weekend. Word for word, because older rules used to answer these and the answers weren't meant to change.
+    @Test(arguments: [
+        ("how's the pollen?", "Pollen isn't in this forecast, so I can't say how allergies will be."),
+        ("what is pollen", "Pollen isn't in this forecast, so I can't say what the count means here."),
+        ("what is a dew point?", "The dew point is the temperature the air has to cool to before dew forms. Right now it's about 27°F, which is dry."),
+        ("what is wind chill", "Wind chill is how much colder it feels when the wind pulls heat away. Right now it feels like about 34°F."),
+        ("what does UV index mean?", "The UV index measures ultraviolet light, and how quickly it can burn skin. Right now it's about 1 (low)."),
+        ("why is it so windy?", "The forecast doesn't say why it's windy. Wind Tuesday 9 AM–2 PM is 6 mph. Gusts 8 mph."),
+        ("why is it so windy tomorrow?", "The forecast doesn't say why it's windy. Wind tomorrow is 8 mph. Gusts 14 mph."),
+        ("why is it so windy this week?", "The forecast doesn't say why it's windy. Wind reaches 26 mph from Thursday morning to Thursday afternoon."),
+        ("why is it raining?", "The forecast doesn't say why. No rain shows up in that part of the forecast."),
+        ("why is it raining tomorrow?", "The forecast doesn't say why it's raining. Rain is likely near 4 PM, with about a 70% chance."),
+        ("why so humid", "The forecast doesn't say why it's humid. The dew point is about 27°F right now, which is dry."),
+        ("why is the sky blue", "The forecast doesn't say why. I can describe what it shows, not the cause."),
+        ("should I buy a snowblower?", "Yes. About 1 in of snow is coming Friday, but this forecast can't tell you about the whole winter."),
+        ("is the road salted?", "I can't say whether the roads are salted. Ice shows up Friday. The coldest temperature is about 27°F."),
+        ("is the road salted tonight?", "I can't say whether the roads are salted. No ice shows up, and the coldest temperature is about 35°F."),
+        ("is the weekend wetter than the weekdays?", "No. The weekdays are wetter than the weekend. Thursday's rain chance is about 100%, and the weekend's highest is about 5%."),
+        ("weekend vs weekdays", "The weekdays are wetter than the weekend. Thursday's rain chance is about 100%, and the weekend's highest is about 5%."),
+        ("is monday better than the other weekdays", "I can't compare those from this forecast."),
+        ("how sure are you about the high on Christmas", "Fairly sure about Friday. The models agree on the high within about 2°."),
+        ("will my flight be on time?", ForecastAssistantCopy.uncovered())
+    ])
+    func wordForWord(_ question: String, _ answer: String) { #expect(said(question, Self.december) == answer) }
+
+    @Test(arguments: [
+        ("why is it so windy this week?", "The forecast doesn't say why it's windy. No wind at or above 20 mph shows up in this forecast."),
+        ("why so humid", "The forecast doesn't say why it's humid. The dew point is about 71°F right now, which is muggy."),
+        ("should I buy a snowblower?", "No. No snow this week, but this forecast can't tell you about the whole winter."),
+        ("is the road salted?", "I can't say whether the roads are salted. No ice shows up, and the coldest temperature is about 67°F.")
+    ])
+    func wordForWordInJuly(_ question: String, _ answer: String) { #expect(said(question, Self.july) == answer) }
+
+    /// Pollen isn't in the forecast, but frost is.
+    @Test func frostCountsEvenNextToPollen() {
+        let answer = said("will the frost kill the pollen", Self.december)
+        #expect(answer.hasPrefix("Yes.") && answer.contains("19°F"), "\(answer)")
+    }
+
+    /// With no forecast at all, an answer says what's missing. Only what it's like right now is known.
+    @Test(arguments: [
+        ("Do I need a jacket tonight?", "I don't have enough of that forecast to say whether you'll want a jacket."),
+        ("do I need gloves tonight?", "I don't have enough of that forecast to say whether you'll want gloves."),
+        ("Will it rain during my walk at 3?", "I don't have those hours in this forecast, so I can't say whether it will rain."),
+        ("is it going to rain this week?", "I can't tell whether it will rain. This forecast doesn't include those hours."),
+        ("when will it rain?", "I can't tell when it will rain. This forecast doesn't include those hours."),
+        ("whats the low tonight?", "I don't have tonight's low in this forecast."),
+        ("how hot will it get tomorrow?", "I don't have those temperatures in this forecast."),
+        ("HOW COLD IS IT", "It's about 38°F right now."),
+        ("what's the dew point?", "Dew point now is 27°F (Dry). Humidity 62%."),
+        ("Best day for yard work this week?", "I don't have enough of the daily forecast to pick a yard-work day."),
+        ("best day to golf?", "I don't have enough of the daily forecast to pick a day for golf."),
+        ("which day is warmest?", "I don't have the daily forecast to say which day is warmest."),
+        ("should I bring the plants inside?", "I don't have enough of the forecast to say whether to bring the plants inside."),
+        ("what should I wear to the wedding?", "I don't have enough of the forecast to say what to wear."),
+        ("is tomorrow warmer than today?", "I can't compare today and tomorrow from this forecast."),
+        ("which is nicer, Saturday or Sunday?", "This forecast doesn't include both of those days, so I can't compare them."),
+        ("will it be windy this afternoon?", "I can't tell whether it will be windy. Wind isn't in this forecast."),
+        ("will there be thunder tonight", "No. No thunder shows up tonight."),
+        ("will it frost?", "I can't tell whether it will freeze. Temperatures aren't in this forecast."),
+        ("what's the air quality?", "Air quality isn't in this forecast."),
+        ("when is sunset?", "Sunset isn't in this forecast."),
+        ("do I need sunscreen tomorrow?", "I can't say whether you need sunscreen. UV isn't in this forecast."),
+        ("How sure are you about Saturday?", "I don't have a confidence reading for that day."),
+        ("should I buy a snowblower?", "I don't have a snow forecast, so I can't say whether you'd want a snowblower."),
+        ("is the road salted?", "I can't say whether the roads are salted. This forecast doesn't include those hours.")
+    ])
+    func withoutAForecast(_ question: String, _ answer: String) {
+        var empty = Self.december
+        empty.report.hourly = []
+        empty.report.daily = []
+        #expect(ForecastAnswers.draft(question: question, snapshot: empty) == ForecastAnswerDraft(spoken: answer, canAnswer: false))
+    }
+
+    /// With Open-Meteo down, the weather service's hourly forecast can arrive without its daily one. The days come from the
+    /// hours then, and the answers are the ones the whole forecast would get.
+    @Test(arguments: ["is there a storm coming", "can I leave my dog in the car while I shop", "will it snow?", "weekend any good?", "which day is warmest?", "what's the weather tomorrow?",
+                      "should I walk the dog?", "Do we get two dry days in a row anytime this week?", "Best day for yard work this week?", "is tomorrow warmer than today?"])
+    func hoursAreEnough(_ question: String) {
+        #expect(Self.hoursAlone.report.daily.isEmpty && !Self.hoursAlone.report.hourly.isEmpty)
+        #expect(said(question, Self.hoursAlone) == said(question, Self.weatherService))
+    }
+
+    /// Seven hours of Monday say nothing about its high.
+    @Test func aDayTheHoursOnlyBeginIsLeftOut() {
+        var short = Self.hoursAlone
+        short.report.hourly.removeAll { $0.time > Self.date(12, 28, 6) }
+        #expect(said("how warm will it be monday", short).contains("past the end of this forecast, which runs through Sunday"), "\(said("how warm will it be monday", short))")
+        #expect(said("how warm will it be sunday", short).contains("39°F"), "\(said("how warm will it be sunday", short))")
+    }
+
     // MARK: Asking
 
     struct Ask: Sendable, CustomTestStringConvertible {
@@ -429,7 +521,10 @@ struct ForecastRepliesTests {
     }()
 
     /// The December week as the National Weather Service alone would have it, through the app's own code for that.
-    static let weatherService: ForecastGroundingSnapshot = {
+    static let weatherService = weatherService(hasDays: true)
+    private static let hoursAlone = weatherService(hasDays: false)
+
+    private static func weatherService(hasDays: Bool) -> ForecastGroundingSnapshot {
         let words = [0: "Sunny", 1: "Mostly Sunny", 2: "Partly Cloudy", 61: "Light Rain", 63: "Rain", 65: "Heavy Rain", 73: "Snow"]
         let hours = december.report.hourly.map { hour in
             NWSPeriod(name: "", startTime: hour.time, endTime: hour.time.addingTimeInterval(3600), isDaytime: hour.isDay, temperatureC: hour.temperature,
@@ -441,9 +536,9 @@ struct ForecastRepliesTests {
                       probabilityOfPrecipitation: day.precipitationProbability, relativeHumidity: nil, windSpeedKmh: nil, windDirection: nil, shortForecast: words[day.weatherCode] ?? "Cloudy",
                       detailedForecast: day.date == date(12, 24, 0) ? "Rain, mainly before 2pm. High near 61. New rainfall amounts between 1 and 2 inches possible." : "")
         }
-        let parts = NWSOnlyForecast.build(periods: days, hourlyPeriods: hours, coordinate: place.coordinate, timeZone: tz, now: december.now)!
+        let parts = NWSOnlyForecast.build(periods: hasDays ? days : [], hourlyPeriods: hours, coordinate: place.coordinate, timeZone: tz, now: december.now)!
         return backup(parts.current, parts.hourly, parts.daily)
-    }()
+    }
 
     /// The same week from MET Norway: hourly for 60 hours, then every six hours with no rain or sky.
     private static let metNorway: ForecastGroundingSnapshot = {

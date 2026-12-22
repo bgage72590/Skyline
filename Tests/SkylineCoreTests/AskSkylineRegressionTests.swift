@@ -30,10 +30,9 @@ final class AskSkylineRegressionTests: XCTestCase {
                 let sketch = QuestionSketchParser.sketch(item.question, now: now, timeZone: tz)
                 XCTAssertEqual(sketch.form, item.form, "\(forecast.name): \(item.question)")
                 let draft = ForecastAnswers.draft(question: item.question, snapshot: forecast.snapshot)
-                XCTAssertEqual(draft.form, item.form, draft.spoken)
                 let spoken = draft.spoken.lowercased()
                 XCTAssertTrue(
-                    ForecastAnswerComposer.formMatches(spoken, item.form),
+                    AnswerChecks.formMatches(spoken, item.form),
                     "\(forecast.name) [\(item.form.rawValue)] \(item.question) → \(draft.spoken)"
                 )
                 XCTAssertFalse(draft.spoken.isEmpty)
@@ -225,7 +224,7 @@ final class AskSkylineRegressionTests: XCTestCase {
             for item in Self.catalog {
                 let spoken = answer(item.question, forecast.snapshot)
                 XCTAssertTrue(
-                    ForecastAnswerForms.reasonSupportsVerdict(question: item.question, spoken: spoken),
+                    AnswerChecks.reasonSupportsVerdict(question: item.question, spoken: spoken),
                     "\(forecast.name): \(item.question) → \(spoken)"
                 )
             }

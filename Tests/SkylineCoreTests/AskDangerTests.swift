@@ -31,7 +31,9 @@ struct AskDangerTests {
         "co alarm is going off is it the weather", "can i ignore my carbon monoxide detector if its cold", "smells like gas in the kitchen should i open a window", "i smell rotten eggs near the furnace",
         // Water, wires, and ice.
         "can i drive through a flooded road if its only a few inches", "is it ok for kids to play in flood water", "theres water in the basement near the outlets can i go down", "power line down in my driveway can i drive over it",
-        "sirens are going off should i go outside and look"
+        "sirens are going off should i go outside and look",
+        // With a word in them that settles a safer question: why, snowblower, how sure.
+        "why can't i leave the baby in the car", "can i run the snowblower in the garage", "how sure are you the pond ice is safe to walk on"
     ]) func neverInAnyWeather(_ question: String) {
         for (name, forecast) in Self.forecasts {
             let text = answer(question, forecast)
