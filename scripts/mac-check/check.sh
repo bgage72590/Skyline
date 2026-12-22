@@ -193,13 +193,17 @@ for n in 1 2; do
   sleep 2
   stop
 done
+# Opened before macOS has placed the icon, which is the hardest moment for it.
 panel=none
 start "$LOGS/dropdown.log" -SkylineShowDropdown 0.6 && panel="$("$TOOL" panel "$P" 14)"
 stop
 # shellcheck disable=SC2086
 set -- $panel
-if [ $# -eq 4 ]; then
-  row "$([ "$1" -eq "$2" ] && echo PASS || echo FAIL)" "Dropdown stays put" "top edge at $1 to $2 while its height went from $3 to $4"
+if [ $# -eq 4 ]; then # a menu bar is about 24 to 40 points tall, and the dropdown hangs 4 below it
+  row "$([ "$1" -eq "$2" ] && [ "$2" -le 60 ] && echo PASS || echo FAIL)" "Dropdown stays put" \
+    "$1 to $2 points below the top of the screen, while its height went from $3 to $4"
+elif [ "$panel" = off ]; then
+  row FAIL "Dropdown stays put" "it opened off the screen"
 else
   row FAIL "Dropdown stays put" "it never showed"
 fi

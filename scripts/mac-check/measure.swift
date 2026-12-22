@@ -19,15 +19,22 @@ func usage(_ pid: pid_t) -> Usage? {
     return Usage(cpu: ns / 1e9, footprint: Double(info.ri_phys_footprint) / 1_048_576, resident: Double(info.ri_resident_size) / 1_048_576)
 }
 
-struct Seen { var layer, top, width, height: Int }
+struct Seen { var layer, left, top, width, height: Int }
 
 func windows(_ pid: Int) -> [Seen] {
     let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
     return list.filter { $0[kCGWindowOwnerPID as String] as? Int == pid }.map { w in
         let b = w[kCGWindowBounds as String] as? [String: Double] ?? [:]
         func v(_ k: String) -> Int { Int((b[k] ?? 0).rounded()) }
-        return Seen(layer: w[kCGWindowLayer as String] as? Int ?? 0, top: v("Y"), width: v("Width"), height: v("Height"))
+        return Seen(layer: w[kCGWindowLayer as String] as? Int ?? 0, left: v("X"), top: v("Y"), width: v("Width"), height: v("Height"))
     }
+}
+
+/// Every display, measured from the top left of the main one, as window positions are.
+func screens() -> [CGRect] {
+    var ids = [CGDirectDisplayID](repeating: 0, count: 8), count: UInt32 = 0
+    CGGetActiveDisplayList(8, &ids, &count)
+    return ids.prefix(Int(count)).map { CGDisplayBounds($0) }
 }
 
 let args = CommandLine.arguments
@@ -58,11 +65,13 @@ case "window": // how long until the main window is on screen
         Thread.sleep(forTimeInterval: 0.1)
     }
     fail("none")
-case "panel": // the dropdown's top edge and height, lowest and highest seen
+case "panel": // the dropdown's top edge, counted from the top of its screen, and its height: lowest and highest seen
     var tops: [Int] = [], heights: [Int] = []
     while Date().timeIntervalSince(began) < seconds {
         for w in windows(Int(pid)) where w.layer == Int(CGWindowLevelForKey(.popUpMenuWindow)) && w.height > 100 {
-            tops.append(w.top)
+            let middle = CGPoint(x: Double(w.left) + Double(w.width) / 2, y: Double(w.top))
+            guard let screen = screens().first(where: { $0.contains(middle) }) else { fail("off") }
+            tops.append(w.top - Int(screen.minY))
             heights.append(w.height)
         }
         Thread.sleep(forTimeInterval: 0.2)

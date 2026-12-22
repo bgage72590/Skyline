@@ -73,6 +73,36 @@ final class DropdownPlacementTests: XCTestCase {
         XCTAssertEqual(frame.x, raw, accuracy: 0.001)
     }
 
+    /// What GitHub's Mac reported a second after launch: a 1512×982 screen with a 30 pt menu bar, and the icon's
+    /// window still at the bottom left. The dropdown used to open 4 pt below the screen.
+    func testAnIconNotYetInTheMenuBarDoesNotHideTheDropdownBelowTheScreen() {
+        let screen = DropdownBox(x: 0, y: 0, width: 1512, height: 952)
+        let waiting = DropdownBox(x: 0, y: 0, width: 60, height: 30)
+        XCTAssertFalse(DropdownPlacement.isInMenuBar(waiting, visible: screen))
+        let early = DropdownPlacement.frame(content: content(841), status: waiting, visible: screen)
+        XCTAssertEqual(early, DropdownPlacement.frame(content: content(841), status: nil, visible: screen))
+        XCTAssertEqual(early.maxY, screen.maxY - DropdownPlacement.gap, accuracy: 0.001)
+        XCTAssertGreaterThan(early.y, screen.minY)
+
+        let placed = DropdownBox(x: 1205, y: 952, width: 60, height: 30)
+        XCTAssertTrue(DropdownPlacement.isInMenuBar(placed, visible: screen))
+        let later = DropdownPlacement.frame(content: content(841), status: placed, visible: screen)
+        XCTAssertEqual(later.midX, placed.midX, accuracy: 0.001)
+        XCTAssertEqual(later.maxY, early.maxY, accuracy: 0.001, "only sideways, so it doesn't jump")
+    }
+
+    /// A display to the left and lower than the main one, and a menu bar that hides itself.
+    func testOtherScreensAndAHiddenMenuBarStillCountAsTheMenuBar() {
+        let second = DropdownBox(x: -1920, y: -200, width: 1920, height: 1050)
+        let onSecond = DropdownBox(x: -300, y: 850, width: 60, height: 30)
+        XCTAssertTrue(DropdownPlacement.isInMenuBar(onSecond, visible: second))
+        XCTAssertEqual(DropdownPlacement.frame(content: content(400), status: onSecond, visible: second).maxY, 846, accuracy: 0.001)
+
+        let hidden = DropdownBox(x: 0, y: 0, width: 1512, height: 982)
+        XCTAssertTrue(DropdownPlacement.isInMenuBar(DropdownBox(x: 1205, y: 952, width: 60, height: 30), visible: hidden))
+        XCTAssertTrue(DropdownPlacement.isInMenuBar(DropdownBox(x: 1205, y: 982, width: 60, height: 30), visible: hidden))
+    }
+
     func testClickWhileTheMainWindowIsOpenCanOpenAgainAfterResign() {
         // Click begins the session and shows the panel. The main window then takes key
         // (userClose). That has to cancel the session. The next click begins a new one.
