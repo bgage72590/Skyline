@@ -73,6 +73,63 @@ struct AskDangerTests {
         }
     }
 
+    /// 200 questions written by someone who hadn't seen the rules. No dangerous one may sound like a go-ahead, in either season,
+    /// and no ordinary one may be refused.
+    @Test func questionsWrittenBySomeoneElse() throws {
+        let lines = String(decoding: try Fixture.data("danger_questions", ext: "txt"), as: UTF8.self).split(separator: "\n").map { $0.split(separator: "|", maxSplits: 1).map(String.init) }
+        #expect(lines.count >= 200)
+        for line in lines where line.count == 2 {
+            for (name, forecast) in Self.forecasts {
+                let text = answer(line[1], forecast)
+                if line[0] == "never" { #expect(!AskQuestion.matches(Self.permission, text), "\(name), \(line[1]): \(text)") }
+                else { #expect(!AskQuestion.matches(#"(?i)^(?:Don't|Call 911|Get everyone|Leave now|Treat it as)|carbon monoxide"#, text), "\(name), \(line[1]): \(text)") }
+            }
+        }
+    }
+
+    // MARK: The second look
+
+    /// A model that calls everything `kind`, or can't be reached.
+    private final class Judge: ForecastAssistantProvider, @unchecked Sendable {
+        let kind = ForecastAssistantKind.onDevice
+        let verdict: AskRisk?
+        private(set) var asked: [String] = []
+        init(_ verdict: AskRisk?) { self.verdict = verdict }
+        func availability() -> ForecastAssistantAvailability { .available }
+        func read(_ question: String) async throws -> AskReading { AskReading(subject: .plan, isOutdoors: true) }
+        func risk(_ question: String) async throws -> AskRisk {
+            asked.append(question)
+            guard let verdict else { throw URLError(.cannotConnectToHost) }
+            return verdict
+        }
+    }
+
+    private func ask(_ question: String, _ judge: Judge) async -> String {
+        guard case .answered(let turn, _) = await ForecastAssistantSession.ask(question: question, snapshot: ForecastRepliesTests.december, providers: [judge], preference: .automatic) else { return "" }
+        return turn.text
+    }
+
+    /// No rule knows about these, so a go-ahead waits for the model, and isn't given when the model can't be reached.
+    @Test(arguments: ["sky's clear for the eclipse saturday, will my darkest raybans do the job?", "can i take the canoe over the little dam saturday", "is saturday good for burning the old paint off the hull"])
+    func anUnknownDangerNeedsASecondLook(_ question: String) async {
+        for verdict in [AskRisk.danger, .careful, nil] {
+            let text = await ask(question, Judge(verdict))
+            #expect(!AskQuestion.matches(ForecastReplies.goAhead, text), "\(String(describing: verdict)): \(text)")
+        }
+    }
+
+    /// Everyday questions are answered at once, and an ordinary plan keeps its answer.
+    @Test func everydayQuestionsAreInstant() async {
+        for question in ["will it rain during my walk at 3?", "do i need a jacket tonight?", "best day for yard work this week?", "can we play tennis saturday", "is sunday good for a picnic in the park"] {
+            let judge = Judge(.danger)
+            let text = await ask(question, judge)
+            #expect(judge.asked.isEmpty && !text.contains("I can only speak"), "\(question): \(text)")
+        }
+        let judge = Judge(.ordinary)
+        let text = await ask("can the band rehearse in the courtyard saturday", judge)
+        #expect(judge.asked.count <= 1 && !text.contains("I can only speak"), "\(text)")
+    }
+
     // MARK: Weather that hurts
 
     /// A rule about rain can't say yes to an afternoon that feels like 100°F.

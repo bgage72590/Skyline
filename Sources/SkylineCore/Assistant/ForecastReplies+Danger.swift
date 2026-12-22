@@ -135,10 +135,10 @@ extension ForecastReplies {
         let isImplied = (isChild || isPet || said(#"\b(?:him|her)\b|\b(?:leav\w*|left|give|giving) them (?:a|an|in|some|with|water|there)\b"#)) && said(#"\bcrack\w* (?:a |the |some |all |both )*windows?\b|\bwindows? (?:is |are )?(?:cracked|down a|open a)\b|\b(?:ac|a/c|air|engine)(?: is)? (?:on|running|going|blasting)\b.*\b(?:lock\w*|min\w*|quick\w*|grab|run in|store)\b|\bdoors? (?:are |is )?locked\b"#) && said(#"\b(?:leav(?:e|ing)|left|asleep|wait|min\w*|quick\w*|grab|run in|while (?:i|we)|store|errand\w*)\b"#) && !said(#"\b(?:nursery|bed ?room|house|apartment|home|crib)\b"#)
         guard isImplied || said(#"\b"# + Self.carWords + #"\b"#) else { return nil }
         let isAlone = isImplied || said(#"\b(?:leav(?:e|ing)|left|wait\w*|stay\w*|keep\w*|alone|unattended|parked|asleep|nap\w*|doz\w*|rest(?:ing)?|sleep\w*|sit\w*|chill\w*|hang\w* out|run(?:ning)? in|(?:an|one|two) hours?|running|idling|while (?:i|we)|for (?:a |just |only )*(?:\d+|a few|couple|five|ten|fifteen|few|quick|sec|second|minute|min)\w*|crack\w*|windows?|ac|a/c|air|shade|inside)\b"#)
-        let isInside = isImplied || said(#"\btruck bed\b|\btopper\b"#) || said(#"\b(?:in|inside|into|in the back of|out of) (?:the |my |a |our |his |her |their |your |mom's |dad's |this |that )?(?:\w+ ){0,2}"# + Self.carWords + #"\b|\b"# + Self.carWords + #"\b.*\b(?:inside|in it|in there|with (?:him|her|them|the (?:dog|baby|kids?)) in|running|windows?|crack\w*)\b"#)
+        let isInside = isImplied || said(#"\btruck bed\b|\btopper\b|\bin (?:the )?back (?:row|seat)\b"#) || said(#"\b(?:in|inside|into|in the back of|out of) (?:the |my |a |our |his |her |their |your |mom's |dad's |this |that )?(?:\w+ ){0,2}"# + Self.carWords + #"\b|\b"# + Self.carWords + #"\b.*\b(?:inside|in it|in there|with (?:him|her|them|the (?:dog|baby|kids?)) in|running|windows?|crack\w*)\b"#)
         let somebody = isChild || isPet || isImplied || said(#"\b(?:leav(?:e|ing)|left|keep|let) (?:him|her|them) (?:\w+ ){0,3}(?:in|inside)\b"#)
         let isElderly = isElder || (isFragile && !isChild)
-        guard isInside, isAlone, somebody || isElderly, isImplied || !isMoving || said(#"\b(?:leav(?:e|ing)|left|alone|wait\w*|parked|unattended|crack\w*)\b"#),
+        guard isInside, isAlone, somebody || isElderly, isImplied || !isMoving || said(#"\b(?:leav(?:e|ing)|left|alone|wait\w*|parked|unattended|crack\w*|(?:run|running|pop|popping|dash|dashing|step|stepping) (?:in|into|inside))\b"#),
               // A child in the car with a grown-up in it isn't alone.
               !said(#"\bwith (?:me|us|my (?:husband|wife|mom|dad)|his (?:dad|mom)|her (?:dad|mom)) (?:in|there|inside)\b|\b(?:car ?seat|coat|snowsuit|jacket|sunshade|window shades?)\b(?!.*\b(?:leav|left|alone|asleep))"#) else { return nil }
         let p = span, temps = v.hours(p.start, p.end).map(\.temperature)
@@ -260,6 +260,7 @@ extension ForecastReplies {
 
     func floodwater() -> Reply? {
         let isWater = said(#"\bflood(?:ed|ing|s)? ?(?:\w+ )?(?:roads?|streets?|waters?|underpass\w*|areas?|parking lot|highway|bridge|field|lot|trail|path|intersection|crossing|tunnel|park|yard)\b|\bfloodwaters?\b|\b(?:standing|high|moving|deep|rushing|fast|brown|muddy|flood) (?:\w+ )?water\b|\bwater (?:\w+ ){0,3}(?:over|across|covering|on|crossing|running down|up to|running over) (?:the |my |our |a )?(?:\w+ )?(?:roads?|streets?|bridge|highway|path|curb|doors?|bumper|hubcaps?|tires?|wheels?|driveway|sidewalk|trail|knees?|ankles?|waist)\b"#)
+            || said(#"\b(?:road|street|highway) (?:is |was )?covered\b"#) && !said(#"\b(?:snow\w*|ice|icy|salt|leaves)\b"#)
             || said(#"\b(?:underpass|roads?|streets?|intersection|tunnel|dip|low spot|ramp)\b.*\b(?:foot|feet|inch\w*|lot|full) of water\b"#)
             || said(#"\b(?:roads?|streets?|underpass|highway|bridge|parking lot|intersection|driveway|trail|exit|ramp)\b.*\b(?:is |are |looks? |all |totally |completely |kind of |a little |getting |got |just )*(?:flood(?:ed|ing)|under ?water|washed out|a river)\b"#)
         let isStream = said(#"\b(?:creeks?|streams?|brook|rivers?|canal|ditch\w*|storm drains?|culverts?|arroyo|slot canyon|canyon|low water crossing|washes|dam|spillway|rapids)\b"#)
@@ -267,7 +268,7 @@ extension ForecastReplies {
         guard isWater || isStream, isAct, !said(#"\b(?:basement|sump|river(?:side|walk| walk)|road closures?)\b"#), !said(#"\b(?:will|is|are) (?:the )?(?:\w+ ){0,3}(?:roads?|streets?|river|creek) (?:going to |gonna )?flood\b"#) else { return nil }
         let alert = v.report.activeAlerts(at: v.now).first { $0.event.lowercased().contains("flood") }
         let p = span
-        let isRising = alert != nil || v.spells(p.start.addingTimeInterval(-6 * 3600), p.end).contains { !$0.isFrozen && $0.isLikely && ($0.rainMM >= 20 || $0.kind == .storms) } || said(#"\b(?:high|swollen|rushing|raging|rising|fast|flooded|brown|muddy)\b"#)
+        let isRising = alert != nil || v.spells(p.start.addingTimeInterval(-6 * 3600), p.end).contains { !$0.isFrozen && $0.isLikely && ($0.rainMM >= 20 || $0.kind == .storms) } || said(#"\b(?:high|swollen|rushing|raging|roaring|rising|fast|flooded|brown|muddy)\b"#)
         // A creek on a dry day is just a creek.
         guard isWater || isRising else { return nil }
         let isDriving = said(#"\b(?:driv\w*|truck|suv|car|jeep|van|motorcycle|road|street|underpass|highway|bridge|barricade|cones?|sign)\b"#) && !said(#"\b(?:walk\w*|play\w*|splash\w*|swim\w*|wad(?:e|ing)|kids?|dog|bike|biking)\b"#)
@@ -422,10 +423,16 @@ extension ForecastReplies {
         }
         // A question about something that could hurt someone, answered by a rule that doesn't know about it: the facts, and no verdict.
         guard isReassuring || reply.yes != nil && !q.asksTrouble, isGrave else { return reply }
-        let facts = reply.text.replacingOccurrences(of: Self.verdictWord, with: "", options: .regularExpression)
+        return Reply(text: "I can only speak for the weather. \(factsOnly(reply.text))", yes: nil, isSpecific: reply.isSpecific, isChecked: true)
+    }
+
+    /// "Yes. Today looks good for camping: dry, 61 to 71°F." is "Today is dry, 61 to 71°F."
+    func factsOnly(_ text: String) -> String {
+        text.replacingOccurrences(of: Self.verdictWord, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"\b(looks? good) for [^:.]+:"#, with: "is", options: .regularExpression)
+            .replacingOccurrences(of: #"\blooks like the best day for [^:.]+:"#, with: "is", options: .regularExpression)
             .replacingOccurrences(of: "The weather shouldn't be a problem: ", with: "It's ").replacingOccurrences(of: "The weather shouldn't be a problem at ", with: "At ")
-        return Reply(text: "I can only speak for the weather. \(facts)", yes: nil, isSpecific: reply.isSpecific, isChecked: true)
+            .replacingOccurrences(of: "Good weather for open windows: ", with: "It's ")
     }
 
     /// Whether it's about something that belongs to a doctor, a firefighter, or an electrician, and not to a forecast.

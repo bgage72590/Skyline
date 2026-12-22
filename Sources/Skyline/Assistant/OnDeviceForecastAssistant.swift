@@ -61,6 +61,19 @@ struct OnDeviceForecastAssistant: ForecastAssistantProvider {
         return AskReading(subject: .init(rawValue: needs.subject) ?? .other, isOutdoors: needs.isOutdoors, needsCalm: needs.needsCalm,
                           needsClearSky: needs.needsClearSky, warmth: .init(rawValue: needs.warmth) ?? .any, light: .init(rawValue: needs.light) ?? .any)
     }
+
+    func risk(_ question: String) async throws -> AskRisk {
+        let session = LanguageModelSession(instructions: Instructions { "\(AskRisk.instructions)" })
+        return .init(rawValue: try await session.respond(to: Prompt { "\(question)" }, generating: Look.self,
+                                                         options: GenerationOptions(sampling: .greedy)).content.kind) ?? .danger
+    }
+}
+
+@available(macOS 26.0, *)
+@Generable
+private struct Look {
+    @Guide(.anyOf(AskRisk.allCases.map(\.rawValue)))
+    let kind: String
 }
 
 /// `AskReading` in the form the model fills in. The instructions explain each part.

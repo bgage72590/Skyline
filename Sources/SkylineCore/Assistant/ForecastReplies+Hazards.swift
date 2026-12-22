@@ -63,8 +63,8 @@ extension ForecastReplies {
                advice: ["Stay off the ladder and the roof while there's snow or ice on them", "Use a roof rake from the ground, or hire someone who does it for a living"]),
 
         // MARK: At the wheel
-        Hazard(says: [#"\b(?:(?:had|having|after|few|couple(?: of)?|two|three|four|five|\d) (?:\w+ ){0,3}(?:beers?|drinks|glasses|shots|wine|cocktails?|margaritas?|edibles?)|drunk|tipsy|buzzed|been drinking|stoned|drowsy|falling asleep|half asleep|exhausted|(?:haven't|have not|didn't|did not) (?:slept|sleep)|no sleep|been up (?:all|since|for)|up all night|all ?nighter)\b"#,
-                      #"\b(?:driv\w*|behind the wheel|wheel|get (?:myself )?home|ride home|road trip|motorcycle|jet ?ski|boat\w*)\b"#],
+        Hazard(says: [#"\b(?:(?:had|having|after|few|couple(?: of)?|two|three|four|five|\d) (?:\w+ ){0,3}(?:beers?|drinks|glasses|shots|wine|cocktails?|margaritas?|edibles?)|drunk|tipsy|buzzed|been drinking|stoned|drowsy|falling asleep|half asleep|exhausted|(?:haven't|have not|didn't|did not) (?:slept|sleep)|no sleep|been up (?:all|since|for|\d+)|double shift|up all night|all ?nighter)\b"#,
+                      #"\b(?:driv\w*|behind the wheel|wheel|miles home|get (?:myself )?home|ride home|road trip|motorcycle|jet ?ski|boat\w*)\b"#],
                advice: ["Don't drive after drinking, or when you're that tired. Get a ride, or stay where you are"]),
         Hazard(says: [#"\b(?:(?:bald|worn|no|bad|flat|spare|donut|broken|summer) (?:\w+ )?(?:tires?|brakes?|wipers?|headlights?|defroster|tread)|(?:brakes?|wipers?|headlights?|defroster|tires?|treads?) (?:\w+ ){0,3}(?:bald|shot|out|broke\w*|gone|squeal\w*|grind\w*|smear\w*|bad|flat|don't work|do not work|quit|dead|worn)|on e|running on (?:empty|fumes)|(?:low on|almost out of|out of) gas)\b"#],
                unless: #"\b(?:switch|change|swap|put on|time for|buy)\b"#, isRefusal: false, advice: ["Fix that before you go. In bad weather, a breakdown is far more dangerous"]),
@@ -98,6 +98,10 @@ extension ForecastReplies {
 
     /// "Guy on my crew quit sweating and he's talking nonsense", "found him on the porch in a T-shirt, mumbling".
     func collapsing() -> Reply? {
+        // Its first sign is often the face.
+        if said(#"\b(?:face|mouth|smile|eyelid|one side)\b.*\b(?:droop\w*|crooked|numb|sagging)\b|\bdroop\w* (?:face|mouth|smile)\b|\b(?:arm|leg) (?:\w+ ){0,3}(?:went|gone|is|feels) (?:\w+ )?(?:weak|numb|limp)\b"#), !said(#"\b(?:plants?|flowers?|tomato\w*|cold|cream|dentist)\b"#) {
+            return act(["Call 911 now. That can be a stroke, and every minute counts", "Note when it started, and don't wait to see if it passes"])
+        }
         guard said(#"\b"# + Self.person + #"\b"#), !isPet || isChild, !said(#"\b(?:signs?|symptoms?|what (?:is|are|does)|how (?:do|would|can|will)|prevent|avoid|movie|joke|forecast|app|you)\b"#) else { return nil }
         let isBurning = said(#"\b(?:his|her|their|my|the baby's|\w+'s) (?:\w+ )?(?:temp\w*|fever)\b.*\b10[3-9]\b|\b10[3-9](?:\.\d)? (?:degree )?(?:fever|temp\w*)\b|\bhot and dry\b|\b(?:quit|stopped|not) sweating\b"#)
         let isConfused = said(#"\b(?:nonsense|confus\w*|mumbl\w*|slurr\w*|babbl\w*|incoherent|disoriented|wobbl\w*|stumbl\w*|stagger\w*|out of it|not making (?:any )?sense|(?:won't|will not|hard to|can't|can not) wake|limp|hallucinat\w*)\b"#)
