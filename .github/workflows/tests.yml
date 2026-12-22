@@ -1,4 +1,4 @@
-# Temporary, on this branch only: four ways to keep the window closed at login, side by side.
+# Temporary, on this branch only: the published build and the fix at login, side by side.
 name: Tests
 on:
   workflow_dispatch:
@@ -12,14 +12,14 @@ jobs:
     permissions: { contents: read }
     strategy:
       fail-fast: false
-      matrix: { variant: [untitled, extra, first, policy] }
+      matrix: { variant: [old, new, untitled] }
     name: ${{ matrix.variant }}
     steps:
       - uses: actions/checkout@v4
         with: { path: Skyline, fetch-depth: 0 }
       - name: Checks
         run: |
-          cp Skyline/ci-maccheck/icon2.sh "$RUNNER_TEMP/icon.sh"; cd "$RUNNER_TEMP"
+          cp Skyline/ci-maccheck/icon3.sh "$RUNNER_TEMP/icon.sh"; cd "$RUNNER_TEMP"
           for f in vdisplay.m mactool.swift; do git -C "$GITHUB_WORKSPACE/Skyline" show c9a8bfd:ci-maccheck/$f > $f; done
           swiftc -O mactool.swift -o mactool 2>/dev/null
           clang -fobjc-arc vdisplay.m -framework CoreGraphics -framework Foundation -o vdisplay
