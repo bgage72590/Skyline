@@ -921,9 +921,11 @@ public protocol ForecastAssistantProvider: Sendable {
 
 public enum ForecastAssistantSession {
     /// `earlier` is what this person already asked about this place, oldest first, so "what about Thursday?" has something to follow.
+    /// `patience` is how long to wait for the model. It usually needs a second or two, and longer the first time.
     public static func ask(question: String, earlier: [String] = [], snapshot: ForecastGroundingSnapshot,
                            providers: [any ForecastAssistantProvider],
-                           preference: ForecastAssistantPreference) async -> ForecastAssistantOutcome {
+                           preference: ForecastAssistantPreference,
+                           patience: Duration = .seconds(8)) async -> ForecastAssistantOutcome {
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .empty }
         let candidates = providers.map {
@@ -939,10 +941,26 @@ public enum ForecastAssistantSession {
         let asked = AskQuestion(trimmed, snapshot).following(last)
         let (draft, isSettled) = ForecastAnswers.answer(asked, snapshot)
         // Most questions are settled by the forecast itself. The model helps with the plans no rule knows about.
-        guard !isSettled, let reading = try? await provider.read(AskReading.prompt(trimmed)) else {
+        guard !isSettled, let reading = await readByModel(trimmed, provider, within: patience) else {
             return .answered(ForecastAssistantTurn(text: draft.spoken, grounded: draft.canAnswer), provider: kind)
         }
         return .answered(ForecastAssistantTurn(text: ForecastReplies(asked).answer(reading).text, grounded: true), provider: kind)
+    }
+
+    /// What the model made of the question, or nil when it fails or takes too long. A stuck model is left behind,
+    /// because waiting for it to stop would still be waiting.
+    private static func readByModel(_ question: String, _ provider: any ForecastAssistantProvider, within limit: Duration) async -> AskReading? {
+        let (results, inbox) = AsyncStream.makeStream(of: AskReading?.self)
+        let work = Task { inbox.yield(try? await provider.read(AskReading.prompt(question))) }
+        let alarm = Task {
+            try? await Task.sleep(for: limit)
+            inbox.yield(nil)
+        }
+        defer {
+            work.cancel()
+            alarm.cancel()
+        }
+        return await results.first { _ in true } ?? nil
     }
 }
 

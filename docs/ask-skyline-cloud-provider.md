@@ -1,30 +1,15 @@
 # Ask Skyline: adding a cloud model later
 
-V1 answers with Apple's on-device `SystemLanguageModel` (`FoundationModels`). A cloud model is not implemented and this build makes no network call for Ask Skyline. The seam is already there so a later provider does not need a second grounding path.
+Ask Skyline writes its own answers from the forecast. Apple's on-device `SystemLanguageModel` (`FoundationModels`) only helps it read a question its rules don't know. A cloud model is not implemented, and this build makes no network call for Ask Skyline. The seam is already there, so a later provider does not need a second set of answers.
 
-## What stays on device
+## How a question is answered
 
-`ForecastGrounding` (in SkylineCore) is the only place that reads the blended forecast, the per-model series, and the location's `AccuracyReport`. It returns a short string. The model is told to quote that string and to say when the tool replies `INSUFFICIENT`.
+1. `AskQuestion` turns the typed question into plain words and the time it is about ("rain sat 5ish" is rain, Saturday around 5 PM).
+2. `ForecastReplies` answers from the blended forecast. Its rules are tried in order, with safety questions first. `ForecastVoice` finds the rain, wind, and sky they talk about.
+3. A few topics still go to the older rules in `ForecastAnswerForms` and `ForecastTopics`. `ForecastAnswers.isOlderTopic` lists them.
+4. Only a question none of those settle goes to the model. The model gets the question and fills in `AskReading`: whether it is a plan, how much warmth it needs, and whether wind, clouds, or the dark matter. `ForecastReplies` then writes the answer from that.
 
-Tools:
-
-| Name | What the code computes |
-| --- | --- |
-| `hourlyWindow` | A few blended hours, plus a jacket line from feels-like and wind |
-| `dailySummary` | Up to seven days, plus the best outdoor day when more than one day is asked |
-| `rainTiming` | Which of those hours meet the rain threshold, plus 15-minute amounts in the window |
-| `confidence` | The existing confidence sentence, source highs, model-high spread, and local accuracy |
-| `overnightLow` | The coldest air temperature from 6 PM through 8 AM, and the hour it is reached |
-| `sky` | When it is sunny, clear, or cloudy, from the hourly sky codes already in the forecast |
-| `wind` | Wind speed and gusts for the asked hours |
-| `snowIce` | Snow and ice timing, or that none is expected |
-| `humidity` | Humidity and dew point |
-| `daylight` | Sunrise and sunset |
-| `uv` | The UV index, or that this forecast has none |
-
-A question that matches none of these is not sent to the model. The reply says what Ask Skyline can answer, and does not quote a temperature from a different tool.
-
-`ForecastContextBuilder` sends the place, local time, units, active alert names, and which tool to call. It does not send temperatures or rain chances. A future cloud request should do the same: run the tools locally, and send the model only `ForecastPromptContext` plus the tool results. Do not upload the raw `WeatherReport`.
+The model never sees the forecast and never writes a word of the answer, so it has no numbers to get wrong. If it fails, or takes longer than 8 seconds, Skyline's own answer is shown.
 
 ## Provider protocol
 
@@ -32,9 +17,9 @@ A question that matches none of these is not sent to the model. The reply says w
 
 - `kind` is `.onDevice` or `.cloud`
 - `availability()` reports whether that provider can run
-- `answer` phrases one question
+- `read` works out what one question needs from the weather
 
-`OnDeviceForecastAssistant` is the only implementation. It asks the model to phrase a tool result Skyline already computed (`ForecastAnswers`). A reply that invents a number, or that comes back as a checklist, is replaced by that result's own sentence. A `CloudForecastAssistant` would conform to the same protocol, call `ForecastGrounding.call(name:arguments:snapshot:)` for each tool the remote model requests, and return the phrased text. `ForecastAnswerGuard` still rejects a number the tool text does not contain. `55` and `55.0` match, and a whole number matches a tool value that rounds to it.
+`OnDeviceForecastAssistant` is the only implementation. A `CloudForecastAssistant` would conform to the same protocol, send the question with `AskReading.instructions`, and return an `AskReading`. It should send nothing else: no `WeatherReport`, no place, and no temperatures.
 
 ## How the app picks
 

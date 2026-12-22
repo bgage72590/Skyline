@@ -322,6 +322,14 @@ final class AskSkylineTests: XCTestCase {
         XCTAssertEqual(model.calls, 0)
     }
 
+    func testAStuckModelIsLeftBehind() async {
+        let snapshot = fixture(), start = ContinuousClock.now
+        let outcome = await ForecastAssistantSession.ask(
+            question: Self.unusual, snapshot: snapshot, providers: [StuckAssistant()], preference: .automatic, patience: .milliseconds(100))
+        XCTAssertLessThan(start.duration(to: .now), .seconds(5))
+        XCTAssertEqual(spoken(outcome), ForecastAnswers.draft(question: Self.unusual, snapshot: snapshot).spoken)
+    }
+
     /// The model can refuse, time out, or be busy. The person still gets that day's forecast.
     func testAModelThatFailsLeavesTheForecastForThatDay() async {
         let broken = ScriptedAssistant(reading: nil)
@@ -787,6 +795,16 @@ final class AskSkylineTests: XCTestCase {
         )
         day.sources = sources
         return day
+    }
+}
+
+/// A model that never answers, and doesn't stop when it's told to.
+private struct StuckAssistant: ForecastAssistantProvider {
+    let kind = ForecastAssistantKind.onDevice
+    func availability() -> ForecastAssistantAvailability { .available }
+    func read(_ question: String) async throws -> AskReading {
+        await withUnsafeContinuation { (_: UnsafeContinuation<Void, Never>) in }
+        return AskReading(subject: .other)
     }
 }
 
