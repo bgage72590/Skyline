@@ -352,7 +352,7 @@ struct ForecastRepliesTests {
         }
     }
 
-    private static let december: ForecastGroundingSnapshot = {
+    static let december: ForecastGroundingSnapshot = {
         let now = date(12, 22, 9, 10)
         let days = [Day(low: 35, high: 46, wind: 8, gust: 14, code: 3, chance: 5, inches: 0),
                     Day(low: 38, high: 55, wind: 12, gust: 24, code: 61, chance: 70, inches: 0.22),
@@ -390,7 +390,7 @@ struct ForecastRepliesTests {
         return ForecastGroundingSnapshot(report: report, units: .imperial, now: now, accuracy: nil)
     }()
 
-    private static let july: ForecastGroundingSnapshot = {
+    static let july: ForecastGroundingSnapshot = {
         let now = date(7, 14, 13, 30)
         let days = [Day(low: 74, high: 91, wind: 8, gust: 15, code: 2, chance: 10, inches: 0, dew: 71),
                     Day(low: 77, high: 95, wind: 12, gust: 40, code: 95, chance: 65, inches: 0.58, dew: 74),
@@ -429,7 +429,7 @@ struct ForecastRepliesTests {
     }()
 
     /// The December week as the National Weather Service alone would have it, through the app's own code for that.
-    private static let weatherService: ForecastGroundingSnapshot = {
+    static let weatherService: ForecastGroundingSnapshot = {
         let words = [0: "Sunny", 1: "Mostly Sunny", 2: "Partly Cloudy", 61: "Light Rain", 63: "Rain", 65: "Heavy Rain", 73: "Snow"]
         let hours = december.report.hourly.map { hour in
             NWSPeriod(name: "", startTime: hour.time, endTime: hour.time.addingTimeInterval(3600), isDaytime: hour.isDay, temperatureC: hour.temperature,

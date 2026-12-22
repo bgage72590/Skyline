@@ -32,6 +32,8 @@ extension ForecastReplies {
     }
 
     private func plants() -> Reply? {
+        // "Is it ok for my mom to garden this afternoon?" is about my mom.
+        guard !q.has(#"\bgardening\b|\b(to|can|should|could|will|while|when) (\w+ ){0,3}garden (in|today|tomorrow|tonight|this|on|at|for|outside|during|with|before|after|\w+day)\b"#) else { return nil }
         let isWrap = q.has(#"\b(wrap\w*|cover\w*|protect\w*|burlap)\b.*\b(trees?|shrubs?|bush(es)?|roses?|hedges?)\b"#)
         let isPlant = isWrap || q.has(#"\b(plants?|garden|flowers?|tomato(es)?|vegetables|veggies|herbs|rosemary|basil|mint|lavender|succulents?|cactus|ferns?|mums|poinsettias?|orchids?|hydrangeas?|palms?|ficus|lemon tree|planters?|shrubs|bushes|seedlings|roses|citrus)\b"#)
         if isPlant || q.has(#"\b(lawn|grass|yard|seeds?)\b"#), q.has(#"\b(water|watering|watered|sprinklers?|irrigat\w*)\b"#) { return watering() }
@@ -60,6 +62,7 @@ extension ForecastReplies {
     private func leftOut() -> Reply? {
         let isCover = q.has(#"\b(cover\w*|tarp)\b"#) && q.has(#"\b(grill|pool|hot tub|boat|car|truck|bike|motorcycle|furniture|patio|wood|firewood|woodpile|mower|trailer|couch)\b"#)
         let isLeft = q.has(#"\b(leave|leaving|left|keep|store|sit)\b.*\b(out|outside|outdoors|uncovered|on (the|my|our) (porch|deck|patio|balcony|steps|stoop|roof|lawn|curb)|in (the|my|our) (yard|driveway|truck bed))\b"#)
+            && !(q.has(#"\bsit\b"#) && (isFragile || q.has(#"\b(i|we|he|she|they|you|mom|dad|us|friends|people|guests|everyone)\b"#)))
         guard isCover || isLeft, !q.has(#"\b(dogs?|cats?|pets?|puppy|kids?|baby|plants?|chickens?|windows?|work|school|town|early|power|lights (go|going))\b"#) else { return nil }
         let p = q.period ?? (isCover ? ahead : span)
         let isFine: Verdict = isCover ? .no : .yes

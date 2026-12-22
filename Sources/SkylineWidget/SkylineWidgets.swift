@@ -32,7 +32,7 @@ struct SkylineProvider: TimelineProvider {
     /// then WidgetKit asks again; the app also reloads the widget whenever it writes a new snapshot.
     func getTimeline(in context: Context, completion: @escaping (Timeline<SkylineEntry>) -> Void) {
         let snap = SnapshotStore.load()
-        let entries = WidgetSnapshot.entryDates(from: Date()).map { SkylineEntry(date: $0, snapshot: snap) }
+        let entries = WidgetSnapshot.entryDates(from: Date(), alertEnds: snap?.alertEnds).map { SkylineEntry(date: $0, snapshot: snap) }
         completion(Timeline(entries: entries, policy: .after(entries.last?.date ?? Date().addingTimeInterval(7200))))
     }
 }

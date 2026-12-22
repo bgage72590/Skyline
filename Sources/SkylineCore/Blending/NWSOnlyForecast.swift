@@ -38,7 +38,7 @@ public enum NWSOnlyForecast {
         return CurrentConditions(
             time: max(p.startTime, min(now, p.endTime.addingTimeInterval(-1))),
             temperature: temp,
-            apparentTemperature: temp,
+            apparentTemperature: FeelsLike.celsius(temp, humidity: p.relativeHumidity, windKmh: p.windSpeedKmh),
             humidity: p.relativeHumidity ?? 0,
             dewPoint: nil,
             weatherCode: code,
@@ -65,7 +65,7 @@ public enum NWSOnlyForecast {
             return HourlyForecast(
                 time: p.startTime,
                 temperature: temp,
-                apparentTemperature: temp,
+                apparentTemperature: FeelsLike.celsius(temp, humidity: p.relativeHumidity, windKmh: p.windSpeedKmh),
                 precipitationProbability: p.probabilityOfPrecipitation,
                 precipitation: nil,
                 weatherCode: code,

@@ -541,7 +541,8 @@ enum AutoUpdater {
                       hotkeyPanelOpen: GlobalHotkey.isPanelOpen,
                       panel: store?.menuExtraPanelPresence() ?? .unknown),
                 now: Date()),
-            updateInFlight: UpdateActivity.shared.isPending,
+            updateInFlight: AutoUpdateGate.isInFlight(isPending: UpdateActivity.shared.isPending,
+                                                      isInstalling: UpdateActivity.shared.phase == .installing, manualConsent: consent),
             markerPresent: ReleaseFeedIO.markerPresent(),
             lockPresent: ReleaseFeedIO.lockExists(),
             settingsVisible: windows.settings,
@@ -963,6 +964,9 @@ enum ReleaseFeedIO {
         let base = ProcessInfo.processInfo.environment["TMPDIR"] ?? "/tmp"
         let name = InstallCommand.lockName(identity: SkylineIdentity.bundleID)
         let url = URL(fileURLWithPath: base, isDirectory: true).appendingPathComponent(name)
-        return FileManager.default.fileExists(atPath: url.path)
+        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        // A power cut or a forced restart leaves the folder behind. The installer clears one whose owner is gone, so let it start.
+        guard let pid = readPID(url.appendingPathComponent("pid")) else { return false }
+        return processAlive(pid)
     }
 }

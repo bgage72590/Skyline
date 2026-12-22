@@ -247,7 +247,10 @@ public struct WeatherAlert: Codable, Hashable, Identifiable, Sendable {
     public var areaDescription: String?
     public var description: String?
     public var instruction: String?
+    /// When the message was issued, which can be a day before the weather it's about.
     public var effective: Date?
+    /// When that weather starts.
+    public var onset: Date?
     public var expires: Date?
     public var ends: Date?
     public var senderName: String?
@@ -277,6 +280,9 @@ public struct WeatherAlert: Codable, Hashable, Identifiable, Sendable {
 
     /// When the hazard is over: `ends` if given, else when the message `expires`. Nil = open-ended.
     public var endTime: Date? { ends ?? expires }
+    public var startTime: Date? { onset ?? effective }
+    /// Issued for later: tomorrow's winter storm warning isn't in effect yet.
+    public func startsLater(at now: Date) -> Bool { startTime.map { $0 > now } ?? false }
 
     /// False once the alert has ended (an expired warning must never stay on screen), and for a
     /// cancellation/expiry statement (CAN/EXP): the warning it ends is over, so nothing shows it as
@@ -284,7 +290,7 @@ public struct WeatherAlert: Codable, Hashable, Identifiable, Sendable {
     public func isActive(at now: Date) -> Bool { !isCancellation && (endTime.map { $0 > now } ?? true) }
 
     enum CodingKeys: String, CodingKey {
-        case id, event, headline, severity, urgency, areaDescription, description, instruction, effective, expires, ends,
+        case id, event, headline, severity, urgency, areaDescription, description, instruction, effective, onset, expires, ends,
              senderName, polygons, affectedZones, outlineIsZone, references, trackingKeys, isCancellation
     }
 
@@ -301,6 +307,7 @@ public struct WeatherAlert: Codable, Hashable, Identifiable, Sendable {
         description = try c.decodeIfPresent(String.self, forKey: .description)
         instruction = try c.decodeIfPresent(String.self, forKey: .instruction)
         effective = try c.decodeIfPresent(Date.self, forKey: .effective)
+        onset = (try? c.decodeIfPresent(Date.self, forKey: .onset)) ?? nil
         expires = try c.decodeIfPresent(Date.self, forKey: .expires)
         ends = try c.decodeIfPresent(Date.self, forKey: .ends)
         senderName = try c.decodeIfPresent(String.self, forKey: .senderName)
@@ -311,6 +318,16 @@ public struct WeatherAlert: Codable, Hashable, Identifiable, Sendable {
         trackingKeys = (try? c.decodeIfPresent([String].self, forKey: .trackingKeys)) ?? []
         isCancellation = (try? c.decodeIfPresent(Bool.self, forKey: .isCancellation)) ?? false
     }
+}
+
+/// What an empty list of warnings means. "No warnings" and "couldn't check" mustn't look the same.
+public enum AlertCheck: Codable, Hashable, Sendable {
+    /// Downloaded at this time.
+    case checked(Date)
+    /// Issued for this place, but Skyline can't get them. The last time it could, if it ever has.
+    case failed(Date?)
+    /// Skyline has no source of warnings for this place.
+    case notCovered
 }
 
 /// One timestamped value of an hourly series (AQI forecast etc.).
@@ -401,6 +418,16 @@ public struct WeatherReport: Codable, Hashable, Sendable {
     public var openMeteoDegraded: Bool? = nil
     /// Subtle “Open-Meteo unavailable …” line. Nil when there is nothing to add to the orange banner.
     public var sourceNotice: String? = nil
+    /// Whether the warnings could be checked. Nil on reports saved by older builds.
+    public var alertCheck: AlertCheck? = nil
+
+    /// False when an empty list doesn't mean there are no warnings.
+    public var knowsAlerts: Bool {
+        switch alertCheck {
+        case nil, .checked: true
+        case .failed, .notCovered: false
+        }
+    }
 
     public init(location: WeatherLocation, fetchedAt: Date, timeZoneIdentifier: String,
                 current: CurrentConditions, hourly: [HourlyForecast], daily: [DailyForecast],
@@ -463,7 +490,7 @@ extension WeatherReport {
         case location, fetchedAt, timeZoneIdentifier, current, hourly, daily, minutely, alerts
         case airQuality, sources, nwsOffice, dataAsOf, isOfflineFallback, forecastAsOf, fallbackCause
         case nwsGridID, earlierOutlook, severeOutlooks, modelSeries, forecastMode, winterStorm
-        case nwsAsOf, metAsOf, openMeteoDegraded, sourceNotice
+        case nwsAsOf, metAsOf, openMeteoDegraded, sourceNotice, alertCheck
     }
 
     public init(from decoder: Decoder) throws {
@@ -493,6 +520,7 @@ extension WeatherReport {
         metAsOf = try c.decodeIfPresent(Date.self, forKey: .metAsOf)
         openMeteoDegraded = try c.decodeIfPresent(Bool.self, forKey: .openMeteoDegraded)
         sourceNotice = try c.decodeIfPresent(String.self, forKey: .sourceNotice)
+        alertCheck = (try? c.decodeIfPresent(AlertCheck.self, forKey: .alertCheck)) ?? nil
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -522,6 +550,7 @@ extension WeatherReport {
         try c.encodeIfPresent(metAsOf, forKey: .metAsOf)
         try c.encodeIfPresent(openMeteoDegraded, forKey: .openMeteoDegraded)
         try c.encodeIfPresent(sourceNotice, forKey: .sourceNotice)
+        try c.encodeIfPresent(alertCheck, forKey: .alertCheck)
     }
 }
 

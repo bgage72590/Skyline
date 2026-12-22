@@ -96,6 +96,10 @@ struct MenuBarContentView: View {
                     .buttonStyle(.plain)
                     .help("Read the full alert")
                 }
+                if let note = AlertCheckText.note(report) {
+                    Label(note, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 // SPC level 2+ gets its own amber row instead of a sentence at the end of the headline.
                 if let severe = MenuSummary.severeRow(report, now: Date()) {
                     Label(severe, systemImage: "exclamationmark.triangle.fill")

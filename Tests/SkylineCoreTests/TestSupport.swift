@@ -3,8 +3,8 @@ import XCTest
 @testable import SkylineCore
 
 enum Fixture {
-    static func data(_ name: String) throws -> Data {
-        guard let url = Bundle.module.url(forResource: name, withExtension: "json", subdirectory: "Fixtures") else {
+    static func data(_ name: String, ext: String = "json") throws -> Data {
+        guard let url = Bundle.module.url(forResource: name, withExtension: ext, subdirectory: "Fixtures") else {
             throw NSError(domain: "Fixture", code: 1, userInfo: [NSLocalizedDescriptionKey: "Missing fixture \(name)"])
         }
         return try Data(contentsOf: url)

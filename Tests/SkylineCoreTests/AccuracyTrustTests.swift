@@ -490,9 +490,10 @@ final class AccuracyTrustTests: XCTestCase {
         // Batch C gates history.record on correctionsSettled and throttles the corrections kick.
         // PopCalibration.apply stays. The forecast-blend learner adds the time-of-day offset,
         // the RRFS history fetch, and RainAmountAgreement after the raw series is captured.
+        // Storm warnings got a back-off of their own, a longer-lived copy, and a record of whether they could be checked.
         // The BiasCorrection.apply call itself is unchanged, so that word stays out of the diff.
-        XCTAssertEqual(removed.count, 24, serviceDiff)
-        XCTAssertEqual(added.count, 400, serviceDiff)
+        XCTAssertEqual(removed.count, 47, serviceDiff)
+        XCTAssertEqual(added.count, 443, serviceDiff)
         XCTAssertTrue(added.contains { $0.contains("PopCalibration.apply") }, serviceDiff)
         XCTAssertFalse(serviceDiff.contains("BiasCorrection"), serviceDiff)
     }

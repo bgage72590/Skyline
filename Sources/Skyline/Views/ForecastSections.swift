@@ -51,7 +51,8 @@ struct AlertBanner: View {
                     Text(top.event + (alerts.count > 1 ? "  +\(alerts.count - 1) more" : ""))
                         .font(.headline)
                     if let until = top.ends ?? top.expires {
-                        Text("Until \(Fmt.dayTime(until, timeZone))\(top.senderName.map { " · \($0)" } ?? "")")
+                        let from = top.startsLater(at: Date()) ? top.startTime.map { "From \(Fmt.dayTime($0, timeZone)), until" } : nil
+                        Text("\(from ?? "Until") \(Fmt.dayTime(until, timeZone))\(top.senderName.map { " · \($0)" } ?? "")")
                             .font(.caption).foregroundStyle(Glass.secondaryText)
                     }
                     // Not the NWS headline when it just restates the event, time and office (UI/UX #8).

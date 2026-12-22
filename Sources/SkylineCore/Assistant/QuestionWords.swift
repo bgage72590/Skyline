@@ -77,6 +77,7 @@ enum QuestionWords {
         "isnt": "is not", "arent": "are not", "wasnt": "was not", "wont": "will not", "cant": "can not", "dont": "do not", "doesnt": "does not", "didnt": "did not", "shouldnt": "should not",
         "wouldnt": "would not", "couldnt": "could not", "havent": "have not", "hasnt": "has not", "aint": "is not", "won't": "will not", "can't": "can not", "ain't": "is not",
         "shoud": "should", "shuold": "should", "shold": "should", "woud": "would", "wil": "will", "wll": "will", "tomatos": "tomatoes", "sprikle": "sprinkle", "windey": "windy", "snoe": "snow",
+        "gril": "grill", "propain": "propane", "propaine": "propane", "jenerator": "generator", "jenny": "genny", "barbaque": "barbecue", "barbacue": "barbecue", "flodded": "flooded", "carbin": "carbon",
         "strom": "storm", "athsma": "asthma", "asma": "asthma", "asthama": "asthma", "teh": "the", "stroms": "storms", "humidty": "humidity", "umberella": "umbrella", "umbrela": "umbrella", "weathr": "weather", "whether's": "weather is", "tempature": "temperature", "temprature": "temperature", "frezing": "freezing", "freazing": "freezing", "thunderstrom": "thunderstorm", "thunderstroms": "thunderstorms"
     ]
 
@@ -100,16 +101,23 @@ enum QuestionWords {
     private static let keys = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "tomorrow", "tonight", "weekend", "morning", "afternoon", "evening",
                                "weather", "forecast", "temperature", "humidity", "thunderstorm", "thunderstorms", "lightning", "umbrella", "christmas", "thanksgiving", "hurricane",
                                "tornado", "sunscreen", "snowstorm", "overnight", "tomatoes"]
+    /// The words that can make a question dangerous. "Genarator" once slipped past the rule for generators and got a "Yes".
+    private static let hazards = ["generator", "generators", "charcoal", "propane", "kerosene", "monoxide", "carbon", "detector", "detectors", "alarm", "garage", "basement", "indoors", "inside", "grill", "heater", "heaters",
+                                  "flooded", "flooding", "floodwater", "evacuate", "evacuation", "warning", "warnings", "thunder", "toddler", "infant", "puppy", "windows"]
     /// Real words one letter away from those.
     private static let real: Set<String> = ["leather", "feather", "heather", "whether", "mourning", "sundae", "sundry", "moaning", "lighting", "christian", "christians", "temperate", "overweight", "foremost",
-                                            "forecaster", "forecasted", "humidifier"]
+                                            "forecaster", "forecasted", "humidifier",
+                                            "generate", "generates", "generated", "generation", "generations", "carton", "garbage", "heated", "header", "headers", "hater", "haters", "healer", "healers", "hearer",
+                                            "profane", "floored", "flooring", "evaluate", "evaluation", "warming", "waning", "warping", "warring", "warding", "earning", "poppy", "peppy", "widow", "widows", "insider",
+                                            "grille", "grilled", "defector", "detected"]
 
     private static func nearest(_ word: String) -> String? {
         guard word.count >= 5, !real.contains(word), word.allSatisfy(\.isLetter), !keys.contains(word) else { return nil }
-        return keys.first { key in
-            guard abs(key.count - word.count) <= 2, word != key + "s", word.first == key.first else { return false }
-            return distance(word, key) <= (key.count >= 8 ? 2 : 1)
+        func near(_ key: String, _ limit: Int) -> Bool {
+            abs(key.count - word.count) <= limit && word != key + "s" && word.first == key.first && distance(word, key) <= limit
         }
+        guard !hazards.contains(word) else { return nil }
+        return keys.first { near($0, $0.count >= 8 ? 2 : 1) } ?? hazards.first { near($0, $0.count >= 9 ? 2 : 1) }
     }
 
     /// Letters added, dropped, changed, or swapped with a neighbour.

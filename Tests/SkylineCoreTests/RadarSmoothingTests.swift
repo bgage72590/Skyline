@@ -180,12 +180,27 @@ struct RadarSmoothingTests {
             return
         }
         #expect(stayed == 1)
-        let paused = RadarSmoothing.indexUpdate(current: current, fetched: later, q: 0, index: 1, isPlaying: false)
-        guard case .reset(_, let jumped) = paused else {
-            Issue.record("paused must jump to now")
+        // An open map now reloads while it's paused. On the newest picture it moves to the new one.
+        let atNow = RadarSmoothing.indexUpdate(current: current, fetched: later, q: 0, index: current.count - 1, isPlaying: false)
+        guard case .reset(_, let newest) = atNow else {
+            Issue.record("paused on now must follow it")
             return
         }
-        #expect(jumped == later.count - 1)
+        #expect(newest == later.count - 1)
+        // On an earlier one it stays on that moment, because someone is looking at it.
+        let paused = RadarSmoothing.indexUpdate(current: current, fetched: later, q: 0, index: 4, isPlaying: false)
+        guard case .reset(_, let kept) = paused else {
+            Issue.record("a new scan is a reset, not an upgrade")
+            return
+        }
+        #expect(later[kept].time == current[4].time)
+        // And on the oldest left, once that moment has dropped off the end.
+        let dropped = RadarSmoothing.indexUpdate(current: current, fetched: Array(later.dropFirst(3)), q: 0, index: 0, isPlaying: false)
+        guard case .reset(_, let oldest) = dropped else {
+            Issue.record("a new scan is a reset, not an upgrade")
+            return
+        }
+        #expect(oldest == 0)
         let first = RadarSmoothing.indexUpdate(current: [], fetched: current, q: 0, index: 0, isPlaying: true)
         guard case .reset(_, let now) = first else {
             Issue.record("empty loop jumps to now")

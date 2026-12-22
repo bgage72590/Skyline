@@ -240,6 +240,12 @@ public struct AutoUpdateGate: Equatable, Sendable {
         return reasons
     }
 
+    /// Whether another update is under way. A click on "Update Skyline…" marks itself as pending until its dialog
+    /// closes, so on its own behalf only an install that has started counts. Before this, the click refused itself.
+    public static func isInFlight(isPending: Bool, isInstalling: Bool, manualConsent: Bool) -> Bool {
+        manualConsent ? isInstalling : isPending
+    }
+
     public static func defersUntilIdle(_ reasons: [AutoUpdateReason]) -> Bool {
         !reasons.isEmpty && reasons.allSatisfy {
             $0 == .windowVisible || $0 == .dropdownOpen || $0 == .quietPeriod

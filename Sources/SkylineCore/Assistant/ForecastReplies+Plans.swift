@@ -177,9 +177,11 @@ extension ForecastReplies {
             let hours = v.hours(p.start, p.end)
             guard let coldest = hours.map(feels).min(), let warmest = hours.map(feels).max() else { return nil }
             let isBad = f(coldest) < 40 || f(warmest) > 85 || !spells(in: p).filter(\.isLikely).isEmpty
-            return say(isBad ? .no : .yes, isBad ? "Better to keep outings short" : nil, feelsLine(hours, p), spells(in: p).first.map { v.says(shown($0, p), chance: $0.chance) })
+            return say(isBad ? .no : .yes, isBad ? "Bring them inside" : nil, feelsLine(hours, p), spells(in: p).first.map { v.says(shown($0, p), chance: $0.chance) })
         }
-        return partyTent() ?? commute(a) ?? chilledDog(a) ?? hoursToAvoid(a) ?? tooMuch(a) ?? decide(a)
+        // These two are about the danger already.
+        if var reply = partyTent() ?? commute(a) ?? chilledDog(a) ?? hoursToAvoid(a) { reply.isChecked = reply.text.hasPrefix("Only for a quick trip"); return reply }
+        return tooMuch(a) ?? decide(a)
     }
 
     /// "What hours should I keep them off the roof?" wants the bad hours, not the good ones.
@@ -442,7 +444,9 @@ extension ForecastReplies {
         let isBitter = a.floor < 0 && !a.wantsSnow && f((p.isNight ? feel.min() : feel.max()) ?? 10) < 22
         if isBitter || f(pick.map(\.temperature).max() ?? 0) < a.comfort { return say(.maybe, "\(isAll ? p.title : span(pick)) is \(conditions(pick))", caution(a, pick), isAll ? nil : around(a, pick, p)) }
         let water = q.has(#"\bsafe\b"#) && ["swimming", "the beach", "being on the water"].contains(a.name) && !q.has(#"\bpool\b"#) ? "Currents and water quality aren't in this forecast, so check locally" : nil
-        return say(.yes, lead, caution(a, pick), lights(a, pick), isAll && a.dryAfter == 0 ? nil : around(a, pick, p), again, airNote(a, pick), alertNote(after: pick[0].time), snowNote(a), water)
+        var reply = say(.yes, lead, caution(a, pick), lights(a, pick), isAll && a.dryAfter == 0 ? nil : around(a, pick, p), again, airNote(a, pick), alertNote(after: pick[0].time), snowNote(a), water)
+        if !isAll { reply.window = AskPeriod(shape: .hours, start: pick[0].time, end: pick[pick.count - 1].time.addingTimeInterval(3600), name: "from \(v.range(pick[0].time, pick[pick.count - 1].time))") }
+        return reply
     }
 
     /// "9 AM to 3 PM today", or "now until 3 PM today".
@@ -857,6 +861,10 @@ extension ForecastReplies {
             if !isOff, q.has(#"\b(just|only|enough|get away with)\b"#) { return say(coldest >= item.enough ? .yes : coldest >= item.enough - 5 ? .maybe : .no, feelsLine(hours, p), wet) }
             if isOff || q.has(#"\b(no|leave)\b"#) { return say(coldest > item.limit ? .yes : coldest > item.limit - 6 ? .maybe : .no, feelsLine(hours, p), wet) }
         }
+        // "Can the kids go without hats and gloves?"
+        if q.isYesNo, item.enough == 0, q.asksToSkip, let coldest = hours.map(feels).min().map(f) {
+            return say(coldest > item.limit ? .yes : coldest > item.limit - 6 ? .maybe : .no, feelsLine(hours, p), coldest <= 0 ? "Bare skin can freeze in that" : nil)
+        }
         // "Is it too warm for a coat?"
         if q.isYesNo, q.has(#"\btoo (warm|hot|mild|nice)\b"#), let warmest = hours.map(feels).max().map(f), let coldest = hours.map(feels).min().map(f) {
             return say(coldest > item.limit ? .yes : warmest > item.limit + 12 ? .partly : .no, feelsLine(hours, p))
@@ -932,6 +940,14 @@ extension ForecastReplies {
             if let spell = spells(in: ahead).first(where: { !isSnow || $0.isFrozen }) { p = AskPeriod(shape: .hours, start: max(v.now, spell.start), end: spell.end.addingTimeInterval(1), name: v.when(whole(spell))) }
         }
         if isFlight, p.isNight { p.end = min(p.end, v.time(day: v.offset(p.start), hour: 25)) }
+        // "Is it safe to drive home?" takes 5 PM for granted. When it's bad now, or 5 PM has gone, now is what matters.
+        if q.isAssumedHour {
+            let soon = AskPeriod(shape: .hours, start: v.now, end: v.now.addingTimeInterval(2 * 3600), name: "in the next couple of hours")
+            if p.start > v.now.addingTimeInterval(8 * 3600) || p.end <= v.now || v.hour(v.now) >= 16 { p = soon }
+            else if roadTrouble(soon)?.isBad == true { p = AskPeriod(shape: .hours, start: v.now, end: p.end, name: "between now and \(v.clock(p.start))") }
+        } else if v.hours(p.start, p.end).isEmpty, p.end <= v.now.addingTimeInterval(3600) {
+            p = AskPeriod(shape: .hours, start: v.now, end: v.now.addingTimeInterval(3 * 3600), name: "in the next few hours")
+        }
         if isLeavingNow { return leaveNow() }
         if isHeadingHome { return headHome(p) }
         let trouble = roadTrouble(p)
@@ -960,7 +976,9 @@ extension ForecastReplies {
             // "Will traffic be heavy?" leans neither way, so it gets the facts alone.
             // A heat advisory is no reason to stay off the road.
             let alert = alertNote(after: p.start).flatMap { $0.contains("Heat") || $0.contains("Air Quality") ? nil : $0 }
-            return say(q.isChoice || q.has(#"\bpack\w*\b"#) ? nil : isTrouble ? .no : isSafe ? .yes : nil, "\(isEarly ? "The weather shouldn't slow you down" : "The weather shouldn't be a problem"): \(calm(p))", alert)
+            // Not for 5:45, which isn't 5 PM.
+            let at = p.shape == .hour && !AskQuestion.matches(#"\d:[0-5][1-9]|\d:[1-5]0"#, q.original) ? " \(p.phrase)" : ""
+            return say(q.isChoice || q.has(#"\bpack\w*\b"#) ? nil : isTrouble ? .no : isSafe ? .yes : nil, "\(isEarly ? "The weather shouldn't slow you down" : "The weather shouldn't be a problem")\(at): \(calm(p))", alert)
         }
         let clear = trouble.clears.map { "It's easier after \(v.at($0))" }
         if isStay {
@@ -970,8 +988,9 @@ extension ForecastReplies {
         // "Should I pack a cooler for the drive?" isn't asking whether to go.
         if q.isChoice || q.has(#"\bpack\w*\b"#) { return say(nil, trouble.isBad ? "Better to wait if you can" : nil, trouble.text, clear) }
         if isEarly { return say(.yes, "Allow extra time", trouble.text, clear) }
-        if isSafe, !q.asksTrouble, q.isYesNo { return say(nil, trouble.isBad ? "Better to wait if you can" : "Yes, but take it slow", trouble.text, clear) }
-        return say(trouble.isBad ? .yes : .somewhat, trouble.text, clear)
+        // "Will it be bad?" gets a yes or a no. "Would it be smart to?" hopes for a yes, and mustn't hear one meant for the other.
+        if q.asksTrouble { return say(trouble.isBad ? .yes : .somewhat, trouble.text, clear) }
+        return say(nil, trouble.isBad ? "Better to wait if you can" : q.isYesNo ? "\(isSafe ? "Yes, but take" : "Take") it slow" : nil, trouble.text, clear)
     }
 
     /// "Should I wait to drive home?", "can I leave now?" with no time named.
@@ -1030,15 +1049,27 @@ extension ForecastReplies {
             isBad = isBad || all.kind == .ice || all.snowCM >= 5
             ends = all.end
         } else if let wind { parts.append(wind) }
-        if !parts.contains(where: { $0.lowercased().contains("snow") || $0.contains("ice") || $0.contains("freezing") }), let slick = slick(in: p) { parts.append(slick); isBad = true }
-        let foggy = v.hours(p.start, p.end).filter { [45, 48].contains($0.weatherCode) || ($0.visibility ?? 99_999) < 800 }
+        if !parts.contains(where: { $0.lowercased().contains("snow") || $0.contains("ice") || $0.contains("freezing") }), let slick = slick(in: p) { parts.append(slick); isBad = isBad || !slick.contains("snow or slush left") }
+        let foggy = v.hours(p.start, p.end).filter { [45, 48].contains($0.weatherCode) || (($0.visibility ?? 99_999) < 800 && !$0.condition.isPrecipitation) }
         if let first = foggy.first, let last = foggy.last { parts.append("fog cuts visibility \(first.time == last.time ? "around \(v.at(first.time))" : "from \(v.range(first.time, last.time))")") }
         guard !parts.isEmpty else { return nil }
         return (parts.map(Self.sentence).joined(separator: " "), isBad, ends)
     }
 
+    /// "Is it safer to drive tonight or tomorrow afternoon?"
+    private func partsCompared() -> Reply? {
+        guard let hit = AskQuestion.groups(#"\b(tonight|this evening|this afternoon|(?:(?:tomorrow|\w+day) )(?:morning|afternoon|evening|night)) (?:or|vs|versus|than) (?:wait until |until |on )?(tonight|this evening|this afternoon|(?:(?:tomorrow|\w+day) )(?:morning|afternoon|evening|night))\b"#, q.text) else { return nil }
+        let two = [hit[1], hit[2]].compactMap { AskQuestion("drive \($0)", v.snapshot).period }
+        guard two.count == 2, two.allSatisfy({ !v.hours($0.start, $0.end).isEmpty }) else { return nil }
+        func cost(_ p: AskPeriod) -> Double { roadTrouble(p).map { ($0.isBad ? 10 : 1) + (spells(in: p).map(strength).max() ?? 0) } ?? 0 }
+        let better = cost(two[0]) <= cost(two[1]) ? two[0] : two[1], worse = better == two[0] ? two[1] : two[0]
+        guard cost(two[0]) != cost(two[1]) else { return say(nil, "They look about the same", roadTrouble(better)?.text ?? "The weather shouldn't be a problem either time") }
+        return say(nil, "\(better.title) looks better for driving", roadTrouble(better)?.text ?? calm(better), roadTrouble(worse)?.text)
+    }
+
     private func travelDay(_ isFlight: Bool) -> Reply {
         let p = q.period ?? ahead
+        if let parts = partsCompared() { return parts }
         let named = q.days.count >= 2 && p.shape != .days ? q.days : nil
         let days = v.dailies(named == nil ? p.start : v.now, named == nil ? p.end : ahead.end).filter { named?.contains(v.offset($0.date)) ?? true }
         guard days.count > 1 else { return say(nil, dayLine(p)) }
