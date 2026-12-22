@@ -18,7 +18,7 @@ struct ForecastRepliesTests {
         Ask("weekend any good?", nil, ["Saturday", "33°F", "Sunday", "39°F"]),
         Ask("What's the high tomorrow?", "Tomorrow's high is 55°F", []),
         Ask("Is it going to get above freezing at all before the weekend", "Yes.", ["already 38°F"]),
-        Ask("which is going to be colder, tonight or tomorrow night", "Tonight is colder", ["35°F", "38°F"]),
+        Ask("which is going to be colder, tonight or tomorrow night", "Tonight.", ["35°F", "38°F"]),
         Ask("What's the calmest day this week?", "Sunday", []),
         // A yes or no points the way the question leans.
         Ask("Will the roads be ok Thursday morning?", "Yes, but take it slow.", ["48 mph"]),

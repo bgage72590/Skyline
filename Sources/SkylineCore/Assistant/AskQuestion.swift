@@ -34,7 +34,7 @@ struct AskPeriod: Equatable, Sendable {
         if name.hasPrefix("the next") { return "in \(name)" }
         if shape == .hour || shape == .hours || shape == .now { return name }
         if name.hasPrefix("the rest of") { return "for \(name)" }
-        let bare = ["today", "tomorrow", "tonight", "this ", "next ", "through ", "before ", "after "]
+        let bare = ["today", "tomorrow", "tonight", "this ", "next ", "through ", "before ", "after ", "early ", "late "]
         if bare.contains(where: { name.hasPrefix($0) }) { return name }
         return "on \(name)"
     }
@@ -125,7 +125,7 @@ struct AskQuestion: Sendable {
         // "Will I get caught in anything?" is about rain.
         (#"\bcaught (out )?in (anything|something|it|one|a downpour)\b"#, "rained on"),
         // "Yes or no?" asks nothing new.
-        (#"\b(yes or no|or (not|no|nah|what|naw|so))(?= ($|today|tonight|tomorrow|this|on))"#, ""),
+        (#"\byes or no\b|\bor not\b(?! to\b)|\bor (no|nah|what|naw|so)(?= ($|today|tonight|tomorrow|this|on))"#, ""),
         (#"\bis (it|that) cool (if|with|that)\b"#, "is $1 okay $2"),
         (#"\bcool (movie|song|places?|things?|stuff|ideas?|gifts?|apps?|car|bar|spots?|restaurants?)\b"#, "fun $1"),
         (#"\bchill (out|with|some|my|wine|music|spot)\b"#, "relax $1"),
@@ -145,7 +145,12 @@ struct AskQuestion: Sendable {
         (#"\b(play|playing|shoot|shooting) pool\b|\bpool (table|hall|league)\b|\bcar ?pool\b"#, "play cards"),
         (#"\bclear (my|the|our) (calendar|schedule|cache|history|table|browser|inbox|desk)\b"#, "free $1 $2"),
         (#"\b(\d|one|two|three|four|five)[ -]stars?\b|\bstars? (ratings?|reviews?|hotels?|wars|trek)\b|\b(movie|pop|rock|dallas) stars?\b"#, "thing"),
+        // "Riding home at 6 am I going to get soaked?" is six, and "am I".
+        (#"\bat (\d{1,2}(?::\d\d)?) am i (gonna|going|gunna|supposed|likely|allowed|crazy|ok|okay|good|safe|better|in for|about|still|really)\b"#, "at $1, am i $2"),
+        // When the caterer needs an answer isn't when the party is.
+        (#"\b(needs?|wants?) (an answer|to know|a decision|to decide|a yes or no|a (?:head|final) ?count)(?: from (?:me|us))? (?:by |on )?(?:today|tonight|tomorrow|now|(?:sun|mon|tues|wednes|thurs|fri|satur)day)\b"#, "$1 $2"),
         // Teams with names out of a forecast.
+        (#"\b(did|has|have|will|are|is|should) the (lightning|thunder|heat|storm|hurricanes?|avalanche|suns?|flames|rays|cyclones?|tornadoe?s?|blizzard) (going to |ever )?(sign\w*|draft\w*|trad(e|ing)\w*|hir(e|ing)\w*|fir(e|ing)d?|waive\w*)\b"#, "$1 the pro team $4"),
         (#"\b(the )?(lightning|thunder|heat|storm|hurricanes?|avalanche|suns?|flames|rays|cyclones?|tornadoe?s?|blizzard) (?=(games?|match|scores?|won|win|lose|lost|play|playing|plays|beat|tickets?|jersey|vs|versus|on tv|roster|trade)\b)"#, "the team ")
     ]
 

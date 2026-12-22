@@ -28,11 +28,16 @@ extension AskQuestion {
     }
 
     private static let choice: String = {
+        let layer = #"(umbrella|coat|jacket|boots|sneakers|hoodie|sweater|puffer|parka|raincoat|shorts|pants|jeans|sandals|fleece|sweatshirt|blazer)"#
         let sky = #"(rain\w*|snow\w*|sleet|ice|icy|sun|sunny|clear|cloud\w*|overcast|gr[ae]y|dry|wet|warm\w*|hot\w*|cold\w*|cool\w*|chilly|mild|windy|calm|humid|nice|gross|crappy|light|dark)"#
         return #"\bor (will|would|is|are|am|do|does|can|could|should|did|has|have|might) (it|i|we|you|they|he|she|the|that|this|there|my|our)\b"#
             + #"|\bor (just |maybe |better to |am i better off |on |use |hit |do )*(wait|stay|skip|cancel|postpone|reschedule|hold off|later|drive|uber|order|cook inside|leave (it|them)|go (inside|in|home)|(the |a )?(treadmill|gym|peloton|indoors?|inside|delivery|takeout)|take (the|a|an|my) (bus|train|subway|car|cab|taxi|uber|ferry|metro)|(run|use|turn on|keep|crank|blast) (the |my |our )?(ac|a/c|air|fans?|heat)|(the )?(ac|a/c|air conditioning)|(too|still) \w+|same|the same|(only|just|mostly) (the |in the |on )?(morning|afternoon|evening|night|\w+day|a \w+|rain|light|regular|some))\b"#
             + #"|\b(like )?an? (sprinkle|drizzle|dusting|shower|little) or an? \w+"#
             + "|\\b\(sky) or (be |just |mostly |more )*\(sky)\\b"
+            // "…or will sneakers be fine?", "…or let the rain do it?", "is it smoke or just humidity?"
+            + #"|\bor (will|would|can|could|should) (the |my |some )?\w+ (be|do|work|hold)\b|\bor (just )?(let|leave) (the rain|it|nature|mother nature)\b|\bor just (humid\w*|fog\w*|haz\w*|smok\w*|clouds?|showers?)\b"#
+            // "Wool coat or puffer?" One layer or the other. "A hat or gloves?" would be both.
+            + "|\\b\(layer) or (a |an |my |the |just |light |heavy |wool |rain |warm |winter ){0,3}\(layer)\\b"
     }()
 
     /// Someone the cold or the heat is harder on.

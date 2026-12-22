@@ -53,7 +53,8 @@ public enum ForecastAnswers {
     /// weekend, and how sure the temperatures are.
     private static func isOlderTopic(_ sketch: QuestionSketch, _ question: AskQuestion) -> Bool {
         switch sketch.focus {
-        case .explanation: true
+        // What a chance means, and why it feels hotter than it says, have real answers.
+        case .explanation: ForecastReplies(question).explain() == nil
         case .confidence: !question.has(#"\b(rain\w*|snow\w*|storm\w*|wind\w*)\b"#) && !(question.period == nil && question.has(#"\b(accura\w*|reliab\w*|trust\w*)\b"#))
         case .conditions: question.has(#"\b(pollen|allerg\w*)\b"#)
         case .outdoor: sketch.detail == "roads" ? question.has(#"\b(salted|plow\w*)\b"#) : sketch.detail == "snowblower"

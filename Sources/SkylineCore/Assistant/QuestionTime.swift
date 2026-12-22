@@ -61,6 +61,12 @@ public enum QuestionTime {
             use(near.1, name: near.0.name, at: hit.range)
             out.holiday = near.0.name
         }
+        // Midnight Mass is on Christmas Eve, and walking home from it at 1:15 is already Christmas.
+        if !isDayNamed, match(#"\b(?:christmas|xmas)\b"#, text) == nil, let mass = match(#"\bmidnight mass\b"#, text) {
+            let late = #"\b((?:at|around|about|by) (?:12|1|2)(?::\d\d)?)(?! ?(?:am|pm)\b|:|\d)"#
+            text.replaceSubrange(mass.range, with: match(late, text) == nil ? "late night mass christmas eve" : "mass christmas day")
+            if let hit = match(late, text) { text.replaceSubrange(hit.range, with: "\(hit.groups[0]) am") }
+        }
         for holiday in Holiday.allCases where !isDayNamed && out.holiday == nil {
             guard let hit = match(holiday.pattern, text), let day = holiday.next(from: today, calendar: cal) else { continue }
             use(day, name: holiday.name, at: hit.range)
@@ -247,7 +253,7 @@ public enum QuestionTime {
             switch self {
             case .christmasEve: #"\b(?:christmas|xmas) eve\b|\bsanta\b(?=.*\b(?:fly\w*|flight|sleigh|deliver\w*|trip|weather)\b)"#
             case .christmas: #"\b(?:christmas|xmas)(?: day)?\b(?! (?:lights|tree|photos?|pictures?|movies?|wreath|decorations|shopping|party|packages?|presents?|gifts?|cards?|cookies|concert|parade|market|pageant|break|vacation|season|sweater|play|show))"#
-            case .newYearsEve: #"\bnew year'?s'? eve\b|\bnye\b"#
+            case .newYearsEve: #"\bnew year'?s'? eve\b|\bnye\b|\bball drop\w*\b"#
             case .newYearsDay: #"\bnew year'?s?'?(?: day)?\b"#
             case .mlk: #"\bmlk(?: jr)?(?: day)?\b|\bmartin luther king(?: jr\.?)?(?: day)?\b"#
             case .valentines: #"\bvalentine'?s?(?: day)?\b"#

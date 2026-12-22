@@ -91,6 +91,7 @@ extension ForecastReplies {
 
     func overview() -> Reply? {
         if q.has(#"\b(anything|heads up|worr(y|ied)|concern\w*|watch out|prepare\w*|important|notable|expect)\b"#) { return notable() }
+        if let change = worseOrBetter() { return change }
         if let nice = pleasant() { return nice }
         // Only a time ("Thursday?"), or plainly about the weather in general.
         let isGeneral = q.has(#"\b(weather|forecast|like|look\w*|summary|summar\w+|overview|outlook|outside|conditions?|rundown|recap|plan (my|the|our) (day|week|weekend)|how (is|will|are)|what (is|about)|how about|tell me about)\b"#)
@@ -121,6 +122,16 @@ extension ForecastReplies {
             today = today.replacingOccurrences(of: #"It's \S+ now, (rising|falling) to"#, with: "The temperature goes to", options: .regularExpression).replacingOccurrences(of: ", then falling to", with: ", then drops to").replacingOccurrences(of: "goes to", with: today.contains("now, rising") ? "rises to" : "drops to")
         }
         return say(nil, today.contains("\(v.temp(now.temperature)) now, ") && !now.condition.isPrecipitation ? nil : rightNow, today, next.map { tell($0) }, alertNote(after: span.start))
+    }
+
+    /// "Is it going to get worse out later?"
+    private func worseOrBetter() -> Reply? {
+        guard q.has(#"\bget(ting|s)? (any |a lot |much )?(worse|better)\b"#), !q.has(#"\b(traffic|cold|cough|pain|back|knee|flu)\b"#) else { return nil }
+        let p = q.period ?? AskQuestion.day(0, v), wantsBetter = q.has(#"\bbetter\b"#)
+        if let now = underway { return say(wantsBetter ? (now.end < p.end ? .yes : .no) : nil, whenItEnds, now.heavyStart.flatMap { $0 > v.now ? v.heaviest(now).map { "The heaviest of it is \($0)" } : nil }) }
+        if let wet = spells(in: p).first { return say(wantsBetter ? .no : wet.isLikely ? .yes : .maybe, tell(wet, p)) }
+        if let windy = v.gusty(p.start, p.end, over: 56) { return say(wantsBetter ? .no : .yes, "It turns windy from around \(v.at(windy.0)), with \(v.wind(p.start, p.end).map(v.windWords) ?? "strong gusts")") }
+        return say(wantsBetter ? nil : .no, dayLine(p), strongest(ahead).flatMap { $0.start >= p.end ? "Looking ahead, \(tell($0).lowercasedFirst)" : nil })
     }
 
     private var isOnlyTime: Bool { q.topicWords.isEmpty }
@@ -276,6 +287,10 @@ extension ForecastReplies {
             func night(_ offset: Int) -> String { offset == 0 ? "tonight" : "\(name(offset)) night" }
             if let x = low(a), let y = low(q.days[1]) {
                 let gap = v.units.temperature(x).rounded() - v.units.temperature(y).rounded(), wantsWarm = q.has(#"\b(warmer|hotter|milder)\b"#)
+                if q.has(#"\bor\b"#), !q.has(#"\bthan\b"#), abs(gap) >= 2 {
+                    let isFirst = (gap > 0) == wantsWarm
+                    return say(nil, night(isFirst ? a : q.days[1]), "The low is \(v.temp(isFirst ? x : y)), against \(v.temp(isFirst ? y : x)) \(night(isFirst ? q.days[1] : a))")
+                }
                 return say(abs(gap) < 2 ? .no : (gap > 0) == wantsWarm ? .yes : .no, "\(night(a)) is \(abs(gap) < 2 ? "about the same as" : gap > 0 ? "warmer than" : "\(cooler(x)) than") \(night(q.days[1])), with a low of \(v.temp(x)) against \(v.temp(y))")
             }
         }
@@ -288,6 +303,10 @@ extension ForecastReplies {
             let subject = isDays ? q.period?.name ?? "" : name(v.offset(first.date))
             let word = abs(gap) < 2 ? "about the same as" : gap > 0 ? (q.has(#"\bhotter\b"#) ? "hotter than" : "warmer than") : "\(cooler(first.high)) than"
             let wantsWarm = q.has(#"\b(warmer|hotter|milder)\b"#)
+            if isWarmth, q.days.count > 1, q.has(#"\bor\b"#), !q.has(#"\bthan\b"#), abs(gap) >= 2 {
+                let isFirst = (gap > 0) == wantsWarm, won = isFirst ? first : other, lost = isFirst ? other : first
+                return say(nil, name(v.offset(won.date)), "The high is \(v.temp(won.high)), against \(v.temp(lost.high)) \(name(v.offset(lost.date)))")
+            }
             return say(abs(gap) < 2 ? .no : (gap > 0) == wantsWarm ? .yes : .no,
                        "\(subject) is \(word) \(name(v.offset(other.date))), with a high of \(v.temp(first.high)) against \(v.temp(other.high))")
         }
@@ -301,6 +320,31 @@ extension ForecastReplies {
     }
 
     // MARK: Temperature
+
+    /// "Hourly temps, noon to 6." The list itself.
+    func hourly() -> Reply? {
+        guard q.has(#"\b(hourly|hour by hour|(each|every) hour)\b"#), !q.has(#"\b(rate|wage|pay|chimes?)\b"#), q.period?.shape != .days else { return nil }
+        let p = q.period.flatMap { $0.shape == .hour || $0.shape == .now ? nil : $0 } ?? AskPeriod(shape: .hours, start: v.now, end: v.now.addingTimeInterval(12 * 3600), name: "the next 12 hours")
+        let hours = v.hours(p.start, p.end)
+        guard hours.count > 1 else { return nil }
+        let step = max(1, Int((Double(hours.count) / 8).rounded(.up)))
+        let isWind = q.has(#"\bwind\w*\b"#), isWet = q.has(#"\b(rain|chance|precip\w*|snow)\b"#) && !isWind
+        let list = stride(from: 0, to: hours.count, by: step).map { i in
+            let hour = hours[i], what = isWind ? v.speed(hour.windSpeed ?? 0) : isWet ? "\(Int((hour.precipitationProbability ?? 0).rounded()))%" : v.temp(hour.temperature)
+            return "\(what) at \(i == 0 || v.offset(hour.time) != v.offset(hours[i - step].time) ? v.at(hour.time) : v.clock(hour.time))"
+        }
+        return say(nil, Self.list(list), spells(in: p).first.map { v.says(shown($0, p), chance: $0.chance) } ?? looks("dry", p))
+    }
+
+    /// "Won't it cool off once the rain comes through?" The day after it against the day before.
+    func afterRain() -> Reply? {
+        guard q.has(#"\b(cool\w*|cold\w*|warm\w*|hot\w*|temp\w*|heat|humid\w*)\b.*\b(once|after|when|behind|with|from)\b.*\b(rain|storms?|front|showers?|thunderstorms?)\b"#), !namesActivity,
+              let wet = spells(in: q.period?.shape == .days ? q.period ?? ahead : ahead).first(where: \.isLikely) else { return nil }
+        func day(_ offset: Int) -> DailyForecast? { v.dailies(v.start(ofDay: offset), v.start(ofDay: offset + 1)).first }
+        guard let before = day(v.offset(wet.start)), let after = day(v.offset(wet.end) + 1) else { return nil }
+        let gap = v.units.temperature(after.high).rounded() - v.units.temperature(before.high).rounded(), wantsWarm = q.has(#"\bwarm\w*\b"#)
+        return say(abs(gap) < 3 ? .notReally : (gap > 0) == wantsWarm ? .yes : .no, "\(v.day(after.date).prefix(1).uppercased() + v.day(after.date).dropFirst())'s high is \(v.temp(after.high)), against \(v.temp(before.high)) \(v.day(before.date))", v.says(wet, chance: wet.chance))
+    }
 
     func temperature() -> Reply? {
         if q.has(#"\b(soup|stew|chili|cocoa|hot chocolate|sweater|sweatpants|fireplace|cozy)\b"#), q.has(#"\b(weather|day|night|season|good|perfect)\b"#) {
@@ -326,7 +370,7 @@ extension ForecastReplies {
             let words = p.shape == .hour || v.temp(first.temperature) == v.temp(last.temperature) ? "About \(v.temp(first.temperature)) \(p.phrase)"
                 : "\(v.temp(first.temperature)) \(p.phrase.hasPrefix("from") ? "at the start and" : "now and") \(v.temp(last.temperature)) by \(v.at(last.time))"
             let feel = first.apparentTemperature.flatMap { abs($0 - first.temperature) >= 1.6 ? "It feels like \(v.temp($0))" : nil }
-            if p.shape == .hour, let feel, q.has(#"\b(feels? like|real ?feel)\b"#) { return say(judge(first.apparentTemperature ?? first.temperature, wantsLow, wantsHigh, isNight: false), "\(feel) \(p.phrase)", "The actual temperature is \(v.temp(first.temperature))") }
+            if p.shape == .hour, let feel, q.has(#"\b(feels? like|real ?feel|heat index|wind ?chill)\b"#) { return say(judge(first.apparentTemperature ?? first.temperature, wantsLow, wantsHigh, isNight: false), "\(feel) \(p.phrase)", "The actual temperature is \(v.temp(first.temperature))") }
             return say(judge(first.apparentTemperature ?? first.temperature, wantsLow, wantsHigh, isNight: false), words, feel)
         }
         if q.has(#"\bheat index\b"#), let hottest = s.hours.max(by: { ($0.apparentTemperature ?? -99) < ($1.apparentTemperature ?? -99) }), let feel = hottest.apparentTemperature {
@@ -443,6 +487,10 @@ extension ForecastReplies {
             if let worst {
                 let holds = staysAbove ? worst.temperature >= edge - 0.25 : worst.temperature <= edge + 0.25
                 let isLevel = v.temp(worst.temperature) == name
+                // "…or do I need to cover it?"
+                if q.isChoice, let act = AskQuestion.groups(#"\bor (?:do|should|will|would) (?:i|we) (?:need to |have to |want to )?(cover|wrap|protect|bring) (it|them|that|those)\b"#, q.text) {
+                    return say(nil, holds && !isLevel ? "You can leave \(act[2]) as \(act[2] == "it" || act[2] == "that" ? "it is" : "they are")" : "\(act[1].capitalized) \(act[2])\(act[1] == "bring" ? " in" : "")", "The \(staysAbove ? "coldest" : "warmest") it gets is \(v.temp(worst.temperature)), around \(v.at(worst.time))")
+                }
                 return say(isLevel ? nil : holds ? .yes : .no, isLevel ? "It's right on the line" : nil, "The \(staysAbove ? "coldest" : "warmest") it gets is \(v.temp(worst.temperature)), around \(v.at(worst.time))")
             }
         }
@@ -585,6 +633,13 @@ extension ForecastReplies {
             if clear.count >= hours.count / 2 { return say(.yes, "The sky is \(sky) \(p.phrase)") }
             if let first = clear.first, let last = clear.last, clear.count >= 2 { return say(.maybe, "It's clear only from \(v.range(first.time, last.time))") }
             return say(sky == "partly cloudy" ? .maybe : .no, "It's \(hours.contains { $0.condition.isPrecipitation } ? "wet and cloudy" : sky) \(p.phrase)")
+        }
+        // "Too cloudy to see anything from the Empire State Building?"
+        if q.has(#"\b(empire state|observation deck|top of the rock|the (edge|summit|view)|overlook|lookout|views?|see anything|see (the )?(skyline|mountains?|city))\b"#), !q.asksWhen {
+            let p = span, hours = v.hours(p.start, p.end).filter(\.isDay), far = hours.compactMap(\.visibility).min()
+            let isHidden = v.sky(hours) == "foggy" || spells(in: p).contains(where: \.isLikely) || far.map { $0 < 5000 } ?? false, isGrey = v.sky(hours) == "cloudy"
+            return say(nil, isHidden ? "The view could be poor" : isGrey ? "Low clouds could cut off the view" : "The view should be good", spells(in: p).first.map { v.says(shown($0, p), chance: $0.chance) } ?? "It looks dry and \(v.sky(hours)) \(p.phrase)",
+                       far.flatMap { $0 < 8000 ? "Visibility is about \(v.units.visibilityString($0))" : nil })
         }
         let wantsCloud = q.has(#"\b(clouds?|cloudy|overcast|gray|grey)\b"#) && !q.has(#"\b(sun|sunny|sunshine|clear\w*)\b"#)
         if q.asksWhen || q.has(#"\b(come out|clear(s|ing)? up|break|again)\b"#) {

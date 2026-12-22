@@ -35,6 +35,14 @@ extension ForecastReplies {
     func limits() -> Reply? {
         if let settings = units() { return settings }
         if isOffTopic { return Reply(text: ForecastAssistantCopy.uncovered()) }
+        // "How many days until Christmas?"
+        if q.has(#"\bhow many (more )?(days|sleeps) (until|till|til|to|before)\b"#), let days = q.reading.dayOffset, days > 0 {
+            return say(nil, days == 1 ? "One day" : "\(days) days", q.period.flatMap { $0.start <= ahead.end.addingTimeInterval(-3600) ? dayLine($0) : nil })
+        }
+        // "How does the rest of July look?" It only goes so far, but that much is worth saying.
+        if q.has(#"\b(rest|remainder) of (the |this )?(month|season|summer|winter|spring|fall|year|january|february|march|april|may|june|july|august|september|october|november|december)\b"#) {
+            return say(nil, "This forecast only runs \(horizon)", dayLine(AskPeriod(shape: .days, start: v.now, end: ahead.end, name: "the days ahead", isNamed: false)))
+        }
         let past = isPastForecast
         if !past, let other = elsewhere ?? destination {
             return say(nil, "I only have the forecast for \(place) here", "Search for \(other) in the sidebar, pick it, and ask again there")
@@ -80,8 +88,10 @@ extension ForecastReplies {
         let isHealth = q.has(#"\b(medicines?|meds|medications?|remed(y|ies)|dose|dosage|tylenol|advil|ibuprofen|aspirin|nyquil|dayquil|mucinex|antibiotics?|vaccine|flu shot)\b"#) && !isOutside && !q.has(#"\b(leave|leaving|left|keep|store|car|mail\w*|sun|sunlight|uv|heat|hot|humid\w*|inside|indoors)\b"#)
         let isMoney = q.has(#"\b(stock (price|market|ticker|split)|share price|(snowflake|cloudflare|sunrun|sunoco) (stock|shares?|earnings|price)|(nasdaq|dow jones|s&p|bitcoin|crypto|mortgages?|interest rates?|dividends?))\b"#)
             || q.has(#"\b(tip|tipping|tips)\b.*\b(super|doorm[ae]n|porter|waiter|waitress|server|driver|barber|stylist|mail ?(man|carrier)|cleaners?|nanny|movers)\b|\bhow much\b.* tip\b"#)
+        // "Take a rain check on golf?" can be about the rain. How to word one isn't.
+        let isIdiom = q.has(#"\bunder the weather\b"#) || AskQuestion.matches(#"(?i)\bhow (do|can|should|would|to)\b.*\brain ?check\b"#, q.original)
         let isElse = q.has(#"\b(retrograde|horoscopes?|zodiac|astrology|tarot|stocks?|earnings|polite pass|stains? (out|from|off))\b|\b(get|getting|remove|removing)\b.*\bstains?\b"#) || (q.has(#"\bfeeling sick\b|\b(is|am|are|feel|feels) sick\b"#) && !q.has(#"\b(dog|cat|heat|hot|sun)\b"#))
-        return isDevice || isRepair || isCooking || isScore || isReview || isHealth || isMoney || (isElse && !q.has(#"\b(rain\w*|snow\w*|storm\w*|weather|forecast)\b"#) && !isOutside)
+        return isIdiom || isDevice || isRepair || isCooking || isScore || isReview || isHealth || isMoney || (isElse && !q.has(#"\b(rain\w*|snow\w*|storm\w*|weather|forecast)\b"#) && !isOutside)
     }
 
     private var isPastForecast: Bool {

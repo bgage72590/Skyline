@@ -77,7 +77,7 @@ enum QuestionWords {
         "isnt": "is not", "arent": "are not", "wasnt": "was not", "wont": "will not", "cant": "can not", "dont": "do not", "doesnt": "does not", "didnt": "did not", "shouldnt": "should not",
         "wouldnt": "would not", "couldnt": "could not", "havent": "have not", "hasnt": "has not", "aint": "is not", "won't": "will not", "can't": "can not", "ain't": "is not",
         "shoud": "should", "shuold": "should", "shold": "should", "woud": "would", "wil": "will", "wll": "will", "tomatos": "tomatoes", "sprikle": "sprinkle", "windey": "windy", "snoe": "snow",
-        "strom": "storm", "stroms": "storms", "humidty": "humidity", "umberella": "umbrella", "umbrela": "umbrella", "weathr": "weather", "whether's": "weather is", "tempature": "temperature", "temprature": "temperature", "frezing": "freezing", "freazing": "freezing", "thunderstrom": "thunderstorm", "thunderstroms": "thunderstorms"
+        "strom": "storm", "athsma": "asthma", "asma": "asthma", "asthama": "asthma", "teh": "the", "stroms": "storms", "humidty": "humidity", "umberella": "umbrella", "umbrela": "umbrella", "weathr": "weather", "whether's": "weather is", "tempature": "temperature", "temprature": "temperature", "frezing": "freezing", "freazing": "freezing", "thunderstrom": "thunderstorm", "thunderstroms": "thunderstorms"
     ]
 
     /// "It's" and "doesn't", opened up.

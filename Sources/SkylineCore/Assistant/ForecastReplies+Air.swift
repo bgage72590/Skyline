@@ -71,7 +71,14 @@ extension ForecastReplies {
     /// "Is the air going to stay this dry?", "when will the static stop?" Cold air holds little water, and heating it indoors
     /// dries it further: with a dew point under 35°F, a heated room falls below about 30% humidity.
     func dryAir() -> Reply? {
-        guard q.has(#"\b(static|humidifier|dry air|air (\w+ ){0,5}dry(er)?)\b"#), !q.has(#"\b(laundry|clothes|sheets|air ?dry|fryer)\b"#) else { return nil }
+        // "Is my hair going to frizz?" is about the damp, not the walk.
+        if q.has(#"\bfrizz\w*\b"#) {
+            let p = span, wet = spells(in: p).first
+            guard let dampest = v.hours(p.start, p.end).compactMap(\.dewPoint).max() ?? v.report.current.dewPoint else { return nil }
+            let comfort = MenuSummary.comfort(dewPointC: dampest).map { ", which feels \($0.lowercased())" } ?? ""
+            return say(f(dampest) >= 65 || wet?.isLikely == true ? .yes : f(dampest) >= 60 || wet != nil ? .maybe : .unlikely, "The dew point gets to \(v.temp(dampest)) \(p.phrase)\(comfort)", wet.map { v.says(shown($0, p), chance: $0.chance) } ?? looks("dry", p))
+        }
+        guard q.has(#"\b(static|humidifier|dry air|air (\w+ ){0,5}dry(er)?|how dry is (the air|it))\b"#), !q.has(#"\b(laundry|clothes|sheets|air ?dry|fryer)\b"#) else { return nil }
         let p = q.period ?? ahead
         let hours = v.hours(p.start, p.end).filter { $0.dewPoint != nil }
         func dew(_ hour: HourlyForecast) -> Double { hour.dewPoint ?? 0 }
@@ -100,6 +107,12 @@ extension ForecastReplies {
         case ..<201: "Keep hard effort outside short"
         default: "Stay inside if you can"
         }
+        // "Is this haze smoke, or just humidity?" The forecast has a number for each.
+        if q.has(#"\bhaz(e|y)\b"#), q.has(#"\b(humid\w*|muggy|fog\w*|moisture)\b"#), let dew = v.report.current.dewPoint {
+            let isDirty = index > 100, isDamp = f(dew) >= 60
+            return say(nil, isDirty && isDamp ? "It could be both" : isDirty ? "Smoke or smog is more likely" : isDamp ? "Humidity is more likely" : "Neither stands out",
+                       "The air quality index is \(index) (\(AirQuality.category(index)))", "The dew point is \(v.temp(dew))\(MenuSummary.comfort(dewPointC: dew).map { ", which feels \($0.lowercased())" } ?? "")", advice)
+        }
         let isGood: Verdict = index <= 100 ? .yes : index <= 150 ? .maybe : .no
         let isBad: Verdict = index <= 100 ? .no : index <= 150 ? .somewhat : .yes
         let asksBad = q.has(#"\b(bad|smog\w*|smoky|smoke|haz(e|y)|unhealthy|dangerous|poor|pollut\w*|mask)\b"#)
@@ -113,7 +126,7 @@ extension ForecastReplies {
     func humidity() -> Reply? {
         guard q.has(#"\b(humid\w*|muggy|sticky|dew ?points?|moisture|damp\w*)\b"#) else { return nil }
         if q.has(#"\bdamp\w*\b"#), let wet = spells(in: span).first(where: \.isLikely) { return say(.yes, v.says(shown(wet, q.period), chance: wet.chance)) }
-        if q.asksWhen || q.has(Self.endWords), let change = airChange() { return change }
+        if q.asksWhen || q.has(Self.endWords) || q.has(#"\b(ever|break\w*|let up|eas(e|es|ing)|go(es|ing)? away|dr(y|ies|ying) out)\b"#), let change = airChange() { return change }
         let now = v.report.current
         let hours = q.period.map { v.hours($0.start, $0.end) } ?? []
         let dews = hours.compactMap(\.dewPoint), damp = hours.compactMap(\.humidity)
@@ -184,7 +197,7 @@ extension ForecastReplies {
         let hours = v.hours(night.start, night.end).filter { !$0.isDay }
         let sky = hours.isEmpty ? nil : "The sky is \(hours.contains { $0.condition.isPrecipitation } ? "wet and cloudy" : v.sky(hours))"
         return say(q.has(#"\bfull\b"#) ? (phase.name == "Full Moon" ? .yes : .no) : nil,
-                   "The moon is \(Self.article(phase.name)) \(night.phrase)" + (["New Moon", "Full Moon"].contains(phase.name) ? "" : ", \(Int((phase.illumination * 100).rounded()))% lit"), sky)
+                   "The moon is \(Self.article(phase.name)) \(night.phrase)" + (phase.name == "New Moon" ? ", so there's no moonlight" : phase.name == "Full Moon" ? "" : ", \(Int((phase.illumination * 100).rounded()))% lit"), sky)
     }
 
     private static func article(_ phase: String) -> String {
