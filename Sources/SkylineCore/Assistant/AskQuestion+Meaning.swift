@@ -46,6 +46,12 @@ extension AskQuestion {
 
     /// "Will it be hot?", "can we expect snow?" A yes here is only about the sky.
     var asksAboutWeather: Bool {
+        // "Is there enough water to kayak over the dam?" only starts like one.
+        if AskQuestion.matches(#"^ (?:\w+ ){0,2}(?:will|is|are|was|would) there\b"#, raw), !has(ForecastReplies.weatherWords), !has(ForecastReplies.alertWords) { return false }
+        return asksWeather
+    }
+
+    private var asksWeather: Bool {
         AskQuestion.matches(#"^ (?:\w+ ){0,2}(?:will|is|does|are|did|was|would|going to|do you think) (?:it|there|the (?:rain|snow|wind|sun|temp\w*|weather|storms?|heat|cold|high|low|roads?|humidity|air)|today|tomorrow|tonight|this \w+|\w+day)\b"#, raw)
             && !AskQuestion.matches(#"\b(?:ok|okay|safe|safely|fine|alright|smart|wise|good|cool|worth|dumb|crazy|stupid|bad idea|dangerous|risky|too \w+)\b"#, raw)
             // "Will the sun keep me awake for the drive home?"

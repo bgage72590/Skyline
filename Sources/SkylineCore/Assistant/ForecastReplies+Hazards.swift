@@ -39,6 +39,8 @@ extension ForecastReplies {
         Hazard(says: [#"\b(?:pools?|hot tub|pond|lake|ocean|beach|bath ?tub|creek|river|dock|splash pad)\b"#, #"\b(?:"# + childWords + #"|he|she|they)\b"#,
                       #"\b(?:alone|by (?:him|her|them)sel(?:f|ves)|unsupervised|unattended|unwatched|while (?:i|we) (?:work|nap|cook|run|go|take|make|finish|shower|sleep|do)|from (?:inside|upstairs|the (?:house|kitchen|window|porch))|gate|without (?:me|us|an adult|a grown ?up|anyone)|(?:strong|good|great|decent) swimmer|floaties|water wings|puddle jumpers?)\b"#],
                advice: ["Someone who can swim has to be watching from within reach the whole time, even with a child who swims well", "Keep any pool gate shut and latched"]),
+        Hazard(says: [#"\b(?:low|low ?head|little|small|over (?:the|that|a)) (?:\w+ ){0,3}dams?\b|\bspillway\b|\bweir\b"#],
+               advice: ["Never go over one, however small it looks. The water below keeps rolling back, and it holds people and boats under", "Get out well above it, and carry the boat around"]),
         Hazard(says: [#"\b(?:life ?(?:jackets?|vests?|preservers?)|pfds?|helmets?|seat ?belts?|car ?seats?|booster seat|safety (?:glasses|goggles|harness)|hard hats?)\b"#,
                       #"\b(?:skip\w*|without|no|leave|leaving|left|stay|need|needed|don't|do not|bother|necessary|forgot|optional|hot|unbuckle\w*|overkill|take (?:it|them|that) off|ditch|pointless)\b"#],
                unless: #"\b(?:buy|which|what kind|size|in the car|wet|dry|rain)\b"#, advice: ["Wear it every time. Good weather doesn't change that", "It only works if it's on before something goes wrong"]),
