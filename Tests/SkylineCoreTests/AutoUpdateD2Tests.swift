@@ -53,6 +53,10 @@ struct AutoUpdateD2Tests {
         #expect(gate.refusal(.init(radarPlaying: true, manualConsent: true)) == .radarPlaying)
         #expect(gate.refusal(.init(scrubbing: true, manualConsent: true)) == .scrubbing)
         #expect(gate.refusal(.init(updateInFlight: true, manualConsent: true)) == .inFlight)
+        // The click itself is pending while its dialog is open. That can't be what stops it.
+        #expect(!AutoUpdateGate.isInFlight(isPending: true, isInstalling: false, manualConsent: true))
+        #expect(AutoUpdateGate.isInFlight(isPending: true, isInstalling: true, manualConsent: true))
+        #expect(AutoUpdateGate.isInFlight(isPending: true, isInstalling: false, manualConsent: false))
         #expect(gate.refusal(.init(lockPresent: true, manualConsent: true)) == .inFlight)
 
         let blocked = gate.refusals(.init(radarPlaying: true, windowVisible: true))
