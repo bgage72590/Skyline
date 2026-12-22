@@ -8,12 +8,15 @@ on:
       mac_check:
         type: boolean
         default: false
+      model_probe:
+        type: boolean
+        default: false
 concurrency:
-  group: tests-${{ github.ref }}-${{ inputs.mac_check && github.sha || 'tests' }}
+  group: tests-${{ github.ref }}-${{ (inputs.mac_check || inputs.model_probe) && github.sha || 'tests' }}
   cancel-in-progress: true
 jobs:
   swift-test:
-    if: ${{ !inputs.mac_check }}
+    if: ${{ !inputs.mac_check && !inputs.model_probe }}
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -124,3 +127,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { path: dl, merge-multiple: true }
       - run: for f in dl/*.tgz; do tar xzf "$f"; done; ls apps; ci/ci-maccheck/${{ matrix.cmd }}
+  model-probe:
+    if: ${{ inputs.model_probe }}
+    strategy:
+      fail-fast: false
+      matrix: { os: [xcode-27, macos-26] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@v4
+      - run: sw_vers; xcodebuild -version; swiftc -parse-as-library -version 2>/dev/null | head -1; xcrun --show-sdk-version; swift ci-maccheck/probe.swift
