@@ -57,6 +57,9 @@ struct RadarMapView: NSViewRepresentable {
         SwiftUIUpdatePass.enter(); defer { SwiftUIUpdatePass.leave() }
         let container = RadarMapContainer(interactive: interactive)
         context.coordinator.container = container
+        // Before the first region is set: a style change restores the camera, and this map has no size
+        // yet, so restoring one afterwards could undo that region.
+        container.applyMapStyle(mapStyle)
         // The new map isn't in a window yet, and its delegate is attached only afterwards, so this first
         // region set fires no delegate callbacks inside the SwiftUI update.
         context.coordinator.recenter(on: center, span: spanDegrees)
@@ -1786,7 +1789,10 @@ final class RadarLayerView: NSView {
             for key in keys where (g.tiles[i][key] == nil || g.provisional[i].contains(key))
                 && !g.missing[i].contains(key) && !g.requested[i].contains(key) {
                 guard let url = frame.url(z: key.z, x: key.x, y: key.y) else { continue }
-                let style = mapStyle
+                // Only IEM reflectivity tiles are painted per basemap. RainViewer and HRRR tiles look
+                // the same on both, so a style change must neither cancel nor ignore their downloads.
+                let perStyle = frame.urlTemplate.contains("ridge::")
+                let style = perStyle ? mapStyle : .dark
                 // A provisional (unmasked) tile stays on screen until its back-off is over.
                 if g.tiles[i][key] != nil, RadarImageCache.shared.recentlyFailed(url), !reloadingForMapStyle { continue }
                 if let image = RadarImageCache.shared.image(for: url, style: style) {
@@ -1798,14 +1804,14 @@ final class RadarLayerView: NSView {
                 } else {
                     g.requested[i].insert(key)
                     RadarImageCache.shared.load(url, style: style, wanted: { [weak self, weak g] in
-                        guard let self, self.mapStyle == style, let g, self.active === g || self.pending === g else { return false }
+                        guard let self, !perStyle || self.mapStyle == style, let g, self.active === g || self.pending === g else { return false }
                         let zoomOK = key.z == self.zoom || key.z == self.pendingZoom
                         return zoomOK && self.neededFrames(g).contains(i)
                     }, cancelled: { [weak g] in
                         g?.requested[i].remove(key)
                     }) { [weak self, weak g] image in
                         guard let self, let g else { return }
-                        guard self.mapStyle == style else { return }
+                        guard !perStyle || self.mapStyle == style else { return }
                         g.requested[i].remove(key)
                         if let image {
                             self.addTile(image, key: key, frame: i, in: g, provisional: RadarImageCache.shared.isProvisional(url))
