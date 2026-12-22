@@ -32,7 +32,7 @@ final class RadarImageCache {
     /// Posted (main queue) when failed tiles should be requested again: wake, network back, back-off over.
     static let retryNotification = Notification.Name("SkylineRadarRetryTiles")
     /// `userInfo` key: the slot (`Date`) of an MRMS snow and hail mask that just arrived.
-    static let precipSlotKey = "precipSlot"
+    nonisolated static let precipSlotKey = "precipSlot"
     private var retryScheduled = false
     private let pathMonitor = NWPathMonitor()
     private var lastPathSatisfied = true
