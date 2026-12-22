@@ -759,7 +759,7 @@ struct ForecastReplies {
            let next = v.windySpells(first.from, first.to.addingTimeInterval(1), over: max(40, first.gust * 0.7)).last {
             let after = v.wind(next.to.addingTimeInterval(3600), next.to.addingTimeInterval(7 * 3600))?.gust
             let isNow = next.from <= v.now.addingTimeInterval(3600)
-            return say(.yes, isNow ? "After \(v.at(next.to))" : "It isn't windy now, and the next windy stretch ends around \(v.at(next.to))",
+            return say(.yes, isNow || q.period?.shape == .day ? "After \(v.at(next.to))" : "It isn't windy now, and the next windy stretch ends around \(v.at(next.to))",
                        "Gusts reach \(v.speed(next.gust)) \(isNow ? "until then" : next.from == next.to ? "around \(v.at(next.from))" : "from \(v.range(next.from, next.to))")\(after.map { ", then drop to about \(v.speed($0))" } ?? "")")
         }
         let hours = strong.map { $0 == $1 ? "around \(v.at($0))" : "from \(v.range($0, $1))" }

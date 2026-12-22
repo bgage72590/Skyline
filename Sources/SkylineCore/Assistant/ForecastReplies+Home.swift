@@ -74,7 +74,7 @@ extension ForecastReplies {
             return self.say(isSkipping ? verdict.opposite : verdict, sentences.compactMap { $0 }.map(Self.sentence).joined(separator: " "))
         }
         // "Water tonight, or let the rain do it?" The rain has a couple of days to turn up.
-        let isWaiting = q.has(#"\b(let|leave) (the rain|it|nature|mother nature)\b"#)
+        let isWaiting = q.has(#"\b(let|leave) (the rain|it|nature|mother nature)\b|\brain (is |will |be )?(going to |gonna )?(do|take care|handle|water|cover)\b"#)
         let p = (isWaiting ? nil : q.period) ?? AskPeriod(shape: .days, start: v.now, end: v.start(ofDay: 3), name: "the next two days")
         let rain = spells(in: p).filter { !$0.isFrozen }
         let days = v.dailies(p.start, p.end)

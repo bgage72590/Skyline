@@ -117,7 +117,7 @@ extension ForecastReplies {
         let isAnySun = q.has(#"\b(any|some|see|get|the) (more |real |actual |bit of |little )?(sun|sunshine|blue sk(y|ies))\b"#) && (q.period.map { $0.shape == .days } ?? q.has(#"\b(ever|at all|soon)\b"#)) && !q.asksWhen
         // "The least humid day" picks one, and "any rain Thursday night?" is about that night.
         let isPicking = asksForExtreme || q.has(#"\b(least|most|best|worst|\w+iest|coldest|warmest|hottest)\b"#), isOneDay = q.period.map { $0.shape != .days } ?? false && q.has(#"\b(today|tonight|tomorrow|(sun|mon|tues|wednes|thurs|fri|satur)day)\b"#)
-        guard isCount || row != nil || isAny || isAnySun, !isPicking, !isOneDay, row != nil || !namesActivity else { return nil }
+        guard isCount || row != nil || isAny || isAnySun, !isPicking, !isOneDay, !namesActivity else { return nil }
         let p = q.period.flatMap { $0.shape == .days ? $0 : nil } ?? ahead, days = v.dailies(p.start, p.end), when = p.isNamed ? p.phrase : horizon
         guard days.count > 1, let test = isAnySun ? sunny : trait else { return nil }
         let hits = days.filter(test.fits)

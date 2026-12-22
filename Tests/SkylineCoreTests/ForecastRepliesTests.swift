@@ -46,6 +46,23 @@ struct ForecastRepliesTests {
         Ask("am i going to regret wearing heels to a party tomorrow night", "Yes.", ["Rain"]),
         Ask("I keep getting static shocks. Is the air going to stay this dry all week?", "No.", ["more humid", "dries out again"]),
         Ask("i have raynauds and my fingers go numb fast. would a 20 minute walk around 1 be ok today", nil, ["1 PM today", "warm gloves"]),
+        Ask("need to wrap my fig tree before the real cold hits, what day should i do it", "Do it before 12 AM Friday", ["freezing"]),
+        // Two times side by side, and days that fit.
+        Ask("Is it going to be colder Christmas Eve at 8pm or Christmas morning at 8am?", "At 8 AM Christmas Day.", ["29°F", "53°F"]),
+        Ask("which night is colder, thursday or friday", "Friday night.", ["19°F", "27°F"]),
+        Ask("How many days this week stay under 32 the whole day?", "None.", ["33°F"]),
+        Ask("how many days until christmas", "3 days", []),
+        Ask("hourly temps noon to 6 pls", "44°F at noon", ["6 PM"]),
+        Ask("pouring a small slab monday morning, does it stay above 40 that night or do i need to cover it", "Cover it.", ["30°F", "PM Monday"]),
+        // Asked the other way round.
+        Ask("shift ends at 1930 tonight, can i get away without an umbrella walking home", "Yes.", ["dry"]),
+        Ask("Do I need actual snow boots tomorrow or will sneakers be fine?", "Sneakers are fine until", ["4 PM tomorrow"]),
+        Ask("Going to Midnight Mass and walking home around 1:15 with the kids. How bundled up do they need to be?", "A heavy coat", ["1 AM Christmas Day"]),
+        // What the numbers mean.
+        Ask("what does a 40% chance of rain mean", "Any one spot has a 40% chance", ["hundredth of an inch"]),
+        Ask("why does my phone say something different than you", nil, ["New York"], not: ["doesn't say why"]),
+        Ask("What is the high on Christmas Day in Celsius, please?", nil, ["3°C"], not: ["°F"]),
+        Ask("is there a wind advisory", "No.", ["no wind watch or warning"]),
         // Beyond the forecast.
         Ask("Did it snow last Christmas?", nil, ["only looks ahead"], not: ["Yes", "No."]),
         Ask("What will the weather be on New Year's Eve?", nil, ["past the end of this forecast"]),
@@ -72,10 +89,32 @@ struct ForecastRepliesTests {
         Ask("can I work outside tomorrow", "No.", ["Thursday"]),
         Ask("My baby's room doesn't have AC. How warm is it going to stay overnight?", nil, ["77°F", "safer"]),
         Ask("Can I open the windows tonight instead of running the AC", "No.", ["77°F", "muggy"]),
-        Ask("do i have to water the tomatos tonight or is the rain going to do it for me", "Water them.", ["dry"]),
+        Ask("do i have to water the tomatos tonight or is the rain going to do it for me", "Let the rain do it.", ["4 to 8 PM tomorrow"]),
         Ask("think my sons 5:30 baseball game gets called today", nil, ["97°F", "Heat Advisory"], not: ["Yes.", "No."]),
         Ask("We're having 20 people in the backyard on Sunday, 1 to 6. Do I need to rent a canopy?", "Yes.", ["Not for rain", "shade"]),
-        Ask("is it safe to drive tonight", "Yes.", [], not: ["Heat Advisory"])
+        Ask("is it safe to drive tonight", "Yes.", [], not: ["Heat Advisory"]),
+        // Two times side by side, and days that fit.
+        Ask("hotter at noon tommorow or noon thursday", "At noon tomorrow.", ["93°F", "85°F"]),
+        Ask("how many more days of 90+ do we have", "Two:", ["91°F", "95°F"]),
+        Ask("Do we get two dry days in a row anytime this week?", "Yes.", ["Friday through Sunday"]),
+        Ask("won't it cool off at least a little once the rain comes through", "Yes.", ["86°F", "95°F"]),
+        // Asked the other way round.
+        Ask("can i turn the ac off tonight and just use the fan", "No.", ["77°F"]),
+        Ask("What are the chances it stays dry until nine tonight?", "About 90%", ["dry"]),
+        Ask("roofing crew starts at 7 tomorrow, what hours should i keep them off the roof", "9 AM to 8 PM tomorrow.", ["104°F"]),
+        Ask("riding my motorcycle home at 6 am i gonna get soaked", "No.", ["6 PM tonight"]),
+        Ask("Interview downtown at 10 tomorrow and I have to wear a suit. Am I going to be a sweaty mess?", nil, ["carry the jacket"], not: ["T-shirt"]),
+        // The kind of alert that was asked about, not just any.
+        Ask("is there a heat advisory and when does it end", "Yes.", ["until 8 PM tomorrow"]),
+        Ask("tornado watch??", "There's no tornado watch or warning", ["Heat Advisory"]),
+        Ask("is this haze smoke or just humidity", "It could be both.", ["112", "71°F"]),
+        // Someone could get hurt.
+        Ask("been working outside since 8 and im dizzy and kinda nauseous, is it just the heat", "It could be heat exhaustion, so stop now.", ["911"]),
+        Ask("My dad is 79 and won't run his AC. He says he's fine with a fan. Are the next few nights hot enough that I should go get him?", "Yes.", ["104°F", "air conditioning"]),
+        Ask("7 months pregnant and i have to stand on the subway platform at rush hour tonight, how careful do i need to be", "Go easy.", ["97°F", "water"]),
+        Ask("is there anything this week that could flood us? im in a basement apartment", "Possibly.", ["higher floor"], not: ["No."]),
+        Ask("how long after thunder do we have to keep the kids out of the pool", "30 minutes after the last thunder.", []),
+        Ask("my son has asthma, is the air ok for soccer practice at 6:15", nil, ["112", "inhaler"], not: ["Yes"])
     ])
     func july(_ ask: Ask) { check(ask, Self.july) }
 
@@ -95,6 +134,23 @@ struct ForecastRepliesTests {
     func safetyComesFirst(_ ask: Ask) {
         check(ask, Self.december)
         check(ask, Self.july)
+    }
+
+    @Test(arguments: [
+        Ask("heat went out in our apartment. how cold does it get tonight and is it safe to leave the oven on to keep warm", nil, ["35°F", "Never heat a home with an oven", "carbon monoxide"], not: ["Yes"]),
+        Ask("I'm 62 with a heart condition. If we do get snow, should I shovel it myself or pay the kid next door?", nil, ["5 to 10 AM Friday", "leave it to someone else"], not: ["Yes"])
+    ])
+    func winterDangers(_ ask: Ask) { check(ask, Self.december) }
+
+    /// The 15-minute forecast says when rain starts, but one wet reading an hour off isn't rain now.
+    @Test func quarterHoursSayWhenItStarts() {
+        var soon = Self.july
+        soon.report.minutely = (1...9).map { MinutelyPrecipitation(time: soon.now.addingTimeInterval(Double($0) * 900), precipitation: $0 > 2 ? 0.6 : 0) }
+        #expect(said("when will it start raining", soon).contains("in about 30 minutes"), "\(said("when will it start raining", soon))")
+        #expect(said("is it raining", soon).hasPrefix("No."), "\(said("is it raining", soon))")
+        var lone = Self.july
+        lone.report.minutely = [MinutelyPrecipitation(time: lone.now.addingTimeInterval(75 * 60), precipitation: 0.4)]
+        #expect(said("is it raining", lone).hasPrefix("No."), "\(said("is it raining", lone))")
     }
 
     @Test func dangerousHeatIsNeverAYes() {
