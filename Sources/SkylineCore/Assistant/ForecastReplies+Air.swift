@@ -40,6 +40,8 @@ extension ForecastReplies {
         let isNow = !isDark && (q.period?.shape == .now || (q.period == nil && !q.asksWhen && !q.isYesNo && v.report.current.isDay))
         let strong = runs(hours.filter { index($0) >= 2.5 }).first
         let lasts = strong.flatMap { run in run.last.map { last in run[0].time <= v.now.addingTimeInterval(3600) ? "It stays at 3 or more until \(v.at(last.time))" : "It's 3 or more from \(v.range(run[0].time, last.time))" } }
+        // "Sunscreen seems pointless today."
+        if q.asksToSkip, !q.isYesNo, let peak = hours.max(by: { index($0) < index($1) }), index(peak) >= 2.5 { return say(nil, "Wear it. The UV index reaches \(Int(index(peak).rounded())) \(p.phrase) (\(Self.uvWord(index(peak))))", lasts) }
         if isNow, let now = v.report.current.uvIndex { return say(nil, "The UV index is \(Int(now.rounded())) right now (\(Self.uvWord(now)))", now >= 2.5 ? lasts : uvPeak(hours, over: now + 1.5)) }
         guard let peak = hours.max(by: { index($0) < index($1) }) else {
             guard let day = v.dailies(p.start, p.end).filter({ $0.uvIndexMax != nil }).max(by: { ($0.uvIndexMax ?? 0) < ($1.uvIndexMax ?? 0) }), let top = day.uvIndexMax else {
@@ -56,8 +58,10 @@ extension ForecastReplies {
         }
         if p.shape == .hour { return say(index(peak) >= 2.5 ? .yes : .no, "The UV index is \(top) \(p.phrase) (\(Self.uvWord(index(peak))))",
                                                index(peak) >= 7.5 && AskQuestion.matches(#"\b(burn\w*|skin|kids?|baby|toddler|\d+ (yr|year)s?[- ]old)\b"#, q.message) ? "Bare skin burns quickly in that, so use shade, a hat, and SPF 30 or higher" : nil) }
-        if index(peak) < 2.5 { return say(.no, "The UV index \(q.isYesNo ? "only " : "")reaches \(top) \(p.phrase), which is low") }
-        return say(.yes, "The UV index reaches \(top) \(p.phrase) (\(Self.uvWord(index(peak))))", p.shape == .days ? nil : lasts)
+        // "Can I skip sunscreen?" is the opposite question.
+        let isSkipping = q.asksToSkip || q.asksFine
+        if index(peak) < 2.5 { return say(isSkipping ? .yes : .no, "The UV index \(q.isYesNo ? "only " : "")reaches \(top) \(p.phrase), which is low") }
+        return say(isSkipping ? .no : .yes, "The UV index reaches \(top) \(p.phrase) (\(Self.uvWord(index(peak))))", p.shape == .days ? nil : lasts)
     }
 
     // MARK: Air quality

@@ -79,6 +79,9 @@ public enum ForecastAssistantCopy {
         }
     }
 
+    /// Something that could hurt someone, and that no rule here knows about.
+    static let notWeather = "I can only speak for the weather, and this could be about someone's safety. If anyone is hurt or in danger, call 911. Otherwise, ask someone who knows, like a doctor or your fire department."
+
     /// A question the forecast does not cover. No temperature or other unrelated fact.
     public static func uncovered() -> String {
         "I can't answer that from the forecast. Try asking about rain or snow, sun and clouds, what to wear, the best day for something, or the weekend."
@@ -917,6 +920,12 @@ public protocol ForecastAssistantProvider: Sendable {
     func availability() -> ForecastAssistantAvailability
     /// What this question needs from the weather. Throws when the model can't say.
     func read(_ question: String) async throws -> AskReading
+    /// Whether going ahead could hurt someone, for a reason the weather doesn't decide. See `AskRisk`.
+    func risk(_ question: String) async throws -> AskRisk
+}
+
+public extension ForecastAssistantProvider {
+    func risk(_ question: String) async throws -> AskRisk { .ordinary }
 }
 
 public enum ForecastAssistantSession {
@@ -940,18 +949,24 @@ public enum ForecastAssistantSession {
         let last = earlier.suffix(6).reduce(nil) { AskQuestion($1, snapshot).following($0) }
         let asked = AskQuestion(trimmed, snapshot).following(last)
         let (draft, isSettled) = ForecastAnswers.answer(asked, snapshot)
+        var turn = ForecastAssistantTurn(text: draft.spoken, grounded: draft.canAnswer)
         // Most questions are settled by the forecast itself. The model helps with the plans no rule knows about.
-        guard !isSettled, let reading = await readByModel(trimmed, provider, within: patience) else {
-            return .answered(ForecastAssistantTurn(text: draft.spoken, grounded: draft.canAnswer), provider: kind)
+        if !isSettled, let reading = await model(within: patience, { try await provider.read(AskReading.prompt(trimmed)) }) {
+            turn = ForecastAssistantTurn(text: ForecastReplies(asked).answer(reading).text, grounded: true)
         }
-        return .answered(ForecastAssistantTurn(text: ForecastReplies(asked).answer(reading).text, grounded: true), provider: kind)
+        // A go-ahead for something no rule recognized gets a second look. Without one, it isn't given.
+        if ForecastReplies(asked).needsSecondLook(turn.text) {
+            let risk = await model(within: patience) { try await provider.risk(AskRisk.prompt(trimmed, after: earlier.last)) }
+            if risk != .ordinary { turn.text = ForecastReplies(asked).withoutGoAhead(turn.text, risk) }
+        }
+        return .answered(turn, provider: kind)
     }
 
-    /// What the model made of the question, or nil when it fails or takes too long. A stuck model is left behind,
-    /// because waiting for it to stop would still be waiting.
-    private static func readByModel(_ question: String, _ provider: any ForecastAssistantProvider, within limit: Duration) async -> AskReading? {
-        let (results, inbox) = AsyncStream.makeStream(of: AskReading?.self)
-        let work = Task { inbox.yield(try? await provider.read(AskReading.prompt(question))) }
+    /// What the model says, or nil when it fails or takes too long. A stuck model is left behind, because waiting for it
+    /// to stop would still be waiting.
+    private static func model<Answer: Sendable>(within limit: Duration, _ ask: @escaping @Sendable () async throws -> Answer) async -> Answer? {
+        let (results, inbox) = AsyncStream.makeStream(of: Answer?.self)
+        let work = Task { inbox.yield(try? await ask()) }
         let alarm = Task {
             try? await Task.sleep(for: limit)
             inbox.yield(nil)

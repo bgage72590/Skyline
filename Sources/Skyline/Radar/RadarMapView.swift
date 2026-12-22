@@ -998,6 +998,9 @@ final class RadarLayerView: NSView {
         let level2ID = UUID()
         var sweeps: [Level2Sweep?]
         var mrms: [MRMSField?]
+        /// The file each scan above came from. A newer list of frames takes over the scans they share, so a
+        /// reload every few minutes downloads one scan instead of the whole loop.
+        var volumes: [String?]
         var level2Task: Task<Void, Never>?
         var mrmsTask: Task<Void, Never>?
 
@@ -1015,6 +1018,14 @@ final class RadarLayerView: NSView {
             provisional = Array(repeating: [], count: frames.count)
             sweeps = Array(repeating: nil, count: frames.count)
             mrms = Array(repeating: nil, count: frames.count)
+            volumes = Array(repeating: nil, count: frames.count)
+        }
+
+        /// The scans held here, by file.
+        func held<Scan>(_ scans: [Scan?]) -> [String: Scan] {
+            var out: [String: Scan] = [:]
+            for (scan, volume) in zip(scans, volumes) { if let scan, let volume { out[volume] = scan } }
+            return out
         }
 
         /// A Level II sweep or an MRMS field replaces that frame's tiles. The two are never drawn together.
@@ -1271,6 +1282,9 @@ final class RadarLayerView: NSView {
         if ids == (pending ?? active)?.frames.map(\.id), maxZ == self.maxZ { return }
         self.maxZ = maxZ
         let generation = Generation(frames: frames)
+        let last = [active, pending].compactMap { $0 }
+        let sweeps = last.reduce(into: [String: Level2Sweep]()) { all, g in all.merge(g.held(g.sweeps)) { $1 } }
+        let fields = last.reduce(into: [String: MRMSField]()) { all, g in all.merge(g.held(g.mrms)) { $1 } }
         if active == nil || frames.isEmpty || active?.frames.isEmpty == true {
             pending = nil
             dropAhead()
@@ -1283,13 +1297,13 @@ final class RadarLayerView: NSView {
         zoom = 0
         updateTiles(allowZoomChange: true)
         showTarget(animated: false)
-        startLevel2(generation)
-        startMRMS(generation)
+        startLevel2(generation, known: sweeps)
+        startMRMS(generation, known: fields)
     }
 
     /// Site frames decode Level II in the background. Tiles stay up until a sweep arrives, and stay up
     /// if the volume is gone or the decode fails.
-    private func startLevel2(_ g: Generation) {
+    private func startLevel2(_ g: Generation, known: [String: Level2Sweep]) {
         guard let site = g.frames.lazy.compactMap({ Level2FrameLoader.siteID($0.urlTemplate) }).first else {
             let composite = g.frames.contains { $0.urlTemplate.contains("USCOMP") }
             SkylineLog.radarLevel2("radar level2 source=iem reason=\(composite ? "composite" : "no-site")")
@@ -1299,27 +1313,29 @@ final class RadarLayerView: NSView {
             SkylineLog.radarLevel2("radar level2 site=\(site) source=iem reason=unknown-site")
             return
         }
-        SkylineLog.radarLevel2("radar level2 site=\(station.icao) reason=start frames=\(g.frames.count)")
+        SkylineLog.radarLevel2("radar level2 site=\(station.icao) reason=start frames=\(g.frames.count) kept=\(known.count)")
         let frames = g.frames
         let shown = shownIndex(g)
         let id = g.level2ID
         g.level2Task = Task { [weak self] in
             let stream = Level2FrameLoader.sweeps(frames: frames, icao: station.icao,
-                                                  latitude: station.latitude, longitude: station.longitude, shown: shown)
+                                                  latitude: station.latitude, longitude: station.longitude, shown: shown, known: known)
             for await loaded in stream {
                 let index = loaded.index
                 let sweep = loaded.sweep
+                let volume = loaded.volume
                 DispatchQueue.main.async { [weak self] in
-                    self?.installSweep(sweep, frame: index, generation: id)
+                    self?.installSweep(sweep, volume: volume, frame: index, generation: id)
                 }
             }
         }
     }
 
-    private func installSweep(_ sweep: Level2Sweep, frame i: Int, generation id: UUID) {
+    private func installSweep(_ sweep: Level2Sweep, volume: String, frame i: Int, generation id: UUID) {
         guard let g = [active, pending].compactMap({ $0 }).first(where: { $0.level2ID == id }),
               g.sweeps.indices.contains(i), g.sweeps[i] == nil else { return }
         g.sweeps[i] = sweep
+        g.volumes[i] = volume
         let removed = g.tiles[i].count
         g.tiles[i] = [:]
         g.requested[i] = []
@@ -1481,27 +1497,29 @@ final class RadarLayerView: NSView {
     }
 
     /// National frames decode MRMS in the background. The IEM composite stays up until a field arrives.
-    private func startMRMS(_ g: Generation) {
+    private func startMRMS(_ g: Generation, known: [String: MRMSField]) {
         guard g.frames.contains(where: { MRMSFrameLoader.isComposite($0.urlTemplate) }) else { return }
         let frames = g.frames
         let shown = shownIndex(g)
         let id = g.level2ID
         g.mrmsTask = Task { [weak self] in
-            let stream = MRMSFrameLoader.fields(frames: frames, shown: shown)
+            let stream = MRMSFrameLoader.fields(frames: frames, shown: shown, known: known)
             for await loaded in stream {
                 let index = loaded.index
                 let field = loaded.field
+                let volume = loaded.volume
                 DispatchQueue.main.async { [weak self] in
-                    self?.installMRMS(field, frame: index, generation: id)
+                    self?.installMRMS(field, volume: volume, frame: index, generation: id)
                 }
             }
         }
     }
 
-    private func installMRMS(_ field: MRMSField, frame i: Int, generation id: UUID) {
+    private func installMRMS(_ field: MRMSField, volume: String, frame i: Int, generation id: UUID) {
         guard let g = [active, pending].compactMap({ $0 }).first(where: { $0.level2ID == id }),
               g.mrms.indices.contains(i), g.mrms[i] == nil, g.sweeps[i] == nil else { return }
         g.mrms[i] = field
+        g.volumes[i] = volume
         let removed = g.tiles[i].count
         g.tiles[i] = [:]
         g.requested[i] = []

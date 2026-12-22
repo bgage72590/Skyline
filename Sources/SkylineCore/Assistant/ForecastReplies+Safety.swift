@@ -6,20 +6,81 @@ import Foundation
 /// and homes without air conditioning, New York City Emergency Management on basement homes, the EPA's AirNow on asthma,
 /// the American Heart Association on shoveling, the veterinarians' AVMA on pets, and the USDA on food.
 extension ForecastReplies {
+    /// They come after the danger check, which covers what's never safe.
     func safety() -> Reply? {
-        let rules: [() -> Reply?] = [illness, parkedCar, food, floodwater, fumes, basementHome, lightning, tornado, shoveling, homeHeat, pregnancy, asthma, exposure]
+        let rules: [() -> Reply?] = [overYet, illness, food, basementHome, lightning, tornado, shoveling, homeHeat, pregnancy, exposure]
         for rule in rules {
-            if let reply = rule() { return reply }
+            if var reply = rule() { reply.isChecked = true; return reply }
         }
-        return nil
+        return asthma()
     }
 
-    private var asksDanger: Bool { q.has(#"\b(dangerous|risky|unsafe|bad)\b"#) }
+    /// Whether one of these, or the danger check, has something to say.
+    var isAboutSafety: Bool { danger() != nil || safety() != nil }
+
+    /// Whether the answer is a warning about something that could hurt someone.
+    var isWarning: Bool { danger() != nil || answer().map { $0.isChecked && $0.yes != true } ?? false }
+
+    /// "And should I bring a jacket?" has moved on.
+    static let newSubject = #"\b(jackets?|coats?|umbrellas?|wear|sunscreen|sunrise|sunset|moon|pollen|weekend|forecast|weather|car wash|lawn|garden|tomatoes|laundry|flights?)\b"#
+
+    // MARK: Is it over?
+
+    /// "Is the heat over yet?", "has the thunder stopped?" A yes sends people back out, so it has to hold for all of the time asked about.
+    private func overYet() -> Reply? {
+        guard q.isYesNo, !q.asksWhen, q.days.count < 2,
+              let kind = AskQuestion.groups(#"\b(?:is|are|has|have|did|will|does) (?:all )?(?:the |this |that )?(?:\w+ ){0,2}?(heat|cold|freeze|thunder\w*|lightning|winds?|gusts?|windstorm)(?: (?:wave|snap|spell|weather|storm|advisory))? (?:\w+ ){0,2}?(?:over|done|gone|finished|pass(?:ed)?|end(?:ed)?|stop(?:ped)?|let up|break|broken?|broke|eased?|die|died|calm|calmed|moved? (?:out|on|off|away))\b"#, q.raw)?[1],
+              !q.raw.contains(" advisory "), !q.has(#"\b(worst|hottest|coldest|windiest)\b"#) else { return nil }
+        let p = span, hours = v.hours(p.start, p.end)
+        func feels(_ hour: HourlyForecast) -> Double { hour.apparentTemperature ?? hour.temperature }
+        func alert(_ words: String...) -> WeatherAlert? { v.report.activeAlerts(at: v.now).first { hit in words.contains { hit.event.lowercased().contains($0) } && (hit.endTime ?? .distantFuture) > p.start } }
+        /// The first later day that's out of it.
+        func relief(_ isBad: (HourlyForecast) -> Bool) -> Date? {
+            v.dailies(p.end, ahead.end).first { day in
+                let hours = v.hours(day.date, day.date.addingTimeInterval(86_400))
+                return hours.count > 12 && !hours.contains(where: isBad)
+            }?.date
+        }
+        switch kind {
+        case "heat":
+            guard let hottest = hours.max(by: { feels($0) < feels($1) }) else { return nil }
+            let warning = alert("heat")
+            if f(feels(hottest)) >= 90 || warning != nil {
+                return say(.no, "It feels like \(v.temp(feels(hottest))) around \(v.at(hottest.time))", warning.map(alertLine), relief { f(feels($0)) >= 90 }.map { "It eases \(v.day($0))" })
+            }
+            if let back = v.hours(p.end, p.end.addingTimeInterval(3 * 86_400)).first(where: { f(feels($0)) >= 95 }) { return say(nil, "Only for now. It feels like \(v.temp(feels(hottest))) at most \(p.phrase), and \(v.temp(feels(back))) by \(v.at(back.time))") }
+            return say(.yes, "It feels like \(v.temp(feels(hottest))) at most \(p.phrase)")
+        case "cold", "freeze":
+            guard let coldest = hours.min(by: { feels($0) < feels($1) }) else { return nil }
+            let warning = alert("cold", "chill", "freeze"), limit = kind == "freeze" ? 32.0 : 25
+            if f(feels(coldest)) <= limit || warning != nil {
+                return say(.no, "It feels like \(v.temp(feels(coldest))) around \(v.at(coldest.time))", warning.map(alertLine), relief { f(feels($0)) <= limit }.map { "It eases \(v.day($0))" })
+            }
+            return say(.yes, "It feels like \(v.temp(feels(coldest))) at the coldest \(p.phrase)")
+        case let kind where kind.hasPrefix("thunder") || kind == "lightning":
+            let wait = "Stay inside until 30 minutes after the last thunder"
+            if p.start <= v.now, underway?.kind == .storms || v.report.current.condition.category == .thunderstorm || alert("thunderstorm", "tornado") != nil { return say(.no, "It's still storming", whenItEnds, wait) }
+            let within = AskPeriod(shape: .hours, start: p.start, end: max(p.end, p.start.addingTimeInterval(12 * 3600)), name: p.name)
+            if let next = spells(in: within).first(where: { $0.kind == .storms }) { return say(.no, v.says(shown(next, p), chance: next.chance), wait) }
+            return say(.yes, "No thunderstorms show up \(q.period == nil ? "for the rest of today" : p.phrase)", "Give it 30 minutes after the last thunder before you go back out")
+        default:
+            guard let wind = v.wind(p.start, p.end) else { return nil }
+            let warning = alert("wind")
+            if wind.gust >= 56 || warning != nil {
+                return say(.no, "Gusts reach \(v.speed(wind.gust))\(wind.gustAt.map { " around \(v.at($0))" } ?? "")", warning.map(alertLine), v.gusty(p.start, ahead.end, over: 48).map { "It eases after \(v.at($0.1))" })
+            }
+            // It never was windy.
+            guard wind.gust >= 40 else { return nil }
+            return say(.yes, "Gusts stay under \(v.speed(wind.gust + 1)) \(p.phrase)")
+        }
+    }
+
+    private var isRisky: Bool { q.has(#"\b(dangerous|risky|unsafe|bad)\b"#) }
 
     /// A flat no, whether the question was "can I?", "how long can I?", or "is it dangerous to?"
     private func never(_ lead: String = "", _ sentences: String?...) -> Reply {
-        let opening = q.isChoice ? nil : !q.isYesNo ? "Don't\(lead)" : asksDanger ? "Yes" : "No\(lead)"
-        return Reply(text: ([opening] + sentences).compactMap { $0 }.map(Self.sentence).joined(separator: " "), yes: q.isYesNo && !q.isChoice ? asksDanger : nil)
+        let opening = q.isChoice ? nil : !q.isYesNo ? "Don't\(lead)" : isRisky ? "Yes" : "No\(lead)"
+        return Reply(text: ([opening] + sentences).compactMap { $0 }.map(Self.sentence).joined(separator: " "), yes: q.isYesNo && !q.isChoice ? isRisky : nil)
     }
 
     // MARK: Feeling ill
@@ -70,33 +131,7 @@ extension ForecastReplies {
         return nil
     }
 
-    // MARK: Cars, food, and water
-
-    private func parkedCar() -> Reply? {
-        guard q.has(#"\b(in|inside) (the |my |a |our |his |her |their )?(\w+ )?(car|truck|van|minivan|suv|vehicle|trunk)\b"#) else { return nil }
-        let p = span
-        let temps = v.hours(p.start, p.end).map(\.temperature)
-        guard let low = temps.min(), let high = temps.max() else { return nil }
-        if q.has(#"\b(bab(y|ies)|kids?|child|children|toddlers?|infant|newborn|son|daughter|grandkids?|grandson|granddaughter|dogs?|puppy|cats?|kittens?|pets?)\b"#),
-           q.has(#"\b(leave|leaving|left|wait\w*|stay\w*|sit\w*|sleep\w*|keep|alone)\b"#) {
-            let rise = v.units.temperature == .fahrenheit ? "20°F" : "11°C"
-            return never(", not even for a few minutes", f(high) < 50 ? "A parked car soon gets as cold as the air outside, and it only reaches \(v.temp(high)) \(p.phrase)"
-                         : "A parked car can heat up \(rise) in 10 minutes, even with the windows cracked, and it's \(v.temps(low, high)) outside \(p.phrase)")
-        }
-        if q.has(#"\b(sleep\w*|nap|spend the night|crash|camp)\b"#), q.has(#"\b(in|inside) (the |my |a |our |his |her |their )?(\w+ )?(car|truck|van|minivan|suv|vehicle)\b"#) {
-            let feel = f(low) < 40 ? "A parked car gets about as cold as the air outside, and it drops to \(v.temp(low)) \(p.phrase)" : f(high) >= 80 ? "A parked car stays hotter than the air outside, and it's \(v.temps(low, high)) \(p.phrase)" : "It's \(v.temps(low, high)) \(p.phrase)"
-            return say(f(low) < 25 || f(high) >= 88 ? .no : f(low) < 40 || f(high) >= 80 ? .maybe : .yes, feel, "Don't sleep with the engine running, because the exhaust can build up inside")
-        }
-        guard q.has(#"\b(leave|leaving|left|keep|store)\b"#) else { return nil }
-        let isHot = f(high) >= 70, hotter = "A parked car gets much hotter than the \(v.temp(high)) outside"
-        if q.has(#"\b(food|groceries|meat|chicken|fish|seafood|milk|dairy|cheese|eggs|leftovers|cake|turkey|ham)\b"#), f(high) > 40 {
-            return isHot ? say(.no, "\(hotter), and chilled food can spoil within an hour")
-                : say(.maybe, "It gets to \(v.temp(high)) \(p.phrase), and chilled food is only safe for about 2 hours above \(mark(40))")
-        }
-        if isHot { return say(.no, "\(hotter), so take out anything heat can ruin") }
-        if low <= 0 { return say(.maybe, "It drops to \(v.temp(low)) \(p.phrase), so take out anything that can freeze") }
-        return say(.yes, "It's \(v.temps(low, high)) \(p.phrase), so heat and cold shouldn't hurt anything")
-    }
+    // MARK: Food and floods
 
     /// "How long can the potato salad sit out?" The USDA's rule is 2 hours, or 1 above 90°F.
     private func food() -> Reply? {
@@ -110,23 +145,6 @@ extension ForecastReplies {
         if f(high) < 70 { return say(.no, "\(range), and chilled food is only safe for about 2 hours above \(mark(40))", "On ice in a cooler it keeps longer") }
         let melts = q.has(#"\b(cake|cheesecake|buttercream|dessert|melt\w*)\b"#) && f(high) >= 75 ? "Frosting softens in that, so keep it inside or on ice until it's time" : nil
         return say(nil, "No more than 2 hours, or 1 hour once it's above \(mark(90))", range, melts ?? "Past that, throw it out. On ice in a cooler it keeps longer")
-    }
-
-    private func floodwater() -> Reply? {
-        guard q.has(#"\b(driv\w*|walk\w*|go|going|get|cross\w*|wade|rid(e|ing))\b.*\b(through|across|over|into|in|if)\b.*\b(flood(ed|ing|s|waters?)?|(standing|high|moving|deep) water|water (on|over|across) the road)\b"#), !q.has(#"\b(basement|sump)\b"#) else { return nil }
-        let alert = v.report.activeAlerts(at: v.now).first { $0.event.lowercased().contains("flood") }
-        return never("", "Turn around instead. \(v.units.distance == .miles ? "A foot" : "About 30 cm") of moving water can carry off most cars, and you can't tell how deep it is by looking", alert.map(alertLine))
-    }
-
-    private func fumes() -> Reply? {
-        guard !q.has(AskQuestion.inOrOut), q.has(#"\b(inside|indoors|in (the |my |our |a )?(garage|house|basement|shed|tent|apartment|kitchen|living room))\b"#) else { return nil }
-        let isGenerator = q.has(#"\b(run|use|start|put|keep|have|turn on)\b.*\bgenerator\b"#)
-        let isGrill = q.has(#"\b(i|we) (grill|bbq|barbecue)\b|\b(grilling|barbecuing)\b|\b(use|light|cook\w*|start|fire up)\b.*\b(grill|bbq|barbecue|charcoal|hibachi|camp ?stove|fire ?pit|smoker)\b"#)
-        let isEngine = q.has(#"\b(warm\w* up|idl(e|ing)|running)\b.*\b(car|truck|engine|mower|snow ?blower)\b|\b(car|truck|engine|mower|snow ?blower)\b.*\b(warm\w* up|idl(e|ing)|running)\b"#)
-        guard isGenerator || isGrill || isEngine else { return nil }
-        let feet = v.units.distance == .miles ? "20 feet" : "6 meters"
-        return never("", "It gives off carbon monoxide, which can build up and kill indoors, even with a door open",
-                     isGenerator ? "Run it outside, at least \(feet) from the house" : isGrill ? "Use it outside only" : "Pull it outside first")
     }
 
     /// "Could anything flood us this week? I'm in a basement apartment." Basements fill first and fastest.
@@ -170,26 +188,34 @@ extension ForecastReplies {
         guard q.has(#"\btornado(es)?\b"#), q.has(#"\b(what|where|how) (should|do|can) (i|we|you)\b|\b(shelter|take cover|safest)\b"#) else { return nil }
         let active = v.report.activeAlerts(at: v.now).first { $0.event.lowercased().contains("tornado") }.map(alertLine)
         return say(nil, active, "Go to a basement, or an inside room on the lowest floor, and stay away from windows",
-                   active == nil ? "There's no tornado watch or warning for \(place) right now" : nil)
+                   active == nil ? noAlert("tornado watch or warning") : nil)
     }
 
     /// "Should my dad be out shoveling? He's 74."
     private func shoveling() -> Reply? {
-        guard q.has(#"\bshovel\w*\b"#), q.has(#"\b(safe|dangerous|risky|ok|okay|heart|elderly|older|old|pregnant|dad|father|mom|mother|grand\w+|husband|wife|parents?|bad back|[6-9]\d)\b"#) else { return nil }
+        guard said(#"\bshovel\w*\b"#), said(#"\b(stents?|cardiolog\w*|surgery|along|out of shape|safe|dangerous|risky|ok|okay|heart|elderly|older|old|pregnant|dad|father|mom|mother|grand\w+|husband|wife|parents?|bad back|[6-9]\d)\b"#) else { return nil }
         let p = q.period ?? ahead
         let snow = v.spells(p.start, p.end).filter { $0.isFrozen && $0.chance >= ForecastVoice.possible }.max { $0.snowCM < $1.snowCM }
+        if said(#"\b(?:heart|stents?|bypass|pacemaker|cardiolog\w*|blood pressure|surgery|stroke|pregnan\w*|months along|doctor (?:said|says|told))\b"#) {
+            return refuse("", "Shoveling is hard on the heart, and worse in the cold, so leave it to someone else, even if it's only a little", snow.map { all in v.says(whole(all), chance: all.chance) + (v.amount(all).map { ", with \($0)" } ?? "") })
+        }
         return say(nil, snow.map { all in v.says(whole(all), chance: all.chance) + (v.amount(all).map { ", with \($0)" } ?? "") } ?? "There's no snow in the forecast \(q.period?.phrase ?? horizon)",
                    "Shoveling is hard on the heart, so anyone with heart trouble, high blood pressure, or little regular exercise should leave it to someone else")
     }
 
     /// "Grandma has no AC, will she be ok?", "our furnace is out, how cold will it get?"
     private func homeHeat() -> Reply? {
-        let ac = #"(ac|a/c|air ?condition\w*|power)"#, heat = #"(heat|heating|heater|furnace|boiler|power)"#, out = #"( (is|are|has been|just|went|has|still))* (out|off|broken?|broke|down|died|dead|not working|quit)\b"#
-        func lost(_ thing: String) -> Bool { q.has(#"\b(no|without|lost|((does|do|did) not|doesn't|don't|didn't) have)( \w+)? "# + thing + #"\b"#) || q.has(#"\b"# + thing + out) }
+        let ac = #"(ac|a/c|air ?condition\w*|power)"#, heat = #"(heat pump|heat|heating|heater|furnace|boiler|power)"#, out = #"( (is|are|has been|just|went|has|still))* (out|off|broken?|broke|down|died|dead|not working|quit)\b"#
+        // The whole message counts here: "she has no AC, but she's used to it. No need to drive over?"
+        func has(_ pattern: String) -> Bool { q.has(pattern) || said(pattern) }
+        func lost(_ thing: String) -> Bool { has(#"\b(no|without|lost|((does|do|did) not|doesn't|don't|didn't) have)( \w+)? "# + thing + #"\b"#) || has(#"\b"# + thing + out) }
         // "My dad is 79 and won't run his AC."
         let isRefusing = q.has(#"\b(will not|refuses? to|does not|never|hates? to|does not like to) (run|use|turn on|put on)( (his|her|their|the|an?|any))? (ac|a/c|air ?condition\w*)\b|\b(only|just) (has|have|uses?|using|got) (a |the )?(box |ceiling |window )?fans?\b"#) && !q.has(#"\bturn(ing)?( \w+){0,2} (ac|a/c|air ?condition\w*)? ?off\b"#)
-        guard q.has(#"\b(ok|okay|safe|fine|dangerous|risky|worr(y|ied)|survive|bad|too (hot|cold)|how (hot|warm|cold))\b"#) || isRefusing, lost(ac) || lost(heat) || isRefusing, !q.has(#"\b(lose|will (the|my|our) (power|electricity)|outages?)\b"#) else { return nil }
+        let isOut = (lost(ac) || lost(heat)) && !q.has(#"\b(if|when|car|truck)\b|\bturn(ing)?( \w+){0,2} (ac|a/c|air ?condition\w*|heat)? ?off\b"#)
+        guard q.has(#"\b(ok|okay|safe|fine|dangerous|risky|worr(y|ied)|survive|bad|too (hot|cold)|how (hot|warm|cold))\b"#) || isRefusing || isOut, lost(ac) || lost(heat) || isRefusing, !q.has(#"\b(lose|will (the|my|our) (power|electricity)|outages?)\b"#) else { return nil }
         var p = span
+        // "This afternoon", asked in the evening.
+        if p.end <= v.now.addingTimeInterval(1800) { p = AskPeriod(shape: .hours, start: v.now, end: v.now.addingTimeInterval(6 * 3600), name: "in the next few hours") }
         // No heat in the house: the night ahead matters as much as the day named.
         if lost(heat), !lost(ac), p.start > v.now, p.start < v.start(ofDay: 2) { p.start = v.now }
         // Living without air conditioning is about the next few days, not tonight.
@@ -202,13 +228,13 @@ extension ForecastReplies {
         if lost(ac) || isRefusing, f(hottest.1) >= 90 {
             let nights = isDays ? "The nights only get down to \(v.temp(coldest.0.temperature)), and a room without air conditioning stays warmer than that" : nil
             let isOther = q.isTender || q.has(#"\b(he|she|they|him|her|mom|dad|mother|father|parents?|grand\w+|neighbor|aunt|uncle)\b"#)
-            let leansBad = asksDanger || q.asksTrouble || q.has(#"\benough (that|to|for)\b"#), leansFine = q.asksFine || q.has(#"\b(can|could|may) (i|we|he|she|they)\b"#)
+            let leansBad = isRisky || q.asksTrouble || q.has(#"\benough (that|to|for)\b"#), leansFine = q.asksFine || q.has(#"\b(can|could|may) (i|we|he|she|they)\b"#)
             return say(q.isChoice ? nil : leansBad ? .yes : leansFine ? .no : nil, "It could be dangerous. It feels like \(v.temp(hottest.1)) around \(v.at(hottest.0.time))", nights,
                        "A fan won't prevent heat illness in that, so \(isOther ? "get them" : "spend the hottest hours") somewhere with air conditioning, like a library or a cooling center",
                        isOther ? "Check on them at least twice a day" : nil)
         }
         if lost(ac), p.isNight, f(coldest.0.temperature) >= 70 {
-            return say(q.isChoice ? nil : asksDanger ? .maybe : .unlikely, "It feels like \(v.temp(hottest.1)) around \(v.at(hottest.0.time)), and the low is only \(v.temp(coldest.0.temperature))", "A room without air conditioning usually stays warmer than that",
+            return say(q.isChoice ? nil : isRisky ? .maybe : .unlikely, "It feels like \(v.temp(hottest.1)) around \(v.at(hottest.0.time)), and the low is only \(v.temp(coldest.0.temperature))", "A room without air conditioning usually stays warmer than that",
                        q.isTender ? "Heat is harder on babies and older people, so a room with air conditioning is safer" : nil)
         }
         if lost(heat), coldest.0.temperature <= 4.5 {
@@ -230,7 +256,7 @@ extension ForecastReplies {
             let bad = v.dailies(v.now, ahead.end).compactMap { day in v.hours(max(v.now, day.date), day.date.addingTimeInterval(86_400)).map { $0.apparentTemperature ?? $0.temperature }.max().flatMap { f($0) >= 95 ? "\(v.day(day.date)) (feels like \(v.temp($0)))" : nil } }
             if !bad.isEmpty { return say(nil, Self.list(bad), "Heat illness can come on sooner in pregnancy, so on days you do go out, carry water and rest somewhere cool. Get medical care right away if you feel dizzy, sick, or overheated", alertNote(after: v.now)) }
         }
-        return say(nil, "Go easy. It feels like \(v.temp(feel)) around \(v.at(hottest.time))\(q.has(#"\b(subway|platforms?|station)\b"#) ? ", and a subway platform can be hotter still" : "")",
+        return say(nil, "\(f(feel) >= 100 ? "Better to skip it, or move it inside" : "Go easy"). It feels like \(v.temp(feel)) around \(v.at(hottest.time))\(q.has(#"\b(subway|platforms?|station)\b"#) ? ", and a subway platform can be hotter still" : "")",
                    "Heat illness can come on sooner in pregnancy, so carry water and rest somewhere cool. Get medical care right away if you feel dizzy, sick, or overheated", alertNote(after: p.start))
     }
 
@@ -292,10 +318,12 @@ extension ForecastReplies {
         func feels(_ hour: HourlyForecast) -> Double { hour.apparentTemperature ?? hour.temperature }
         guard let hottest = hours.max(by: { feels($0) < feels($1) }), let coldest = hours.min(by: { feels($0) < feels($1) }) else { return nil }
         func answer(_ safe: Verdict, _ sentences: String?...) -> Reply {
-            say(asksDanger || q.has(#"\bunsafe\b"#) ? safe.opposite : safe, (sentences + [alertNote(after: p.start)]).compactMap { $0 }.map(Self.sentence).joined(separator: " "))
+            say(isRisky || q.has(#"\bunsafe\b"#) ? safe.opposite : safe, (sentences + [alertNote(after: p.start)]).compactMap { $0 }.map(Self.sentence).joined(separator: " "))
         }
         let hot = "It feels like \(v.temp(feels(hottest))) around \(v.at(hottest.time))", cold = "It feels like \(v.temp(feels(coldest))) around \(v.at(coldest.time))"
         let wet = spells(in: p).first { $0.isLikely && ($0.kind == .storms || $0.kind == .ice) }.map { tell($0, p) }
+        // What's happening now comes before what the afternoon will feel like.
+        if let wet, underway?.kind == .storms, p.start <= v.now { return answer(.no, "Not while it's storming", wet, "Stay inside until 30 minutes after the last thunder") }
         if f(feels(hottest)) >= 103 { return answer(.no, "\(hot), which is dangerous", "Keep it short, drink water, and rest in the shade", wet) }
         if let wet { return answer(.no, "Not while it's storming", wet) }
         if f(feels(hottest)) >= 90 { return answer(.maybe, hot, "Drink water and take breaks in the shade") }

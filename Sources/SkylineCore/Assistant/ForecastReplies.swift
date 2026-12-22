@@ -12,6 +12,10 @@ struct ForecastReplies {
         var yes: Bool?
         /// False when no topic was recognised and this is only that day's forecast.
         var isSpecific = true
+        /// Written by a rule that already weighs the danger, so nothing has to look at it again.
+        var isChecked = false
+        /// The hours a yes is about, when it's not the whole time asked about: "7 to 9 AM looks good".
+        var window: AskPeriod?
     }
 
     enum Verdict {
@@ -35,6 +39,7 @@ struct ForecastReplies {
 
     /// Nil when nothing here covers the question.
     func answer() -> Reply? {
+        if let reply = danger() { return reply }
         guard !v.report.hourly.isEmpty, !v.report.daily.isEmpty else { return nil }
         if let converted = inOtherUnits() { return converted }
         guard var reply = safety() ?? explain() ?? (isDefinition ? nil : askedParts() ?? topic()), !reply.text.isEmpty else { return nil }
@@ -46,7 +51,7 @@ struct ForecastReplies {
         if let wind = missingWind(reply) { reply.text += " \(Self.sentence(wind))" }
         reply.text = tidy(reply.text)
         if q.isChoice { reply.yes = nil }
-        return reply
+        return checked(reply)
     }
 
     /// Past the last hour of rain a forecast covers, "dry" would only mean that nobody said. So anything about rain is
@@ -254,16 +259,17 @@ struct ForecastReplies {
         // "Tornado watch??" with only a heat advisory up: there isn't one, and here is what there is.
         if let hit = AskQuestion.groups(#"\b(tornado|(?:flash )?flood|wind|heat|freeze|frost|winter (?:storm|weather)|(?:severe )?thunderstorm|storm|hurricane|tropical storm|fog|air quality|blizzard|ice storm|snow squall|red flag|coastal flood)s? (?:watch(?:es)?|warnings?|advisor(?:y|ies)|alerts?)\b"#, q.text) {
             let kind = hit[1], same = active.filter { $0.event.lowercased().contains(kind) }
-            if same.isEmpty { return say(.no, "There's no \(kind) watch or warning for \(place) right now", active.isEmpty ? nil : "But \(Self.list(active.prefix(2).map(alertLine)))", ahead) }
+            if same.isEmpty { return say(v.report.knowsAlerts ? .no : nil, noAlert("\(kind) watch or warning"), active.isEmpty ? nil : "But \(Self.list(active.prefix(2).map(alertLine)))", ahead) }
             return say(.yes, Self.list(same.prefix(3).map(alertLine)))
         }
-        guard !active.isEmpty else { return say(.no, "There are no weather alerts for \(place) right now", ahead) }
+        guard !active.isEmpty else { return say(v.report.knowsAlerts ? .no : nil, v.report.knowsAlerts ? "There are no weather alerts for \(place) right now" : noAlert(""), ahead) }
         return say(.yes, Self.list(active.prefix(3).map(alertLine)))
     }
 
-    /// "a Wind Advisory is in effect until 6 PM today".
+    /// "a Wind Advisory is in effect until 6 PM today", or "starts at 7 PM today and runs until…" for one that hasn't started.
     func alertLine(_ alert: WeatherAlert) -> String {
         let article = "AEIOU".contains(alert.event.prefix(1).uppercased()) ? "an" : "a"
+        if alert.startsLater(at: v.now), let start = alert.startTime { return "\(article) \(alert.event) starts at \(v.at(start))\(alert.endTime.map { " and runs until \(v.at($0))" } ?? "")" }
         return "\(article) \(alert.event) is in effect\(alert.endTime.map { " until \(v.at($0))" } ?? "")"
     }
 
@@ -709,7 +715,7 @@ struct ForecastReplies {
         if let kind {
             let active = v.report.activeAlerts(at: v.now).filter { $0.event.lowercased().contains(kind) || (kind == "hurricane" && $0.event.lowercased().contains("tropical")) }
             if let first = active.first { return say(.yes, alertLine(first)) }
-            return say(.no, "There's no \(kind) watch or warning for \(place) right now", risk ?? strongest(p).map { tell($0, p) })
+            return say(v.report.knowsAlerts ? .no : nil, noAlert("\(kind) watch or warning"), risk ?? strongest(p).map { tell($0, p) })
         }
         // Thunder in the forecast comes and goes; hours apart it is another round.
         var rounds: [[HourlyForecast]] = []

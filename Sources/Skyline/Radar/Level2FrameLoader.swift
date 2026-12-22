@@ -7,6 +7,8 @@ enum Level2FrameLoader {
     struct Loaded: Sendable {
         var index: Int
         var sweep: Level2Sweep
+        /// The volume it came from, so the next list of frames can use it again.
+        var volume: String
     }
 
     private static let client = Level2Client()
@@ -18,11 +20,12 @@ enum Level2FrameLoader {
         return String(id)
     }
 
-    static func sweeps(frames: [RadarFrame], icao: String, latitude: Double, longitude: Double, shown: Int) -> AsyncStream<Loaded> {
+    /// `known` is what the last list of frames already downloaded, by volume. Only the new scans are fetched.
+    static func sweeps(frames: [RadarFrame], icao: String, latitude: Double, longitude: Double, shown: Int, known: [String: Level2Sweep]) -> AsyncStream<Loaded> {
         AsyncStream { continuation in
             let task = Task {
                 await produce(frames: frames, icao: icao, latitude: latitude, longitude: longitude,
-                              shown: shown, continuation: continuation)
+                              shown: shown, known: known, continuation: continuation)
                 continuation.finish()
             }
             continuation.onTermination = { _ in task.cancel() }
@@ -30,7 +33,7 @@ enum Level2FrameLoader {
     }
 
     private static func produce(frames: [RadarFrame], icao: String, latitude: Double, longitude: Double,
-                                shown: Int, continuation: AsyncStream<Loaded>.Continuation) async {
+                                shown: Int, known: [String: Level2Sweep], continuation: AsyncStream<Loaded>.Continuation) async {
         let volumes = await Level2Index.shared.volumes(icao: icao)
         if Task.isCancelled { return }
         let matched = Level2Catalog.match(times: frames.map(\.time), volumes: volumes)
@@ -38,7 +41,7 @@ enum Level2FrameLoader {
         var order: [Int] = []
         if frames.indices.contains(shown) { order.append(shown) }
         for i in frames.indices where i != shown && !frames[i].isForecast { order.append(i) }
-        let cache = SweepCache()
+        let cache = SweepCache(known)
         await withTaskGroup(of: Loaded?.self) { group in
             var cursor = 0
             var inflight = 0
@@ -57,7 +60,7 @@ enum Level2FrameLoader {
                         }
                         if let hit = await cache.get(volume.prefix) {
                             SkylineLog.radarLevel2("radar level2 site=\(icao) index=\(index) source=level2 volume=\(volume.prefix)")
-                            return Loaded(index: index, sweep: hit)
+                            return Loaded(index: index, sweep: hit, volume: volume.prefix)
                         }
                         guard let sweep = await load(volume: volume, latitude: latitude, longitude: longitude, qc: qcTemplate(frame)) else {
                             SkylineLog.radarLevel2("radar level2 site=\(icao) index=\(index) source=iem reason=decode-failed volume=\(volume.prefix)")
@@ -65,7 +68,7 @@ enum Level2FrameLoader {
                         }
                         await cache.set(volume.prefix, sweep)
                         SkylineLog.radarLevel2("radar level2 site=\(icao) index=\(index) source=level2 volume=\(volume.prefix) radials=\(sweep.radialCount)")
-                        return Loaded(index: index, sweep: sweep)
+                        return Loaded(index: index, sweep: sweep, volume: volume.prefix)
                     }
                 }
             }
@@ -80,7 +83,8 @@ enum Level2FrameLoader {
     }
 
     private actor SweepCache {
-        private var sweeps: [String: Level2Sweep] = [:]
+        private var sweeps: [String: Level2Sweep]
+        init(_ known: [String: Level2Sweep]) { sweeps = known }
         func get(_ prefix: String) -> Level2Sweep? { sweeps[prefix] }
         func set(_ prefix: String, _ sweep: Level2Sweep) { sweeps[prefix] = sweep }
     }

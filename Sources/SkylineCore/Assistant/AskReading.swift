@@ -85,7 +85,7 @@ extension ForecastReplies {
             reply = reading.isOutdoors || reading.needsClearSky ? decide(reading.activity(for: q)) : getThere()
         }
         reply.text = tidy(reply.text)
-        return reply
+        return checked(reply)
     }
 
     /// A plan that isn't outside only has to be reached, so all that matters is weather rough enough to slow anyone down.

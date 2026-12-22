@@ -181,11 +181,11 @@ public struct NWSPeriod: Codable, Hashable, Sendable {
 
 public enum NWSAlertParser {
     struct Raw: Decodable {
-        struct Feature: Decodable { var properties: Props; var geometry: GeoJSONGeometry? }
+        struct Feature: Decodable { var properties: Props; var geometry: Lossy<GeoJSONGeometry>? }
         struct Props: Decodable {
-            var affectedZones: [String]?
-            var id: String
-            var event: String
+            var affectedZones: Lossy<[String]>?
+            var id: String?
+            var event: String?
             var headline: String?
             var severity: String?
             var urgency: String?
@@ -193,38 +193,40 @@ public enum NWSAlertParser {
             var description: String?
             var instruction: String?
             var effective: String?
+            var onset: String?
             var expires: String?
             var ends: String?
             var senderName: String?
             var status: String?
             var messageType: String?
-            var references: [Reference]?
-            var parameters: Parameters?
+            var references: Lossy<[Lossy<Reference>]>?
+            var parameters: Lossy<Parameters>?
         }
         struct Reference: Decodable { var identifier: String }
         struct Parameters: Decodable { var VTEC: [String]? }
-        var features: [Feature]
+        var features: [Lossy<Feature>]
     }
 
-    /// Parses `/alerts/active` GeoJSON. Drops test/exercise messages and alerts that have already ended
+    /// Parses `/alerts/active` GeoJSON. A record that can't be read is skipped, so it can't hide the others. Drops test/exercise messages and alerts that have already ended
     /// at `now` (a cached response can outlive its warnings), sorts most severe first.
     public static func decode(_ data: Data, now: Date = Date()) throws -> [WeatherAlert] {
         let raw = try JSONDecoder().decode(Raw.self, from: data)
-        return raw.features
+        return raw.features.compactMap(\.value)
             .filter { ($0.properties.status ?? "Actual") == "Actual" }
             .map { f in
                 let p = f.properties
-                var alert = WeatherAlert(id: p.id, event: p.event, headline: p.headline,
+                var alert = WeatherAlert(id: p.id ?? "\(p.event ?? "")|\(p.effective ?? "")|\(p.areaDesc ?? "")", event: p.event ?? "Weather Alert", headline: p.headline,
                              severity: AlertSeverity(rawValue: p.severity ?? "") ?? .unknown,
                              urgency: p.urgency, areaDescription: p.areaDesc,
                              description: p.description, instruction: p.instruction,
                              effective: p.effective.flatMap(NWSDate.parse),
                              expires: p.expires.flatMap(NWSDate.parse),
                              ends: p.ends.flatMap(NWSDate.parse), senderName: p.senderName)
-                alert.polygons = f.geometry?.rings ?? []
-                alert.affectedZones = (p.affectedZones ?? []).compactMap(URL.init(string:))
-                alert.references = (p.references ?? []).map(\.identifier)
-                let vtec = (p.parameters?.VTEC ?? []).compactMap(VTEC.init)
+                alert.onset = p.onset.flatMap(NWSDate.parse)
+                alert.polygons = f.geometry?.value?.rings ?? []
+                alert.affectedZones = (p.affectedZones?.value ?? []).compactMap(URL.init(string:))
+                alert.references = (p.references?.value ?? []).compactMap { $0.value?.identifier }
+                let vtec = (p.parameters?.value?.VTEC ?? []).compactMap(VTEC.init)
                 // Same warning across updates: office.phenomenon.significance.number of the lines that are
                 // still in force (an upgrade's new warning gets a new key; the replaced watch line is skipped).
                 alert.trackingKeys = vtec.filter { !VTEC.ended.contains($0.action) && $0.action != "UPG" }.map(\.key)

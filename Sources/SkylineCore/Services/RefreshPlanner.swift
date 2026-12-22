@@ -56,7 +56,8 @@ public enum RefreshPlanner {
     /// Cities whose OM pair is due. `pairAges[id]` = age of the pair; nil = no pair.
     /// Background TTL-due applies whether the window is visible or hidden (Decision 2).
     /// Issuance-only due only when `windowVisible` (store only sets wantsIssuance then).
-    /// While hidden, notify cities use `notifyReuseTTL` for OM due-ness (Decision 2 N).
+    /// While hidden, a city that notifies is due every time: the service reuses its forecast for `notifyReuseHidden`
+    /// and only asks for warnings. Waiting for the forecast to age left a new warning unseen for up to 30 minutes.
     public static func due(now: Date = Date(),
                            cities: [WeatherLocation],
                            pairAges: [String: TimeInterval],
@@ -65,7 +66,6 @@ public enum RefreshPlanner {
                            forecastTTL: TimeInterval = WeatherService.TTL.forecast,
                            backgroundTTL: TimeInterval = WeatherService.TTL.effectiveBackground(),
                            windowVisible: Bool = true,
-                           notifyReuseTTL: TimeInterval = WeatherService.TTL.notifyReuseHidden,
                            notifyIDs: Set<String> = []) -> Due {
         var fresh: [String] = []
         var background: [String] = []
@@ -77,13 +77,7 @@ public enum RefreshPlanner {
             let age = pairAges[id]
             switch role {
             case .freshCadence:
-                let ttl: TimeInterval
-                if !windowVisible, notifyIDs.contains(id) {
-                    ttl = notifyReuseTTL
-                } else {
-                    ttl = forecastTTL
-                }
-                if age == nil || age! >= ttl { fresh.append(id) }
+                if !windowVisible && notifyIDs.contains(id) || age == nil || age! >= forecastTTL { fresh.append(id) }
             case .background:
                 let ttlDue = age == nil || age! >= backgroundTTL
                 let issueDue = windowVisible && wantsIssuance[id] == true
@@ -102,14 +96,12 @@ public enum RefreshPlanner {
                                 dailyLimited: Bool,
                                 forecastTTL: TimeInterval = WeatherService.TTL.forecast,
                                 backgroundTTL: TimeInterval = WeatherService.TTL.effectiveBackground(),
-                                notifyReuseTTL: TimeInterval = WeatherService.TTL.notifyReuseHidden,
                                 isNotify: Bool = false) -> Bool {
         _ = id
         if dailyLimited, role == .background { return false }
         switch role {
         case .freshCadence:
-            let ttl = (!windowVisible && isNotify) ? notifyReuseTTL : forecastTTL
-            return pairAge == nil || pairAge! >= ttl
+            return !windowVisible && isNotify || pairAge == nil || pairAge! >= forecastTTL
         case .background:
             let ttlDue = pairAge == nil || pairAge! >= backgroundTTL
             let issueDue = windowVisible && wantsIssuance

@@ -308,7 +308,7 @@ struct RadarTimeLabel: View {
             .overlay(Capsule(style: .continuous).stroke(.white.opacity(0.35), lineWidth: 1))
             .fixedSize()
         } else if let frame = radar.currentFrame {
-            Text(Self.label(frame, frames: radar.frames, nowIndex: radar.nowIndex, layer: radar.layer, timeZone: timeZone))
+            Text(Self.label(frame, frames: radar.frames, nowIndex: radar.nowIndex, layer: radar.layer, timeZone: timeZone, isCurrent: radar.isCurrent))
                 .monospacedDigit()
                 .font(compact ? .caption.weight(.semibold) : .callout.weight(.semibold))
                 .padding(.horizontal, 10)
@@ -324,13 +324,14 @@ struct RadarTimeLabel: View {
         }
     }
 
-    static func label(_ frame: RadarFrame, frames: [RadarFrame], nowIndex: Int, layer: RadarLayer, timeZone: TimeZone) -> String {
+    static func label(_ frame: RadarFrame, frames: [RadarFrame], nowIndex: Int, layer: RadarLayer, timeZone: TimeZone, isCurrent: Bool = true) -> String {
         let time = Fmt.time(frame.time, timeZone)
         if layer.isRainfallTotal { return "\(layer.label) · as of \(time)" }
         guard frames.indices.contains(nowIndex) else { return time }
         let minutes = Int((frame.time.timeIntervalSince(frames[nowIndex].time) / 60).rounded())
         if frame.isForecast { return "\(time) · +\(minutes) min · Forecast" }
-        return minutes == 0 ? "\(time) · Now" : "\(time) · −\(-minutes) min"
+        // The newest picture isn't "Now" when no new ones have come for a while.
+        return minutes == 0 ? "\(time) · \(isCurrent ? "Now" : "Latest available")" : "\(time) · −\(-minutes) min"
     }
 }
 
@@ -621,7 +622,7 @@ struct RadarTimeline: View {
                             Text("Forecast to \(Fmt.time(last.time, timeZone))")
                                 .foregroundStyle(Color(red: 0.78, green: 0.62, blue: 1.0))
                         } else {
-                            Text("Now")
+                            Text(radar.isCurrent ? "Now" : "Latest")
                         }
                     }
                     .lineLimit(1)

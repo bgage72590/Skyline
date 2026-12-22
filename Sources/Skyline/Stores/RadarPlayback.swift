@@ -66,7 +66,7 @@ final class RadarPlayback {
     }
     var isVisible = false {
         didSet {
-            updateHoldsLoop(); updateClock(); updateStormPoll()
+            updateHoldsLoop(); updateClock(); updateStormPoll(); updateFreshness()
             // Tile retries pause while the window is hidden; catch up once it's back (next main-queue turn).
             if isVisible && !oldValue { RadarImageCache.shared.requestRetryWhenVisible() }
         }
@@ -114,6 +114,10 @@ final class RadarPlayback {
     @ObservationIgnored private let clock = TaskSlot()
     /// Storm-attribute poll (~2 min) — only while `isVisible` and in CONUS.
     @ObservationIgnored private let stormPoll = TaskSlot()
+    /// Keeps an open map current (`RadarFreshness`), only while `isVisible`.
+    @ObservationIgnored private let freshness = TaskSlot()
+    /// False when the newest picture is too old to be called "Now".
+    private(set) var isCurrent = true
     @ObservationIgnored private var loadedAt: Date?
     @ObservationIgnored private var generation = RequestGeneration()
 
@@ -125,7 +129,7 @@ final class RadarPlayback {
     /// A short pause on "now" before the forecast frames, so the hand-off is visible.
     static let holdOnNow: Duration = .milliseconds(900)
     /// Frames are re-indexed at most this often (new scans arrive every 5–10 min).
-    static let indexMaxAge: TimeInterval = 5 * 60
+    static let indexMaxAge: TimeInterval = RadarFreshness.reloadAfter
 
     init(service: WeatherService) {
         self.service = service
@@ -158,6 +162,7 @@ final class RadarPlayback {
         let next = location.coordinate
         stormCells = StormMotion.cellsAfterLocationChange(previous: coordinate, new: next, cells: stormCells)
         coordinate = next
+        updateFreshness()
         let nearest = inCONUS ? NexradStation.nearest(to: next) : nil
         if nearest != nearestStation { nearestStation = nearest }
         updateStormPoll()
@@ -328,6 +333,7 @@ final class RadarPlayback {
                 progress = 0
                 progressGate.reset()
             }
+            noteCurrent()
             watchNewestRaster(site: site) // after `frames` is updated
         } catch {
             guard generation.isCurrent(token) else { return }
@@ -489,6 +495,39 @@ final class RadarPlayback {
                 self.step(1)
             }
         }
+    }
+
+    private func noteCurrent() {
+        let current = frames.isEmpty || RadarFreshness.isCurrent(frames, now: Date())
+        if current != isCurrent { isCurrent = current }
+    }
+
+    /// While the window is on screen, load new pictures as they come: when it's shown, after sleep, when the network is
+    /// back, and every few minutes in between.
+    private func updateFreshness() {
+        let should = isVisible && coordinate != nil
+        guard should != freshness.isOccupied else { return }
+        freshness.cancel()
+        guard should else { return }
+        freshness.start { [weak self] token in
+            // The map asks for its own first load.
+            try? await Task.sleep(for: .seconds(2))
+            while !Task.isCancelled {
+                guard let self, self.freshness.owns(token) else { return }
+                if !self.isLoadingIndex, RadarFreshness.isDue(loadedAt: self.loadedAt, now: Date(), isPlaying: self.isPlaying, isScrubbing: self.isScrubbingRadar) {
+                    await self.loadFrames(force: true)
+                    if Task.isCancelled || !self.freshness.owns(token) { return }
+                }
+                self.noteCurrent()
+                try? await Task.sleep(for: .seconds(RadarFreshness.checkEvery), tolerance: .seconds(10))
+            }
+        }
+    }
+
+    /// ⌘R.
+    func refresh() {
+        guard isVisible, coordinate != nil else { return }
+        Task { await loadFrames(force: true) }
     }
 
     /// Poll IEM storm attributes ~every 2 min only while the radar is on screen (CONUS).

@@ -94,7 +94,7 @@ public enum MetNorwayDisplay {
         let current = CurrentConditions(
             time: currentHour.time,
             temperature: temp,
-            apparentTemperature: temp,
+            apparentTemperature: FeelsLike.celsius(temp, humidity: nil, windKmh: currentHour.windKmh),
             humidity: 0,
             dewPoint: nil,
             weatherCode: weatherCode(symbol: currentHour.symbolCode),
@@ -113,7 +113,7 @@ public enum MetNorwayDisplay {
             return HourlyForecast(
                 time: hour.time,
                 temperature: t,
-                apparentTemperature: t,
+                apparentTemperature: FeelsLike.celsius(t, humidity: nil, windKmh: hour.windKmh),
                 precipitationProbability: nil,
                 precipitation: hour.precipMM,
                 weatherCode: weatherCode(symbol: hour.symbolCode),

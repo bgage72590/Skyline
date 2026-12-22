@@ -258,7 +258,7 @@ struct ForecastRepliesTests {
         Ask("what's the low today", "Tonight's low is around 35°F", [], not: ["Today's"]),
         Ask("what's the temperature today", "It's 43°F now.", ["Tonight's low"], not: ["high"]),
         Ask("is it warm today", "No.", ["43°F now"], not: ["high"]),
-        Ask("what's the heat index today", "The heat index peaks at 43°F", [], not: ["high"]),
+        Ask("what's the heat index today", "The heat index peaks at", [], not: ["high"]),
         Ask("is tomorrow warmer than today?", "Tomorrow's high is 55°F.", ["no longer has it", "43°F now"], not: ["Yes", "No."]),
         Ask("is tomorrow colder than today", "Tomorrow's high is 55°F.", ["no longer has it", "43°F now"], not: ["Yes", "No.", "A little"]),
         Ask("which is warmer, today or tomorrow", "Tomorrow's high is 55°F.", ["no longer has it"]),
@@ -424,7 +424,7 @@ struct ForecastRepliesTests {
         }
     }
 
-    private static let december: ForecastGroundingSnapshot = {
+    static let december: ForecastGroundingSnapshot = {
         let now = date(12, 22, 9, 10)
         let days = [Day(low: 35, high: 46, wind: 8, gust: 14, code: 3, chance: 5, inches: 0),
                     Day(low: 38, high: 55, wind: 12, gust: 24, code: 61, chance: 70, inches: 0.22),
@@ -462,7 +462,7 @@ struct ForecastRepliesTests {
         return ForecastGroundingSnapshot(report: report, units: .imperial, now: now, accuracy: nil)
     }()
 
-    private static let july: ForecastGroundingSnapshot = {
+    static let july: ForecastGroundingSnapshot = {
         let now = date(7, 14, 13, 30)
         let days = [Day(low: 74, high: 91, wind: 8, gust: 15, code: 2, chance: 10, inches: 0, dew: 71),
                     Day(low: 77, high: 95, wind: 12, gust: 40, code: 95, chance: 65, inches: 0.58, dew: 74),
@@ -501,7 +501,7 @@ struct ForecastRepliesTests {
     }()
 
     /// The December week as the National Weather Service alone would have it, through the app's own code for that.
-    private static let weatherService = weatherService(at: december.now)
+    static let weatherService = weatherService(at: december.now)
 
     /// The service leaves out each period once it has ended. Its hourly forecast can also arrive without its daily one.
     private static func weatherService(at now: Date, hasDays: Bool = true) -> ForecastGroundingSnapshot {

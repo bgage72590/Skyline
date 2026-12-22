@@ -78,7 +78,7 @@ struct AlertDetailView: View {
                     HStack(spacing: 16) {
                         Text("Severity: \(alert.severity.rawValue)")
                         if let urgency = alert.urgency { Text("Urgency: \(urgency)") }
-                        if let effective = alert.effective { Text("From \(Fmt.dayTime(effective, timeZone))") }
+                        if let start = alert.startTime { Text("From \(Fmt.dayTime(start, timeZone))") }
                         if let until = alert.ends ?? alert.expires { Text("Until \(Fmt.dayTime(until, timeZone))") }
                     }
                     .font(.caption)
