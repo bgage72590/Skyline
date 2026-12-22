@@ -180,6 +180,21 @@ final class DropdownPlacementTests: XCTestCase {
         XCTAssertFalse(press.mouseUp(onIcon: true), "one release closes once")
     }
 
+    func testReopeningFromTheIconStaysOpen() {
+        // Open, close from the icon, open again. The third click's press arrives while nothing is open,
+        // and its release arrives just after the panel appears. That release must not close it.
+        var press = DropdownIconPress()
+        press.shown(at: 1.0)
+        press.mouseDown(at: 2.0, onIcon: true)
+        XCTAssertTrue(press.mouseUp(onIcon: true))
+        press.hidden()
+        press.mouseDown(at: 3.0, onIcon: true)
+        press.shown(at: 3.02)
+        XCTAssertFalse(press.mouseUp(onIcon: true), "the click that reopened it")
+        press.mouseDown(at: 4.0, onIcon: true)
+        XCTAssertTrue(press.mouseUp(onIcon: true), "the next click closes")
+    }
+
     func testOnlyAWholeClickOnTheIconCloses() {
         var press = DropdownIconPress()
         press.shown(at: 1)
