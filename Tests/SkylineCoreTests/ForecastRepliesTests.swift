@@ -267,6 +267,11 @@ struct ForecastRepliesTests {
         Ask("will it be warmer friday", "No. Friday's high is 37°F.", ["43°F now"], not: ["no longer"]),
         Ask("is friday colder than today", "Yes. Friday's high is 37°F.", ["43°F now"]),
         Ask("is today warmer than saturday", "Yes. Saturday's high is 33°F.", ["43°F now"]),
+        // What follows "than" is what the other one is held against, whichever comes first.
+        Ask("is it going to be hotter than today on sunday", "No. Sunday's high is 39°F.", ["43°F now"]),
+        Ask("is it colder now than friday", "No. Friday's high is 37°F.", ["43°F now"]),
+        Ask("is it warmer today than this weekend", "Yes. The warmest it gets this weekend is 39°F, Sunday.", ["43°F now"]),
+        Ask("will it be colder than today this weekend", "Yes. The warmest it gets this weekend is 39°F, Sunday.", ["43°F now"]),
     ])
     func onceTodaysHighIsGone(_ ask: Ask) { check(ask, Self.weatherService(at: Self.date(12, 22, 19))) }
 

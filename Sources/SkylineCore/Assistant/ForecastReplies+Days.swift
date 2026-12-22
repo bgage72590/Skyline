@@ -305,7 +305,7 @@ extension ForecastReplies {
         if isWarmth || q.has(#"\b(warm|cold|hot|temperatures?)\b"#) {
             // "Warmer this weekend?" is against today.
             let isDays = q.period?.shape == .days && (q.days.isEmpty || q.days == [0]), b = q.days.count > 1 ? q.days[1] : 0
-            if v.todayCard == nil, isDays || (a == 0) != (b == 0) { return againstToday(isDays ? nil : max(a, b), isTodayFirst: !isDays && a == 0) }
+            if v.todayCard == nil, isDays || (a == 0) != (b == 0) { return againstToday(isDays ? nil : max(a, b)) }
             guard let first = isDays ? q.period.flatMap({ v.dailies($0.start, $0.end).max { $0.high < $1.high } }) : day(a),
                   let other = day(b), first.date != other.date else { return nil }
             let gap = (v.units.temperature(first.high).rounded() - v.units.temperature(other.high).rounded())
@@ -363,12 +363,15 @@ extension ForecastReplies {
 
     /// "Is tomorrow warmer than today?" Today got at least as warm as it still is, so a day that falls short of that is colder for
     /// sure. Any other verdict would be a guess. Without an offset, it's the warmest of the days asked about.
-    private func againstToday(_ offset: Int?, isTodayFirst: Bool) -> Reply? {
+    private func againstToday(_ offset: Int?) -> Reply? {
         let left = leftOfToday, p = offset.map { AskQuestion.day($0, v) } ?? q.period ?? ahead
         guard let day = v.dailies(max(p.start, v.start(ofDay: 1)), p.end).max(by: { $0.high < $1.high }) else { return nil }
         let isColder = v.units.temperature(left.warmest).rounded() - v.units.temperature(day.high).rounded() >= 2
+        // "Is it going to be hotter than today on Sunday?" asks about Sunday, though today comes first.
+        let than = AskQuestion.groups(#"\bthan\b.*?\b(today|now|tomorrow|(?:sun|mon|tues|wednes|thurs|fri|satur)day|week\w*)\b"#, q.text)?[1]
+        let isTodaySubject = than.map { !["today", "now"].contains($0) } ?? (offset != nil && q.days.first == 0)
         let wantsWarm = q.has(#"\b(warmer|hotter|milder)\b"#), wantsCold = q.has(#"\b(colder|cooler)\b"#), isEither = q.has(#"\bor\b"#) && !q.has(#"\bthan\b"#)
-        return say(!isColder || wantsWarm == wantsCold || isEither ? nil : wantsWarm == isTodayFirst ? .yes : .no,
+        return say(!isColder || wantsWarm == wantsCold || isEither ? nil : wantsWarm == isTodaySubject ? .yes : .no,
                    offset == nil ? "The warmest it gets \(p.phrase) is \(v.temp(day.high)), \(v.day(day.date))" : "\(v.day(day.date))'s high is \(v.temp(day.high))",
                    isColder ? nil : left.why, left.now)
     }
