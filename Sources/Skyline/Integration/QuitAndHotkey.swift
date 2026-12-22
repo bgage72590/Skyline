@@ -373,7 +373,7 @@ final class HotkeyPanel: NSPanel {
         let visibleRect = screen?.visibleFrame ?? NSScreen.screens.first?.visibleFrame ?? .zero
         let visible = DropdownBox(x: visibleRect.origin.x, y: visibleRect.origin.y, width: visibleRect.width, height: visibleRect.height)
         let status = statusFrame.map { DropdownBox(x: $0.origin.x, y: $0.origin.y, width: $0.width, height: $0.height) }
-        let screenTop = screen?.frame.maxY ?? visible.maxY
+        let screenTop = screen.map { Double($0.frame.maxY) } ?? visible.maxY
         let isUnderIcon = status.map { DropdownPlacement.isInMenuBar($0, screenTop: screenTop) } ?? false
         let placed = DropdownPlacement.frame(
             content: DropdownBox(x: 0, y: 0, width: size.width, height: size.height), status: status, visible: visible, screenTop: screenTop)
