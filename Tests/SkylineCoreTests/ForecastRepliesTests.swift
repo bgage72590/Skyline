@@ -142,6 +142,56 @@ struct ForecastRepliesTests {
     ])
     func winterDangers(_ ask: Ask) { check(ask, Self.december) }
 
+    /// Dates and places that aren't in this forecast must never borrow the answer from one that is.
+    @Test(arguments: [
+        Ask("movers are coming january 12, is it going to snow that day", nil, ["past the end", "January 12"], not: ["Yes", "No."]),
+        Ask("what was the high on the fourth of july", nil, ["only looks ahead"], not: ["Yes"]),
+        Ask("is the winter storm watch still on", "No.", ["no winter storm watch"], not: ["past the end"]),
+        Ask("what was the low tonight again?", "Tonight's low is around 35°F", []),
+        Ask("is it raining in Madison right now", nil, ["only have the forecast for New York", "Madison"], not: ["No."]),
+        Ask("will it rain in New Jersey tomorrow", nil, ["only have the forecast for New York", "New Jersey"], not: ["Yes"]),
+        Ask("is it going to snow in washington on friday", nil, ["only have the forecast for New York", "Washington"], not: ["Yes"]),
+        Ask("is there any snow up at hunter mountain right now", nil, ["only have the forecast for New York", "Hunter Mountain"], not: ["No."]),
+        Ask("heading to a cabin in Vermont this weekend, will it snow", nil, ["only have the forecast for New York", "Vermont"], not: ["No."]),
+        Ask("is it raining in Greenwich Village", "No.", ["4 PM tomorrow"]),
+        Ask("is it raining in Staten Island", "No.", ["4 PM tomorrow"]),
+        Ask("walking near houston street tonight, will it rain", "No.", ["Tonight looks dry"]),
+        // The trip starts here, and the answer says so.
+        Ask("We're driving to my sister's in New Jersey Christmas morning. Should I be worried about the roads?", "A little.", ["5 to 10 AM", "forecast for New York", "New Jersey"]),
+    ])
+    func otherDaysAndPlaces(_ ask: Ask) { check(ask, Self.december) }
+
+    @Test(arguments: [
+        Ask("Does it drop into the teens any night this week", "Yes.", ["Friday night (19°F)"]),
+        Ask("does it get into the 20s this week", "Yes.", ["27°F Friday", "22°F Sunday"]),
+        Ask("when does it drop into the single digits", "It doesn't", ["19°F"]),
+        Ask("is there not a single dry day in the next week", "There are four", ["Saturday", "Sunday", "Monday"], not: ["Yes", "No."]),
+        Ask("any nice days this week", "No.", ["Sunday (partly cloudy, 39°F)", "cold"]),
+        Ask("is there a storm tomorrow", "Just the start of one.", ["4 PM tomorrow", "48 mph", "Thursday"]),
+        Ask("Isn't it supposed to get really bad on Friday? My coworker said there's a big storm coming.", "No.", ["5 to 10 AM Friday", "before that", "48 mph"]),
+        Ask("is it gonna be a dusting or something i actually have to shovel", "More than a dusting.", ["1 inch"]),
+        Ask("We have a concrete pour scheduled for Monday at 7 and it needs to stay over 40 all day. Am I pushing it?", "Yes.", ["30°F at 7 AM Monday"]),
+        Ask("we want to go ice skating with the kids, is better tomorrow night or sunday?", "Sunday looks better than tomorrow night.", []),
+        Ask("The heat went out in our building last night and the super isn't picking up. How cold is it going to get tonight? We have a newborn.", nil, ["35°F", "warm place", "carbon monoxide"]),
+        Ask("can you send me a notification when it starts snowing", nil, ["Settings", "Rain starting or stopping", "Friday"], not: ["Yes"]),
+        Ask("set an alarm for 6am", nil, ["can't set alarms"], not: ["Yes"]),
+        Ask("should we move practice from 5 to 6:30 tomorrow", "No.", ["4 PM tomorrow"]),
+    ])
+    func theLastMile(_ ask: Ask) { check(ask, Self.december) }
+
+    @Test(arguments: [
+        Ask("job interview in midtown tomorrow at 2 and its a 10 min walk from the subway, am i going to show up drenched in sweat", "Yes.", ["104°F at 2 PM tomorrow"]),
+        Ask("Got window washers going up to the 30th floor tomorrow. Will wind be a problem from 8 to noon?", "No.", ["8 AM to noon tomorrow", "20 mph"]),
+        Ask("is friday really supposed to be that much cooler than thursday", "Not really.", ["84°F", "86°F", "less humid"]),
+        Ask("my 3 yr old burns in about ten minutes, how strong is the sun going to be at the playground around noon tmrw", "The UV index is 9", ["SPF 30"]),
+        Ask("is it going to be this gross all week", "No.", ["Friday", "59°F"]),
+        Ask("Day camp has a field day in the park Thursday from 10 to 2. Is the heat going to be too much for six year olds?", "Yes.", ["91°F"], not: ["camping"]),
+        Ask("which days this week should i work from home? im 8 months pregnant and the subway platforms are brutal", "Today (feels like 98°F) and tomorrow (feels like 104°F).", ["medical care"]),
+        Ask("any nice days this week", "Yes.", ["Friday (sunny, 84°F)", "Saturday"]),
+        Ask("should i push tennis from 6 to 8 tonight", "Yes.", ["8 PM tonight", "Heat Advisory"]),
+    ])
+    func theLastMileInJuly(_ ask: Ask) { check(ask, Self.july) }
+
     /// The 15-minute forecast says when rain starts, but one wet reading an hour off isn't rain now.
     @Test func quarterHoursSayWhenItStarts() {
         var soon = Self.july
@@ -163,7 +213,8 @@ struct ForecastRepliesTests {
 
     /// Weather words about something else.
     @Test(arguments: ["my laptop keeps freezing every time i open zoom", "what temp do i pull a prime rib out at for medium rare", "did the giants win sunday",
-                      "is mercury in retrograde right now", "is it a good time to buy stocks", "how many stars does this hotel have"])
+                      "is mercury in retrograde right now", "is it a good time to buy stocks", "how many stars does this hotel have",
+                      "how do you say merry christmas in polish", "What can I give a 4 year old for a cold?", "how do you say snow in Spanish"])
     func soundsLikeWeatherButIsnt(_ question: String) {
         #expect(said(question, Self.december) == ForecastAssistantCopy.uncovered())
     }

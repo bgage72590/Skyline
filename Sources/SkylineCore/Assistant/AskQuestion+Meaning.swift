@@ -7,7 +7,7 @@ extension AskQuestion {
     /// Yes would mean the weather gets in the way: "will it be a problem?", "am I going to get soaked?",
     /// "is it too hot to run?", "should we move it inside?"
     var asksTrouble: Bool {
-        has(#"\b(problems?|issues?|trouble|worr(y|ied|ying)|concern(ed|s)?|nervous|dangerous|risky|unsafe|hazardous|sketchy|treacherous|mistake|regret\w*|crazy|stupid|dumb|insane|miserable|awful|horrible|terrible|brutal|rough|bad|nightmare|sucks?|soaked|drenched|muddy|soggy|stuck|stranded)\b"#)
+        has(#"\b(problems?|issues?|trouble|worr(y|ied|ying)|concern(ed|s)?|nervous|dangerous|risky|unsafe|hazardous|sketchy|treacherous|mistake|regret\w*|crazy|stupid|dumb|insane|miserable|awful|horrible|terrible|brutal|rough|bad|nightmare|sucks?|soaked|drenched|sweat(y|ing)?|muddy|soggy|stuck|stranded|pushing (it|my luck|our luck))\b"#)
             || has(#"\b(ruin|spoil|affect|impact|delay|cancel|postpone|reschedul|interfer|interrupt|disrupt)\w*\b|\b(get in the way|mess(es|ed)? (up|with)|call(ed)? (it )?off|rain(ed)? (out|on)|push(ed)? (it )?back|slow (me|us|it|things|traffic|down)|hold (me|us) up)\b"#)
             || has(#"\bmake (me|us|him|her|them|my \w+|the \w+) (sick|ill|faint|pass out)\b|\bget (sick|heat ?stroke|sunburn\w*|burned)\b"#)
             || has(#"\btoo (hot|cold|warm|cool|chilly|freezing|wet|dry|damp|soggy|muddy|windy|gusty|breezy|humid|muggy|sticky|dark|bright|sunny|cloudy|foggy|hazy|smoky|rainy|snowy|stormy|icy|slick|slippery|late|early|soon|much|strong|high|low|deep|rough|bad|dangerous|risky)\b|\b(get|gets|getting|be) (wet|rained on|blown (away|around|over))\b"#)
@@ -24,7 +24,7 @@ extension AskQuestion {
 
     /// "It doesn't warm up after Christmas, does it?" A bare "yes" to that could mean either thing. A "no" can't.
     var isDoubting: Bool {
-        has(#"^ (?:(?:so|ok|okay|but|and) )*(?:it|there|that|this|we|they|the \w+|\w+day)(?: \w+){0,4} (?:not|no|never)\b"#) || has(#"\b(?:no way|doubt|no chance)\b"#)
+        has(#"^ (?:(?:so|ok|okay|but|and) )*(?:it|there|that|this|we|they|the \w+|\w+day)(?: \w+){0,4} (?:not|no|never)\b"#) || has(#"\b(?:no way|doubt|no chance)\b|^ (?:(?:so|ok|okay|but|and) )*(?:is|are|will) there (?:be )?(?:no|not any|never)\b"#)
     }
 
     private static let choice: String = {
@@ -32,7 +32,7 @@ extension AskQuestion {
         let sky = #"(rain\w*|snow\w*|sleet|ice|icy|sun|sunny|clear|cloud\w*|overcast|gr[ae]y|dry|wet|warm\w*|hot\w*|cold\w*|cool\w*|chilly|mild|windy|calm|humid|nice|gross|crappy|light|dark)"#
         return #"\bor (will|would|is|are|am|do|does|can|could|should|did|has|have|might) (it|i|we|you|they|he|she|the|that|this|there|my|our)\b"#
             + #"|\bor (just |maybe |better to |am i better off |on |use |hit |do )*(wait|stay|skip|cancel|postpone|reschedule|hold off|later|drive|uber|order|cook inside|leave (it|them)|go (inside|in|home)|(the |a )?(treadmill|gym|peloton|indoors?|inside|delivery|takeout)|take (the|a|an|my) (bus|train|subway|car|cab|taxi|uber|ferry|metro)|(run|use|turn on|keep|crank|blast) (the |my |our )?(ac|a/c|air|fans?|heat)|(the )?(ac|a/c|air conditioning)|(too|still) \w+|same|the same|(only|just|mostly) (the |in the |on )?(morning|afternoon|evening|night|\w+day|a \w+|rain|light|regular|some))\b"#
-            + #"|\b(like )?an? (sprinkle|drizzle|dusting|shower|little) or an? \w+"#
+            + #"|\b(like )?an? (sprinkle|drizzle|dusting|shower|little) or (an? \w+|something|enough|real|actual)"#
             + "|\\b\(sky) or (be |just |mostly |more )*\(sky)\\b"
             // "…or will sneakers be fine?", "…or let the rain do it?", "is it smoke or just humidity?"
             + #"|\bor (will|would|can|could|should) (the |my |some )?\w+ (be|do|work|hold)\b|\bor (just )?(let|leave) (the rain|it|nature|mother nature)\b|\bor just (humid\w*|fog\w*|haz\w*|smok\w*|clouds?|showers?)\b"#
@@ -51,6 +51,11 @@ extension AskQuestion {
         let parts = Self.clauses(typed)
         guard parts.count > 1 else { return [] }
         let day = Self.namedDay(text, reading, voice)
+        // "The movers come January 12. Will it snow that day?" A date weeks off can't be said as a weekday.
+        if let day, day > 6 {
+            let own = parts.filter(\.isAsk).map { AskQuestion($0.text, voice.snapshot) }
+            return own.allSatisfy { Self.namedDay($0.text, $0.reading, voice) != nil } ? own : []
+        }
         return parts.filter(\.isAsk).map { part in
             var ask = AskQuestion(part.text, voice.snapshot)
             // "We pour Monday morning. Does it stay above 40 that night?"
@@ -73,6 +78,11 @@ extension AskQuestion {
     static func withoutHistory(_ typed: String) -> String {
         let parts = clauses(typed)
         guard parts.count > 1, parts.contains(where: \.isAsk) else { return typed }
+        // "The heat went out last night" is still true tonight.
+        let isOut = #"(?i)\b(heat|heater|boiler|furnace|power|electricity|ac|a/c|air condition\w*)\b.*\b(out|off|broke|broken|died|dead|down|quit)\b|\blost (our |the |my )?(heat|power|electricity)\b"#
+        if parts.contains(where: { !$0.isAsk && matches(isOut, $0.text) }) {
+            return typed.replacingOccurrences(of: #"(?i) (since )?(last night|yesterday|earlier today)\b"#, with: "", options: .regularExpression)
+        }
         let past = #"(?i)\b(last (year|month|week|winter|summer|spring|fall|season|time|night|weekend|christmas)|yesterday|(years?|months?|weeks?|days?) ago|used to|back (in|when)|when (i|we) (was|were))\b"#
         let ahead = #"(?i)\b(today|tonight|tomorrow|this (morning|afternoon|evening|week\w*)|next \w+|(sun|mon|tues|wednes|thurs|fri|satur)day|christmas|thanksgiving|the \d{1,2}(st|nd|rd|th)|\d{1,2}/\d{1,2}|\d ?[ap]m)\b"#
         let kept = parts.filter { $0.isAsk || !matches(past, $0.text) || matches(ahead, $0.text) }

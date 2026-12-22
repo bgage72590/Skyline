@@ -113,7 +113,7 @@ extension ForecastReplies {
     func countedDays() -> Reply? {
         let isCount = q.has(#"\bhow many (\w+ ){0,4}(days?|nights?|afternoons?|mornings?)\b"#)
         let row = AskQuestion.groups(#"\b(two|three|four|five|six|2|3|4|5|6|a couple|a few|couple)(?: of)?(?: \w+){0,2} (?:days|nights) (?:in a row|straight|back to back)\b|\b(back[- ]to[- ]back|consecutive)( \w+)? days\b"#, q.text)
-        let isAny = q.has(#"\b(any|which|what|one|a single) (\w+ ){0,2}?(days?|nights?|afternoons?|mornings?|evenings?)\b"#), isWhich = q.has(#"\b(which|what) (\w+ ){0,2}?(days|nights|afternoons|mornings|evenings)\b"#)
+        let isNone = q.has(#"\bno (\w+ )?days\b|\bnot (a|one|any) (\w+ ){0,2}days?\b"#), isAny = isNone || q.has(#"\b(any|which|what|one|a single) (\w+ ){0,2}?(days?|nights?|afternoons?|mornings?|evenings?)\b"#), isWhich = q.has(#"\b(which|what) (\w+ ){0,2}?(days|nights|afternoons|mornings|evenings)\b"#)
         let isAnySun = q.has(#"\b(any|some|see|get|the) (more |real |actual |bit of |little )?(sun|sunshine|blue sk(y|ies))\b"#) && (q.period.map { $0.shape == .days } ?? q.has(#"\b(ever|at all|soon)\b"#)) && !q.asksWhen
         // "The least humid day" picks one, and "any rain Thursday night?" is about that night.
         let isPicking = asksForExtreme || q.has(#"\b(least|most|best|worst|\w+iest|coldest|warmest|hottest)\b"#), isOneDay = q.period.map { $0.shape != .days } ?? false && q.has(#"\b(today|tonight|tomorrow|(sun|mon|tues|wednes|thurs|fri|satur)day)\b"#)
@@ -135,6 +135,8 @@ extension ForecastReplies {
         }
         guard !hits.isEmpty else { return say(isCount || isWhich ? nil : .no, isCount || isWhich ? "None" : nil, test.none(days)) }
         let words = ["", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten"], count = hits.count < words.count ? words[hits.count] : "\(hits.count)"
+        // "Is there not a single dry day?" A bare yes or no could mean either.
+        if isNone, q.isYesNo { return say(nil, "\(hits.count == 1 ? "There's one" : "There are \(count.lowercased())"): \(Self.list(hits.map(test.day)))") }
         if hits.count == days.count { return say(isCount || isWhich ? nil : .yes, isCount ? "All \(count.lowercased()) \(when)" : "Every day \(when)", test.all(days)) }
         let list = Self.list(hits.map { "\(test.day($0))\(test.detail($0).map { " (\($0))" } ?? "")" })
         return say(isCount || isWhich ? nil : .yes, isCount ? "\(count): \(list)" : list)
@@ -186,6 +188,7 @@ extension ForecastReplies {
             return Trait(are: "look dry", fits: { chance($0) < ForecastVoice.possible }, day: dayName,
                          none: { days in days.min { chance($0) < chance($1) }.map { "\(dayName($0)) has the lowest chance of rain, \(chance($0))%" } })
         }
+        if q.has(#"\b(nice|good|decent|pleasant|beautiful|gorgeous|lovely)\b"#) { return pleasant }
         if q.has(#"\b(sun|sunny|sunshine|clear|blue sk(y|ies))\b"#) { return sunny }
         if q.has(#"\b(windy|gusty|blustery|windier)\b"#) {
             func wind(_ day: DailyForecast) -> ForecastVoice.Wind? { v.wind(day.date, day.date.addingTimeInterval(86_400)) }
@@ -199,6 +202,27 @@ extension ForecastReplies {
                          none: { days in days.filter { dew($0) != nil }.max { (dew($0) ?? 0) * (wantsDry ? -1 : 1) < (dew($1) ?? 0) * (wantsDry ? -1 : 1) }.flatMap { day in dew(day).map { "The \(wantsDry ? "lowest" : "highest") dew point is \(v.temp($0)), \(dayName(day))" } } })
         }
         return nil
+    }
+
+    /// Dry, not windy, some sun, and neither cold nor sweltering. "Is Saturday nice?" draws the same lines.
+    private var pleasant: Trait {
+        func sky(_ day: DailyForecast) -> String { story(AskQuestion.day(v.offset(day.date), v)).sky }
+        func chance(_ day: DailyForecast) -> Int { topChance(AskQuestion.day(v.offset(day.date), v)) }
+        func feel(_ day: DailyForecast) -> Double {
+            let feels = v.hours(day.date, day.date.addingTimeInterval(86_400)).filter(\.isDay).map { $0.apparentTemperature ?? $0.temperature }.sorted()
+            return f(feels.isEmpty ? day.high : feels[feels.count * 2 / 3])
+        }
+        func about(_ day: DailyForecast) -> String { "\(sky(day)), \(v.temp(day.high))" }
+        func isBright(_ day: DailyForecast) -> Bool {
+            chance(day) < ForecastVoice.possible && ["sunny", "mostly sunny", "partly cloudy", "clear", "mostly clear"].contains(sky(day)) && (v.wind(day.date, day.date.addingTimeInterval(86_400))?.gust ?? 0) < 56
+        }
+        return Trait(are: "look nice", fits: { isBright($0) && (45...93).contains(feel($0)) }, detail: about, day: dayName, none: { days in
+            let close = days.filter(isBright)
+            guard let first = close.first else {
+                return days.min { chance($0) < chance($1) }.map { "The best of them is \(dayName($0)): \(chance($0) < ForecastVoice.possible ? "dry, " : "\(chance($0))% chance of rain, ")\(about($0))" }
+            }
+            return "\(Self.list(close.map { "\(dayName($0)) (\(about($0)))" })) come\(close.count == 1 ? "s" : "") closest, but \(close.count == 1 ? "it's" : "they're") \(feel(first) < 45 ? "cold" : "hot")"
+        })
     }
 
     private var sunny: Trait {

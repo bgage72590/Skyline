@@ -3,11 +3,21 @@ import Foundation
 /// The weather's part in jobs around the house: plants, windows, pipes, power, flooding, frost, salt, and loose furniture.
 extension ForecastReplies {
     func household() -> Reply? {
-        let topics: [() -> Reply?] = [plants, leftOut, windows, pipes, power, flooding, windshield, salting, shade, looseThings]
+        let topics: [() -> Reply?] = [planting, plants, leftOut, windows, pipes, power, flooding, windshield, salting, shade, looseThings]
         for topic in topics {
             if let reply = topic() { return reply }
         }
         return nil
+    }
+
+    /// "Do I still have time to plant bulbs before the ground freezes?"
+    private func planting() -> Reply? {
+        guard q.has(#"\b(plant(ing|ed)?|get|put)\b.*\b(bulbs?|tulips?|daffodils?|garlic|crocus\w*|hyacinths?)\b"#), q.has(#"\b(still|time|late|freez\w*|frozen|before|when|can i|should i)\b"#) else { return nil }
+        let hours = v.hours(v.now, ahead.end)
+        guard let first = hours.first(where: { f($0.temperature).rounded() <= 32 }) else { return say(nil, "You have time. It stays above freezing \(horizon)") }
+        let isNow = first.time <= v.now.addingTimeInterval(3 * 3600)
+        return say(nil, isNow ? "Soon, if you can still get a shovel in. It's already at or near freezing" : "You have time. It first drops to freezing around \(v.at(first.time)), and the ground freezes more slowly than the air",
+                   dip(hours).map { "The coldest it gets is \($0.text)" })
     }
 
     private var stretch: AskPeriod { q.period ?? ahead }

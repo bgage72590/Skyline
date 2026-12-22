@@ -56,6 +56,8 @@ struct AskQuestion: Sendable {
     let typed: String
     /// Lowercase, contractions opened up, named times replaced, one space on each side.
     private(set) var text: String
+    /// The whole message in plain words, when this is only the part of it that asks something.
+    private(set) var message: String
     private(set) var reading: QuestionTime.Reading
     /// The time the question names. Nil when it names none.
     private(set) var period: AskPeriod?
@@ -73,6 +75,7 @@ struct AskQuestion: Sendable {
         reading = QuestionTime.read(plain, now: voice.now, timeZone: voice.timeZone, lastDay: voice.lastDay)
         if let day = reading.dayOffset, day > 0, let holiday = reading.holiday { voice.names[day] = holiday }
         text = " " + reading.question.lowercased() + " "
+        message = text
         // Asked about "Wednesday", answer about Wednesday, even when that is tomorrow.
         let next = ForecastClock.weekdayLong(voice.start(ofDay: 1), voice.timeZone)
         if voice.names[1] == nil, Self.matches("\\b\(next.lowercased())\\b", " \(plain) "), !text.contains("tomorrow") { voice.names[1] = next }
@@ -115,7 +118,7 @@ struct AskQuestion: Sendable {
         (#"\b(ice cream|iced (coffee|tea|latte)|ice (cubes?|maker|pack|bucket|chest)|(buy|bring|pick up|bags? of) (some |more )?ice|cold (brew|cuts?|medicine|sores?|pizza|beer|drinks?)|hot (dogs?|sauce|wings|pot|cakes?)|snow (peas?|crabs?|cones?)|frozen (pizza|foods?|dinners?|meals?|yogurt|peas|vegetables|fruit|turkey|chicken|meat|fish|drinks?|custard)|frosting|frosted (cookies|cakes?|cupcakes?|flakes|donuts?))\b"#, "food"),
         (#"\bfreezers?\b"#, "fridge"),
         (#"\bdefrost\w* (?!(the |my |our )?(car|truck|windshield|windows?)\b)"#, "clean "),
-        (#"\b(have|has|had|got|get|getting|catch|catching|caught|fighting|with|over) (a|my|this) (bad |nasty |head |chest )?cold(?= ($|should|can|what|how|that|since|if|from|for))"#, "$1 $2 bug"),
+        (#"\b(have|has|had|got|get|getting|catch|catching|caught|fighting|with|over|for) (a|my|this) (bad |nasty |head |chest )?cold(?= ($|should|can|what|how|that|since|if|from|for))"#, "$1 $2 bug"),
         (#"\b(cloud (storage|computing|services?|drive|backups?|servers?|software|stocks?|account|sync)|icloud|(in|to|on|from) the cloud)\b"#, "computer"),
         (#"\bdry[ -]?clean(ing|ers?|ed)?\b"#, "errands"),
         (#"\bdry[ -]?(erase|wall|skin|cough|shampoo|ice|rub)\b"#, "thing"),
@@ -149,6 +152,15 @@ struct AskQuestion: Sendable {
         (#"\bat (\d{1,2}(?::\d\d)?) am i (gonna|going|gunna|supposed|likely|allowed|crazy|ok|okay|good|safe|better|in for|about|still|really)\b"#, "at $1, am i $2"),
         // When the caterer needs an answer isn't when the party is.
         (#"\b(needs?|wants?) (an answer|to know|a decision|to decide|a yes or no|a (?:head|final) ?count)(?: from (?:me|us))? (?:by |on )?(?:today|tonight|tomorrow|now|(?:sun|mon|tues|wednes|thurs|fri|satur)day)\b"#, "$1 $2"),
+        // "In the next week" starts today. "Next week" starts Monday.
+        (#"\b(in|over|for|during|within|through) the next week\b"#, "$1 the next 7 days"),
+        // "Does it drop into the teens?" is a question about 19 degrees.
+        (#"\b(drops?|dips?|falls?|gets?|goes|go|dropping|dipping|falling|getting|going) (?:down )?(?:in ?to|to|in) (?:the )?teens\b"#, "$1 down to 19"),
+        (#"\b(drops?|dips?|falls?|gets?|goes|go|dropping|dipping|falling|getting|going) (?:down )?(?:in ?to|to|in) (?:the )?single digits\b"#, "$1 down to 9"),
+        (#"\b(drops?|dips?|falls?|dropping|dipping|falling) (?:down )?(?:in ?to|to|in) the (?:20'?s|twenties)\b"#, "$1 down to 29"),
+        (#"\b(drops?|dips?|falls?|dropping|dipping|falling) (?:down )?(?:in ?to|to|in) the (?:30'?s|thirties)\b"#, "$1 down to 39"),
+        // "Should I push tennis from 6 to 8?" asks whether 8 is any good.
+        (#"\b(push|move|switch|shift|bump|change|reschedule)((?: \w+){1,3}) from \d{1,2}(?::\d\d)?(?: ?[ap]m)? to (?=\d)"#, "hold$2 at "),
         // Teams with names out of a forecast.
         (#"\b(did|has|have|will|are|is|should) the (lightning|thunder|heat|storm|hurricanes?|avalanche|suns?|flames|rays|cyclones?|tornadoe?s?|blizzard) (going to |ever )?(sign\w*|draft\w*|trad(e|ing)\w*|hir(e|ing)\w*|fir(e|ing)d?|waive\w*)\b"#, "$1 the pro team $4"),
         (#"\b(the )?(lightning|thunder|heat|storm|hurricanes?|avalanche|suns?|flames|rays|cyclones?|tornadoe?s?|blizzard) (?=(games?|match|scores?|won|win|lose|lost|play|playing|plays|beat|tickets?|jersey|vs|versus|on tv|roster|trade)\b)"#, "the team ")
@@ -225,6 +237,7 @@ struct AskQuestion: Sendable {
 
     /// A part of a longer question takes the time the rest of it named.
     mutating func inherit(from whole: AskQuestion) {
+        message = whole.message
         voice.names.merge(whole.voice.names) { own, _ in own }
         guard period == nil else { return }
         period = whole.period
@@ -476,7 +489,7 @@ struct AskQuestion: Sendable {
         let isEarly = matches(#"\bmorning\b"#, text) || (!isLate && matches(#"\b(to (work|school|class|the office|the gym|mass|church)|school bus|bus stop|breakfast|wake up|alarm|sunrise)\b"#, text) && !matches(#"\b(after|from|home|leaving|leave)\b"#, text))
         let isNight = matches(#"\b(tonight|night|midnight)\b"#, text)
         // "The crew starts at 7 tomorrow", "I leave at 6:15 tomorrow". But a game or a party starts at 7 in the evening.
-        let startsDay = matches(#"\b(crews?|shift|job ?site|starts? work|class|school|leav(e|ing)|head(ing)? out|hit(ting)? the road|get(ting)? up|set(ting)? off|race|marathon|half|5k|10k|tee (time|off))\b"#, text)
+        let startsDay = matches(#"\b(crews?|shift|job ?site|starts? work|class|school|leav(e|ing)|head(ing)? out|hit(ting)? the road|get(ting)? up|set(ting)? off|race|marathon|half|5k|10k|tee (time|off)|pour|concrete|contractors?|deliver(y|ies)|movers)\b"#, text)
             && !matches(#"\b(leav(e|ing) (work|school|the office|the gym)|gets? off|ends?|party|concert|game|movie|show|dinner|drinks|date|recital|gala|wedding)\b"#, text)
         /// "At 6" and "between 4 and 8", with no am or pm: what the question says, or the next time it comes round while people are up.
         func waking(_ from: Int, _ until: Int) -> (from: Int, to: Int) {

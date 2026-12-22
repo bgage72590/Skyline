@@ -23,7 +23,7 @@ extension ForecastReplies {
     }
 
     func sunStrength() -> Reply? {
-        guard q.has(#"\b(uv|ultraviolet|sunscreen|sunblock|sunburn\w*|spf|get burn(ed|t)|sensitive to (the )?sun\w*|sun[- ]?sensitiv\w*|photosensitiv\w*|out of the sun|avoid the sun|sun exposure|burn easily|fair skin(ned)?|too much sun)\b|\bhow long\b.*\b(in|out in) the sun\b"#) else { return nil }
+        guard q.has(#"\b(uv|ultraviolet|sunscreen|sunblock|sunburn\w*|spf|get burn(ed|t)|sensitive to (the )?sun\w*|sun[- ]?sensitiv\w*|photosensitiv\w*|out of the sun|avoid the sun|sun exposure|burn easily|fair skin(ned)?|too much sun|strong sun|burns? (in|after|within|so|really|fast|quick\w*)|how (strong|bad|intense) (is|will) the sun)\b|\bhow long\b.*\b(in|out in) the sun\b"#) else { return nil }
         var p = q.period ?? (q.asksWhen ? ahead : AskQuestion.day(0, v))
         // After dark the next sun is tomorrow's.
         let isDark = !v.report.current.isDay && !q.asksWhen && v.offset(p.start) == 0 && p.shape != .days && !v.hours(p.start, p.end).contains { $0.isDay && v.offset($0.time) == 0 }
@@ -54,7 +54,8 @@ extension ForecastReplies {
             if q.has(#"\b(low|lowest|weak\w*|drop\w*|safe\w*|over|go(es)? down)\b"#) { return say(nil, "After \(v.at(last.time))", "The UV index stays at 3 or more until then, peaking at \(Int(most.rounded())) (\(Self.uvWord(most)))") }
             return say(nil, run[0].time <= v.now ? "Now, until \(v.at(last.time))" : v.range(run[0].time, last.time), "The UV index peaks at \(Int(most.rounded())) (\(Self.uvWord(most)))")
         }
-        if p.shape == .hour { return say(index(peak) >= 2.5 ? .yes : .no, "The UV index is \(top) \(p.phrase) (\(Self.uvWord(index(peak))))") }
+        if p.shape == .hour { return say(index(peak) >= 2.5 ? .yes : .no, "The UV index is \(top) \(p.phrase) (\(Self.uvWord(index(peak))))",
+                                               index(peak) >= 7.5 && AskQuestion.matches(#"\b(burn\w*|skin|kids?|baby|toddler|\d+ (yr|year)s?[- ]old)\b"#, q.message) ? "Bare skin burns quickly in that, so use shade, a hat, and SPF 30 or higher" : nil) }
         if index(peak) < 2.5 { return say(.no, "The UV index \(q.isYesNo ? "only " : "")reaches \(top) \(p.phrase), which is low") }
         return say(.yes, "The UV index reaches \(top) \(p.phrase) (\(Self.uvWord(index(peak))))", p.shape == .days ? nil : lasts)
     }
@@ -151,6 +152,14 @@ extension ForecastReplies {
     }
 
     /// "When will this humidity let up?", "when does it get muggy?" A dew point under 60°F is comfortable, and one over 65°F is muggy.
+    /// "Is it going to be this gross all week?" On a sticky day that's about the humidity.
+    func grossness() -> Reply? {
+        guard q.has(#"\b(gross|disgusting|nasty|swampy|soupy|oppressive|unbearable|miserable|like this)\b"#), q.has(#"\b(all (week|weekend|month|day)|rest of|keep|stay\w*|last\w*|ever|forever|still)\b"#), !namesActivity,
+              let dew = v.report.current.dewPoint, f(dew) >= 65, let change = airChange() else { return nil }
+        let isOver = change.text.hasPrefix("Around")
+        return say(isOver ? .no : .yes, isOver ? "It lets up \(change.text.lowercasedFirst)" : change.text)
+    }
+
     private func airChange() -> Reply? {
         let hours = v.hours(q.period?.start ?? v.now, ahead.end).filter { $0.dewPoint != nil }
         guard let now = v.report.current.dewPoint ?? hours.first?.dewPoint, hours.count > 6 else { return nil }

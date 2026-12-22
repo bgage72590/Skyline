@@ -48,7 +48,7 @@ public enum QuestionTime {
 
         if match(#"\b(yesterday|last night|last week|last weekend|last month|earlier today|when was the last time|when (?:was|were|did) the last|the last time (?:it|we|there|new york))\b"#, text) != nil { out.isHistory = true }
         // "How much rain have we had?" and "did it snow?" are over too. "Did they say it would?" isn't.
-        if match(#"\bhow (?:much|many)\b.*\b(?:rain|snow|inches|precipitation|rainfall|snowfall)\b.*\b(?:have|has|had|did (?:it|we)|was|were|fell|fallen)\b|\bdid (?:it|we) (?:rain|snow|freeze|get|have)\b|\bwas (?:it|there)\b(?! (?:supposed|going|meant))|\bhas it (?:rained|snowed|been)\b"#, text) != nil,
+        if match(#"\bhow (?:much|many)\b.*\b(?:rain|snow|inches|precipitation|rainfall|snowfall)\b.*\b(?:have|has|had|did (?:it|we)|was|were|fell|fallen)\b|\bdid (?:it|we) (?:rain|snow|freeze|get|have)\b|\b(?:what|how \w+) (?:was|were) (?:the |our |it )(?:highs?|lows?|temp\w*|weather|rain\w*|snow\w*|wind\w*|heat|on|over|last)\b(?!.*\b(?:again|supposed|today|tomorrow|tonight|this week\w*|next|rest of)\b)|\bwas (?:it|there)\b(?! (?:supposed|going|meant))|\bhas it (?:rained|snowed|been)\b"#, text) != nil,
            match(#"\b(?:will|expect|expected|coming|going to|supposed)\b"#, text) == nil { out.isHistory = true }
         if match(#"\b(right now|just now|now|currently|at the moment|this minute)\b"#, text) != nil { out.isNow = true }
 
@@ -212,7 +212,7 @@ public enum QuestionTime {
            let number = Int(hit.groups[1]), let day = next(month: month, day: number) {
             return (day, name(day), hit.range)
         }
-        if let hit = match(#"\bthe (\d{1,2})(?:st|nd|rd|th)\b"#, text), let number = Int(hit.groups[0]),
+        if let hit = match(#"\bthe (\d{1,2})(?:st|nd|rd|th)\b(?! (?:floor|street|st|ave\w*|grade|birthday|anniversary|mile|hole|inning|hour|time|story|precinct|ward|district|century|year)\b)"#, text), let number = Int(hit.groups[0]),
            let day = next(month: nil, day: number) {
             return (day, name(day), hit.range)
         }

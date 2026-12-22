@@ -60,7 +60,7 @@ struct ForecastReplies {
     private func topic() -> Reply? {
         // "Who won the game last night?" isn't about the game's weather.
         if q.reading.isHistory { return limits() }
-        let topics: [() -> Reply?] = [accuracy, limits, alerts, twoTimes, hourly, afterRain, beforeHeat, sunStrength, dryAir, airQuality, moon, household, countedDays, shoes, travel, activity, clothing, rankedDay, compare,
+        let topics: [() -> Reply?] = [accuracy, limits, alerts, twoTimes, hourly, afterRain, beforeHeat, sunStrength, dryAir, grossness, sweating, airQuality, moon, household, countedDays, shoes, travel, activity, clothing, rankedDay, compare,
                                       stopping, ice, snow, thunder, rain, storm, wind, daylight, humidity, pressure, temperature, sky, overview]
         for topic in topics {
             if let reply = topic() { return reply }
@@ -72,7 +72,8 @@ struct ForecastReplies {
     /// questions. Nil when the parts that ask don't stand on their own.
     private func askedParts() -> Reply? {
         let asks = q.asks
-        guard !asks.isEmpty, asks.count <= 2 else { return nil }
+        // "Heading to a cabin in Vermont this weekend, will it snow?" The whole question knows it's about Vermont.
+        guard !asks.isEmpty, asks.count <= 2, elsewhere == nil else { return nil }
         // "There's talk of a hurricane. Is anything headed our way?" needs the first part to make sense.
         if asks.count == 1, let ask = asks.first, !ask.has(Self.weatherWords), !ask.has(Self.clothes), !ask.has(#"\b(above|below|over|under|past) -?\d"#), !ForecastReplies(ask).namesActivity { return nil }
         // "Is there a heat advisory, and when does it end?" The first answer says when.
@@ -294,6 +295,8 @@ struct ForecastReplies {
             guard let first = ahead.first else { return say(.no, "There's no snow in the forecast \(q.period?.phrase ?? horizon)", spells(in: self.ahead).first(where: about.matches).map { v.says($0) }) }
             return say(first.isLikely && first.snowCM >= 1 ? .yes : .maybe, v.says(whole(first), chance: first.chance), v.amount(first).map { "Expect \($0)" } ?? "Only a dusting is expected")
         }
+        // "A dusting, or something I have to shovel?"
+        if q.has(#"\bdusting or\b"#), !ahead.isEmpty { return howMuch(about, ahead) }
         // "If it snows tomorrow, will it stick?" First, whether it does.
         if q.has(#"\bif\b"#), q.period != nil, ahead.isEmpty, !about.isNow { return falling(about) }
         if q.has(#"\bmelt\w*\b|\bsnow ?man\b.*\b(last|survive|make it)\b|\bsnow (last|stay|stick) around\b"#) { return melting() }
@@ -623,7 +626,7 @@ struct ForecastReplies {
                 let cold = v.hours(p.start, p.end).filter { $0.temperature <= (spell.isFrozen ? -0.5 : 0) }
                 if spell.isLikely, spell.isFrozen, let low = cold.min(by: { $0.temperature < $1.temperature }) {
                     // Snow that melts in the afternoon freezes again overnight.
-                    reasons.append((2, "Any snow or slush left from \(v.day(spell.end)) can freeze again, because it drops to \(v.temp(low.temperature)) around \(v.at(low.time))"))
+                    reasons.append((2, "\(q.has(#"\bsnow\w*\b"#) && !v.spells(p.start, p.end).contains { $0.isFrozen && $0.chance >= ForecastVoice.possible } ? "There's no snow in the forecast \(p.phrase). But any" : "Any") snow or slush left from \(v.day(spell.end)) can freeze again, because it drops to \(v.temp(low.temperature)) around \(v.at(low.time))"))
                 } else if spell.isLikely, let first = cold.first, first.time < spell.end.addingTimeInterval(8 * 3600) { reasons.append((2, "Wet ground can freeze after \(v.at(first.time))")) }
                 continue
             }
@@ -734,7 +737,14 @@ struct ForecastReplies {
             return say(nil, lead, tell(spell, p), worst)
         }
         if q.asksWhen || !q.isYesNo { return say(nil, tell(spell, p), worst) }
-        return say((size >= 1) != isSpared ? .yes : .no, size >= 1 ? nil : "Nothing that looks like a storm", tell(spell, p), size >= 1 ? worst : nil)
+        // "Isn't there a big storm Friday?" There is one, on another day.
+        let bigger = size >= 1 || q.period == nil ? nil : strongest(ahead).flatMap { strength($0) >= 1 ? $0 : nil }
+        // Rain from 4 PM tomorrow, with the worst of it on Thursday.
+        if let bigger, bigger.start < p.end, bigger.end > p.start {
+            let part = bigger.start >= p.start ? "the start of" : bigger.end <= p.end ? "the end of" : "part of"
+            return say(nil, isSpared ? "Not entirely" : "Just \(part) one", tell(bigger), v.heaviest(bigger).map { "The worst of it is \($0)" })
+        }
+        return say((size >= 1) != isSpared ? .yes : .no, size >= 1 ? nil : "Nothing that looks like a storm", tell(spell, p), size >= 1 ? worst : bigger.map { "The bigger storm comes \($0.start < p.start ? "before that" : "after that"): \(tell($0).lowercasedFirst)" })
     }
 
     // MARK: Wind
@@ -763,7 +773,7 @@ struct ForecastReplies {
                        "Gusts reach \(v.speed(next.gust)) \(isNow ? "until then" : next.from == next.to ? "around \(v.at(next.from))" : "from \(v.range(next.from, next.to))")\(after.map { ", then drop to about \(v.speed($0))" } ?? "")")
         }
         let hours = strong.map { $0 == $1 ? "around \(v.at($0))" : "from \(v.range($0, $1))" }
-        if isDying { return say(.yes, "It's not windy \(stretch), \(lightly(wind))") }
+        if isDying { return say(nil, "It's not windy \(stretch), \(lightly(wind))") }
         if wind.gust < 40 {
             return say(.no, "\(q.asksWhen ? "It doesn't. " : "")The wind stays light \(stretch), \(lightly(wind))", q.period == nil ? nextWind : nil)
         }

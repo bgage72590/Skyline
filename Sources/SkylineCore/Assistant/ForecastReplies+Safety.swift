@@ -225,6 +225,11 @@ extension ForecastReplies {
         guard let hottest = hours.max(by: { ($0.apparentTemperature ?? $0.temperature) < ($1.apparentTemperature ?? $1.temperature) }) else { return nil }
         let feel = hottest.apparentTemperature ?? hottest.temperature
         guard f(feel) >= 88 else { return nil }
+        // "Which days should I work from home?"
+        if q.has(#"\b(which|what) days?\b"#) {
+            let bad = v.dailies(v.now, ahead.end).compactMap { day in v.hours(max(v.now, day.date), day.date.addingTimeInterval(86_400)).map { $0.apparentTemperature ?? $0.temperature }.max().flatMap { f($0) >= 95 ? "\(v.day(day.date)) (feels like \(v.temp($0)))" : nil } }
+            if !bad.isEmpty { return say(nil, Self.list(bad), "Heat illness can come on sooner in pregnancy, so on days you do go out, carry water and rest somewhere cool. Get medical care right away if you feel dizzy, sick, or overheated", alertNote(after: v.now)) }
+        }
         return say(nil, "Go easy. It feels like \(v.temp(feel)) around \(v.at(hottest.time))\(q.has(#"\b(subway|platforms?|station)\b"#) ? ", and a subway platform can be hotter still" : "")",
                    "Heat illness can come on sooner in pregnancy, so carry water and rest somewhere cool. Get medical care right away if you feel dizzy, sick, or overheated", alertNote(after: p.start))
     }

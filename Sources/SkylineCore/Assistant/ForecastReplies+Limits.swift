@@ -33,7 +33,7 @@ extension ForecastReplies {
     // MARK: What the forecast can't say
 
     func limits() -> Reply? {
-        if let settings = units() { return settings }
+        if let settings = units() ?? reminders() { return settings }
         if isOffTopic { return Reply(text: ForecastAssistantCopy.uncovered()) }
         // "How many days until Christmas?"
         if q.has(#"\bhow many (more )?(days|sleeps) (until|till|til|to|before)\b"#), let days = q.reading.dayOffset, days > 0 {
@@ -45,6 +45,12 @@ extension ForecastReplies {
         }
         let past = isPastForecast
         if !past, let other = elsewhere ?? destination {
+            // "We're driving to my sister's in New Jersey." The trip starts here, so this end is worth an answer.
+            if q.has("\\b(driv\\w+|head\\w*|go|going|fly\\w*|flight|travel\\w*|trip|train|bus|get|getting) (\\w+ )?(to|from)\\b.*\\bin (the )?\(NSRegularExpression.escapedPattern(for: other.lowercased()))\\b"),
+               !q.has(#"\bthere\b"#), var trip = travel() {
+                trip.text += " That's the forecast for \(place). Search for \(other) in the sidebar to check the other end."
+                return trip
+            }
             return say(nil, "I only have the forecast for \(place) here", "Search for \(other) in the sidebar, pick it, and ask again there")
         }
         // "Where can I buy a window AC?" isn't about the weather.
@@ -64,9 +70,9 @@ extension ForecastReplies {
                 return say(nil, "This forecast doesn't include yesterday, so I can't say whether it's warmer or colder",
                            today.map { "Today's high is \(v.temp($0.high))" })
             }
-            return say(nil, "The forecast only looks ahead, so I can't see what already happened", q.days.contains { $0 > 0 } ? q.period.map(dayLine) : rightNow)
+            return say(nil, "The forecast only looks ahead, so I can't see what already happened", q.days.contains { $0 > 0 } ? q.period.flatMap { $0.start < ahead.end ? dayLine($0) : nil } ?? rightNow : rightNow)
         }
-        let far = q.period == nil && q.has(#"\b(next|this|the) (month|year|winter|summer|spring|fall|autumn|season)\b|\b(two|2|three|3|four|4) weeks\b|\bin (january|february|march|april|may|june|july|august|september|october|november|december)\b"#)
+        let far = q.period == nil && q.has(#"\b(next|this|the) (month|year|winter|summer|spring|fall|autumn|season)\b(?! (storm|weather|advisory|warning|watch|coat|jacket|boots|solstice|break|clothes|tires))|\b(two|2|three|3|four|4) weeks\b|\bin (january|february|march|april|may|june|july|august|september|october|november|december)\b"#)
         if past || (far && !q.has(#"\bsnow ?blower\b"#)) {
             let when = q.reading.name ?? (q.period?.name).map { $0 }
             return say(nil, "That's past the end of this forecast, which runs \(horizon)", when.map { "Ask again closer to \($0)" })
@@ -91,7 +97,20 @@ extension ForecastReplies {
         // "Take a rain check on golf?" can be about the rain. How to word one isn't.
         let isIdiom = q.has(#"\bunder the weather\b"#) || AskQuestion.matches(#"(?i)\bhow (do|can|should|would|to)\b.*\brain ?check\b"#, q.original)
         let isElse = q.has(#"\b(retrograde|horoscopes?|zodiac|astrology|tarot|stocks?|earnings|polite pass|stains? (out|from|off))\b|\b(get|getting|remove|removing)\b.*\bstains?\b"#) || (q.has(#"\bfeeling sick\b|\b(is|am|are|feel|feels) sick\b"#) && !q.has(#"\b(dog|cat|heat|hot|sun)\b"#))
-        return isIdiom || isDevice || isRepair || isCooking || isScore || isReview || isHealth || isMoney || (isElse && !q.has(#"\b(rain\w*|snow\w*|storm\w*|weather|forecast)\b"#) && !isOutside)
+        let isLanguage = q.has(#"\bhow (do|would|can) (you|i|we) (say|spell|pronounce|translate)\b|\btranslat\w*\b"#)
+        return isLanguage || isIdiom || isDevice || isRepair || isCooking || isScore || isReview || isHealth || isMoney || (isElse && !q.has(#"\b(rain\w*|snow\w*|storm\w*|weather|forecast)\b"#) && !isOutside)
+    }
+
+    /// "Can you notify me when it starts snowing?" Settings has a switch for that. "Set an alarm" is another app's job.
+    private func reminders() -> Reply? {
+        if q.has(#"\b(notif\w*|(alert|ping|text|email|warn|buzz|remind) (me|us))\b.*\b(when|if|before|once|about)\b"#), !q.has(#"\bremind (me|us) about\b"#) {
+            let isAlert = q.has(Self.alertWords) || q.has(#"\b(tornado\w*|flood\w*|hurricane)\b"#)
+            let next = spells(in: ahead).first { q.has(#"\bsnow\w*\b"#) ? $0.isFrozen : true }
+            return say(nil, "Open Settings from the Skyline menu, and turn on “\(isAlert ? "Weather warnings" : "Rain starting or stopping")” under Notifications", isAlert ? nil : "It watches the next couple of hours, for snow too",
+                       isAlert ? alertNote(after: v.now) : next.map { v.says($0) })
+        }
+        guard q.has(#"^ (please |can you |could you |will you |would you |hey )*(remind me|(set|make|create) (a|an|my|the) (\w+ )?(alarm|timer|reminder|appointment)|wake me)\b"#) else { return nil }
+        return say(nil, "I can't set alarms or reminders, only answer questions about the weather")
     }
 
     private var isPastForecast: Bool {
@@ -186,14 +205,31 @@ extension ForecastReplies {
     }
 
     /// A place the question names that isn't this one.
-    private var elsewhere: String? {
-        var own = [place, v.report.location.region ?? "", v.report.location.country ?? ""].joined(separator: " ").lowercased()
-        if place.hasPrefix("New York") { own += " nyc manhattan brooklyn queens bronx staten island harlem" }
-        func isOwn(_ name: String) -> Bool { name.split(separator: " ").contains { own.contains($0.lowercased()) } }
+    var elsewhere: String? {
+        // "My sister in Boston is coming. Will it rain here?"
+        guard !q.has(#"\bhere\b"#) else { return nil }
+        let isNewYork = place.hasPrefix("New York")
+        // Every word has to belong here: "New Jersey" isn't New York, and "Rhode Island" isn't Staten Island.
+        let own = Set([place, v.report.location.region ?? "", v.report.location.country ?? "", "city greater downtown upper lower north south east west northern southern eastern western central", isNewYork ? "nyc manhattan brooklyn queens bronx" : ""]
+            .joined(separator: " ").lowercased().split { !$0.isLetter && $0 != "'" }.map(String.init))
+        // "York" alone isn't New York, but "Newport" is Newport Beach.
+        let names = ([place, v.report.location.region ?? "", v.report.location.country ?? ""] + (isNewYork ? ["nyc", "manhattan", "brooklyn", "queens", "bronx"] : [])).map { $0.lowercased() }
+        // Whole names only. Greenwich Village is here, and Greenwich isn't.
+        let neighborhoods: Set<String> = !isNewYork ? [] : [
+            "staten island", "harlem", "east harlem", "dumbo", "soho", "noho", "nolita", "tribeca", "chelsea", "astoria", "bushwick", "williamsburg", "greenpoint", "flushing", "inwood", "bensonhurst", "flatbush",
+            "ridgewood", "woodside", "sunnyside", "forest hills", "bay ridge", "red hook", "park slope", "cobble hill", "carroll gardens", "gowanus", "sunset park", "riverdale", "fordham", "rockaway", "far rockaway",
+            "the rockaways", "rockaways", "rockaway beach", "coney island", "brighton beach", "west village", "east village", "chinatown", "gramercy", "murray hill", "kips bay", "financial district", "fidi", "hudson yards",
+            "long island city", "lic", "roosevelt island", "governors island", "midtown", "midtown east", "midtown west", "midtown manhattan", "flatiron", "nomad", "little italy", "sheepshead bay", "mill basin", "hell's kitchen", "lower east side", "upper east side", "upper west side"]
+        func isOwn(_ name: String) -> Bool {
+            let name = name.lowercased()
+            let words = name.split(separator: " ").map(String.init)
+            if words.count == 1 { return neighborhoods.contains(name) || names.contains { $0 == name || $0.hasPrefix(name + " ") } }
+            return neighborhoods.contains(name) || words.allSatisfy(own.contains)
+        }
         // "In Boston", typed with its capital.
-        let common: Set<String> = ["the", "my", "our", "this", "that", "a", "an", "general", "advance", "fahrenheit", "celsius", "bed", "time"]
+        let common: Set<String> = ["the", "my", "our", "this", "that", "a", "an", "general", "advance", "fahrenheit", "celsius", "bed", "time", "mom", "dad", "mum", "grandma", "grandpa", "zone", "english", "spanish", "french", "italian", "polish", "chinese"]
         if q.original.contains(where: \.isLowercase),
-           let hit = q.original.range(of: #"\b[Ii]n (?:the )?([A-Z][a-z]+(?: [A-Z][a-z]+)*)"#, options: .regularExpression) {
+           let hit = q.original.range(of: #"\b[Ii]n (?:the )?([A-Z][a-z]+(?: [A-Z][a-z]+)*)\b(?!['’]s)"#, options: .regularExpression) {
             let name = q.original[hit].replacingOccurrences(of: #"^[Ii]n (the )?"#, with: "", options: .regularExpression)
             let first = name.lowercased().split(separator: " ").first.map(String.init) ?? ""
             // "In Central Park", "in Yankee Stadium": still this city.
@@ -201,11 +237,16 @@ extension ForecastReplies {
             let isTime = AskQuestion.matches(#"\b(morning|afternoon|evening|night|january|february|march|april|may|june|july|august|september|october|november|december|\w+day|christmas|easter|spring|summer|fall|winter)\b"#, name.lowercased())
             if !common.contains(first), !isTime, !isLandmark, !isOwn(name) { return name }
         }
-        let states = PlaceSearch.usStates.values.map { $0.lowercased() }.filter { $0 != "washington" }
+        // "Any snow up at Hunter Mountain?", however it's typed.
+        if let hit = AskQuestion.groups(#"\b(?:up|over|out|down) (?:at|in|on|by) ((?!the |my |our |a |this |that )\w+(?: \w+)? (?:mountain|mtn|lake|valley|island|beach|falls|hills|springs))\b"#, q.text), !isOwn(hit[1]) {
+            return hit[1].split(separator: " ").map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
+        }
+        let states = PlaceSearch.usStates.values.map { $0.lowercased() }
         let cities = ["boston", "chicago", "miami", "los angeles", "san francisco", "seattle", "denver", "dallas", "houston", "austin",
                       "atlanta", "philadelphia", "philly", "orlando", "tampa", "las vegas", "phoenix", "san diego", "portland", "detroit",
-                      "minneapolis", "nashville", "new orleans", "washington dc", "new york", "nyc", "london", "paris", "toronto", "tokyo"]
-        guard let name = (states + cities).first(where: { q.has("\\b(in|for|near) \($0)\\b") }), !isOwn(name) else { return nil }
+                      "minneapolis", "nashville", "new orleans", "new york", "nyc", "london", "paris", "toronto", "tokyo"]
+        // "Near Houston Street" and "in Washington Square" are here.
+        guard let name = (states + cities).first(where: { q.has("\\b(in|for|near) \($0)\\b(?! (square|heights|ave|avenue|street|st|road|rd|bridge|park|plaza|hall|center|station|university|college|school)\\b)") }), !isOwn(name) else { return nil }
         return name == "nyc" ? "New York" : name.split(separator: " ").map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
     }
 }
