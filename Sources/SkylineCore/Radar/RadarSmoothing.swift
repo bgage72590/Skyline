@@ -125,7 +125,11 @@ public enum RadarSmoothing {
         let wasAtNow = !current.isEmpty && index >= oldNow
         let newNow = adjusted.lastIndex { !$0.isForecast } ?? max(0, adjusted.count - 1)
         var next = index
-        if current.isEmpty || wasAtNow || !isPlaying { next = newNow }
+        if current.isEmpty || wasAtNow { next = newNow } else if !isPlaying, current.indices.contains(index) {
+            // Paused on an earlier picture: stay on that moment, or the oldest one left, while newer ones arrive.
+            let time = current[index].time
+            next = adjusted.indices.min { abs(adjusted[$0].time.timeIntervalSince(time)) < abs(adjusted[$1].time.timeIntervalSince(time)) } ?? newNow
+        }
         next = min(next, max(0, adjusted.count - 1))
         return .reset(frames: adjusted, index: next)
     }

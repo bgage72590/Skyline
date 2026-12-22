@@ -7,6 +7,8 @@ enum MRMSFrameLoader {
     struct Loaded: Sendable {
         var index: Int
         var field: MRMSField
+        /// The file it came from, so the next list of frames can use it again.
+        var volume: String
     }
 
     private static let http = URLSessionHTTPClient()
@@ -15,17 +17,18 @@ enum MRMSFrameLoader {
         template.contains("USCOMP-N0Q")
     }
 
-    static func fields(frames: [RadarFrame], shown: Int) -> AsyncStream<Loaded> {
+    /// `known` is what the last list of frames already downloaded, by file. Only the new ones are fetched.
+    static func fields(frames: [RadarFrame], shown: Int, known: [String: MRMSField]) -> AsyncStream<Loaded> {
         AsyncStream { continuation in
             let task = Task {
-                await produce(frames: frames, shown: shown, continuation: continuation)
+                await produce(frames: frames, shown: shown, known: known, continuation: continuation)
                 continuation.finish()
             }
             continuation.onTermination = { _ in task.cancel() }
         }
     }
 
-    private static func produce(frames: [RadarFrame], shown: Int, continuation: AsyncStream<Loaded>.Continuation) async {
+    private static func produce(frames: [RadarFrame], shown: Int, known: [String: MRMSField], continuation: AsyncStream<Loaded>.Continuation) async {
         let days = Array(Set(frames.map { dayString($0.time) })).sorted()
         var volumes: [MRMSCatalog.Volume] = []
         for day in days {
@@ -51,9 +54,11 @@ enum MRMSFrameLoader {
                     let frame = frames[index]
                     let volume = matched[frame.time]
                     group.addTask {
-                        guard let volume, let data = await fetch(volume), data.count <= 8 << 20,
+                        guard let volume else { return nil }
+                        if let hit = known[volume.key] { return Loaded(index: index, field: hit, volume: volume.key) }
+                        guard let data = await fetch(volume), data.count <= 8 << 20,
                               let field = MRMSDecoder.decode(data) else { return nil }
-                        return Loaded(index: index, field: field)
+                        return Loaded(index: index, field: field, volume: volume.key)
                     }
                 }
             }
