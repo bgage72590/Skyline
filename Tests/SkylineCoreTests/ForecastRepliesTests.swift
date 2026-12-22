@@ -258,6 +258,7 @@ struct ForecastRepliesTests {
         Ask("what's the low today", "Tonight's low is around 35°F", [], not: ["Today's"]),
         Ask("what's the temperature today", "It's 43°F now.", ["Tonight's low"], not: ["high"]),
         Ask("is it warm today", "No.", ["43°F now"], not: ["high"]),
+        Ask("what's the heat index today", "The heat index peaks at 43°F", [], not: ["high"]),
         Ask("is tomorrow warmer than today?", "Tomorrow's high is 55°F.", ["no longer has it", "43°F now"], not: ["Yes", "No."]),
         Ask("is tomorrow colder than today", "Tomorrow's high is 55°F.", ["no longer has it", "43°F now"], not: ["Yes", "No.", "A little"]),
         Ask("which is warmer, today or tomorrow", "Tomorrow's high is 55°F.", ["no longer has it"]),

@@ -435,12 +435,12 @@ extension ForecastReplies {
             return say(judge(extreme ?? first.apparentTemperature ?? first.temperature, wantsLow, wantsHigh, isNight: false), words, feel)
         }
         if q.has(#"\bheat index\b"#), let hottest = s.hours.max(by: { ($0.apparentTemperature ?? -99) < ($1.apparentTemperature ?? -99) }), let feel = hottest.apparentTemperature {
-            return say(nil, "The heat index peaks at \(v.temp(feel)) around \(v.at(hottest.time))", "The actual high is \(v.temp(high))")
+            return say(nil, "The heat index peaks at \(v.temp(feel)) around \(v.at(hottest.time))", isLateToday(p) ? nil : "The actual high is \(v.temp(high))")
         }
         if q.has(#"\bwind ?chill\b"#), let coldest = s.hours.min(by: { ($0.apparentTemperature ?? 99) < ($1.apparentTemperature ?? 99) }), let feel = coldest.apparentTemperature {
             // The weather service only gives a wind chill at 50°F or below.
             if self.f(feel) > 50 { return say(nil, "There's no wind chill when it's this warm", "It feels like \(v.temps(feels.min() ?? feel, feels.max() ?? feel)) \(p.phrase)") }
-            return say(nil, "The wind chill bottoms out at \(v.temp(feel)) around \(v.at(coldest.time))", "The actual low is \(v.temp(low))")
+            return say(nil, "The wind chill bottoms out at \(v.temp(feel)) around \(v.at(coldest.time))", isLateToday(p) ? nil : "The actual low is \(v.temp(low))")
         }
         if q.has(#"\b(feels? like|real ?feel)\b"#), !q.isYesNo, let low = feels.min(), let high = feels.max() {
             return say(nil, "It feels like \(v.temps(low, high)) \(p.phrase)", "The actual temperature is \(v.temps(s.hours.map(\.temperature).min() ?? low, s.hours.map(\.temperature).max() ?? high))")
