@@ -36,10 +36,10 @@ extension ForecastReplies {
             return (words, "It's \(words) \(p.phrase)")
         }
         // Late in the day the high has already happened.
-        let current = v.report.current.temperature
-        if v.offset(p.start) == 0, let peak = s.hours.map(\.temperature).max(), v.units.temperature(high) - v.units.temperature(peak) >= 3 || (v.hour(v.now) >= 15 && v.units.temperature(peak) - v.units.temperature(current) < 1.5) {
+        let current = v.report.current.temperature, isLate = isLateToday(p)
+        if v.offset(p.start) == 0, let peak = s.hours.map(\.temperature).max(), v.units.temperature(high) - v.units.temperature(peak) >= 3 || (v.hour(v.now) >= 15 && v.units.temperature(peak) - v.units.temperature(current) < 1.5) || isLate {
             let bottom = v.temp(s.hours.map(\.temperature).min() ?? low)
-            let way = v.units.temperature(peak) - v.units.temperature(current) >= 2 ? "rising to \(v.temp(peak)), then falling to \(bottom)" : "falling to \(bottom)"
+            let way = v.units.temperature(peak) - v.units.temperature(current) >= 2 ? "rising to \(v.temp(peak))\(isLate ? "" : ", then falling to \(bottom)")" : "falling to \(bottom)"
             return ("\(v.temp(current)) now, \(way)", "It's \(v.temp(current)) now, \(way)")
         }
         return ("with a high of \(v.temp(high)) and a low of \(v.temp(low))", "The high is \(v.temp(high)) and the low is \(v.temp(low))")
@@ -68,7 +68,8 @@ extension ForecastReplies {
             parts += wet.prefix(3).map { tell($0) }
             let isShort = wet.count > 3 || days.count < 5
             parts.append(wet.isEmpty ? "It looks dry \(p.phrase)" : isShort ? "" : "The other days look dry")
-            if let warm = days.max(by: { $0.high < $1.high }), let cold = days.min(by: { $0.high < $1.high }) {
+            let known = days.filter { !v.hasLostHigh(of: $0.date) }
+            if let warm = known.max(by: { $0.high < $1.high }), let cold = known.min(by: { $0.high < $1.high }) {
                 parts.append(v.temp(warm.high) == v.temp(cold.high) ? "Highs stay around \(v.temp(warm.high))"
                              : "Highs run from \(v.temp(cold.high)) \(v.day(cold.date)) to \(v.temp(warm.high)) \(v.day(warm.date))")
             }
@@ -83,6 +84,7 @@ extension ForecastReplies {
         let s = story(p)
         let wet = s.wet.max { $0.chance < $1.chance }
         let sky = wet.map { $0.isLikely ? ($0.isFrozen ? "snowy" : $0.kind == .storms ? "stormy" : "wet") : s.sky } ?? s.sky
+        if v.hasLostHigh(of: day.date) { return "\(v.day(day.date)) is \(sky)" }
         let chance = wet.flatMap { $0.isLikely ? nil : " with \(v.percent($0.chance)) chance of \($0.noun) and" } ?? " with"
         return "\(v.day(day.date)) is \(sky)\(chance) a high of \(v.temp(day.high))"
     }
@@ -302,9 +304,10 @@ extension ForecastReplies {
         }
         if isWarmth || q.has(#"\b(warm|cold|hot|temperatures?)\b"#) {
             // "Warmer this weekend?" is against today.
-            let isDays = q.period?.shape == .days && (q.days.isEmpty || q.days == [0])
+            let isDays = q.period?.shape == .days && (q.days.isEmpty || q.days == [0]), b = q.days.count > 1 ? q.days[1] : 0
+            if v.todayCard == nil, isDays || (a == 0) != (b == 0) { return againstToday(isDays ? nil : max(a, b), isTodayFirst: !isDays && a == 0) }
             guard let first = isDays ? q.period.flatMap({ v.dailies($0.start, $0.end).max { $0.high < $1.high } }) : day(a),
-                  let other = day(q.days.count > 1 ? q.days[1] : 0), first.date != other.date else { return nil }
+                  let other = day(b), first.date != other.date else { return nil }
             let gap = (v.units.temperature(first.high).rounded() - v.units.temperature(other.high).rounded())
             let subject = isDays ? q.period?.name ?? "" : name(v.offset(first.date))
             // "Really that much cooler?" Two degrees isn't.
@@ -330,6 +333,44 @@ extension ForecastReplies {
         let lead = abs(x - y) < 0.6 ? "They look about the same, with a slight edge to \(v.day(best.date))" : "\(v.day(best.date)) looks better than \(v.day(rest.date))"
         let restDay = AskQuestion.day(v.offset(rest.date), v)
         return say(nil, lead, "\(dayClause(best)), and \(dayClause(rest))", spells(in: restDay).first.map { v.says(shown($0, restDay), chance: $0.chance) })
+    }
+
+    // MARK: Once today's high is gone
+
+    /// About today, or about no day at all. From 8 PM "today" is the rest of the night.
+    private var isAboutToday: Bool {
+        !q.has(#"\b(tonight|overnight|night|this evening)\b"#) && (q.days.isEmpty || q.days == [0]) && (q.period.map { v.offset($0.start) == 0 && ($0.shape == .day || $0.isNight) } ?? true)
+    }
+
+    /// The whole of today, asked about then.
+    private func isLateToday(_ p: AskPeriod) -> Bool { p.shape == .day && v.hasLostHigh(of: p.start) }
+
+    /// What can still be said about today's warmth.
+    private var leftOfToday: (why: String, now: String, warmest: Double) {
+        let current = v.report.current.temperature, now = "It's \(v.temp(current)) now"
+        // With a warm front after dark, the evening can still beat the afternoon.
+        if let peak = v.hours(v.now, v.start(ofDay: 1)).max(by: { $0.temperature < $1.temperature }), v.units.temperature(peak.temperature) - v.units.temperature(current) >= 2 {
+            return ("This forecast no longer has today's high", "\(now), and it gets to \(v.temp(peak.temperature)) around \(v.at(peak.time))", peak.temperature)
+        }
+        return ("Today's high has passed, and this forecast no longer has it", now, current)
+    }
+
+    /// "What's the high today?", "is it warm today?"
+    private func restOfToday(_ wantsHigh: Bool, _ wantsLow: Bool, _ judged: Verdict? = nil) -> Reply {
+        let left = leftOfToday, asksHigh = q.has(#"\bhighs?\b"#), isOnlyLow = wantsLow && !wantsHigh && !q.isYesNo
+        return say(asksHigh ? nil : judged, wantsHigh && (asksHigh || !q.isYesNo) ? left.why : nil, isOnlyLow ? nil : left.now, nightLow(AskQuestion.part("night", 0, v)))
+    }
+
+    /// "Is tomorrow warmer than today?" Today got at least as warm as it still is, so a day that falls short of that is colder for
+    /// sure. Any other verdict would be a guess. Without an offset, it's the warmest of the days asked about.
+    private func againstToday(_ offset: Int?, isTodayFirst: Bool) -> Reply? {
+        let left = leftOfToday, p = offset.map { AskQuestion.day($0, v) } ?? q.period ?? ahead
+        guard let day = v.dailies(max(p.start, v.start(ofDay: 1)), p.end).max(by: { $0.high < $1.high }) else { return nil }
+        let isColder = v.units.temperature(left.warmest).rounded() - v.units.temperature(day.high).rounded() >= 2
+        let wantsWarm = q.has(#"\b(warmer|hotter|milder)\b"#), wantsCold = q.has(#"\b(colder|cooler)\b"#), isEither = q.has(#"\bor\b"#) && !q.has(#"\bthan\b"#)
+        return say(!isColder || wantsWarm == wantsCold || isEither ? nil : wantsWarm == isTodayFirst ? .yes : .no,
+                   offset == nil ? "The warmest it gets \(p.phrase) is \(v.temp(day.high)), \(v.day(day.date))" : "\(v.day(day.date))'s high is \(v.temp(day.high))",
+                   isColder ? nil : left.why, left.now)
     }
 
     // MARK: Temperature
@@ -365,6 +406,8 @@ extension ForecastReplies {
             return say(feels <= 52 ? .yes : feels <= 62 ? .somewhat : .no, dayLine(span))
         }
         guard q.has(#"\b(temp|temperatures?|degrees?|hot|hotter|hottest|heat|heating|cold\w*|warm\w*|cool|cooler|coolest|cooling|chill|chilly|freez\w*|froze\w*|frost\w*|frigid|highs?|lows?|feels? like|real ?feel|mild|milder|\d0'?s|(above|below)(?= (-?\d|zero|freezing))|(down|drops?|dips?|falls?|dropping|dipping|falling) to(?= -?\d{1,3}\b(?! (street|st|people|percent|inch\w*|feet|mph|miles)))|(hit|reach|top|break|crack|touch)(s|es|ing|ting|ping)?(?= (\w+ )?\d{2,3}\b(?! (percent|people|mph|miles)))|thaw\w*|melt\w*|sweltering|scorching|toasty|nippy|balmy)\b"#) else { return nil }
+        // "Is today's high above 50?" Once it's gone, the evening can't say.
+        if q.isYesNo, q.period != nil, q.has(#"\bhighs?\b"#), isAboutToday, v.todayCard == nil { return restOfToday(true, false) }
         if let range = decade() ?? threshold() { return range }
         // "How long is this cold supposed to last?"
         if q.has(#"\b(how (long|much longer)|when|until when)\b.*\b(last\w*|end\w*|stop\w*|over|break\w*|let up|ease\w*|go away|leave|leaving|stick around|stay|continue|done|gone)\b"#) { return trend() }
@@ -409,6 +452,7 @@ extension ForecastReplies {
         let day = p.shape == .day ? v.day(p.start) : p.name
         let owner = day.prefix(1).uppercased() + day.dropFirst()
         if p.shape == .day, wantsHigh != wantsLow || !q.isYesNo {
+            if isLateToday(p) { return restOfToday(wantsHigh, wantsLow, judge(wantsHigh ? feels.max() ?? high : high, wantsLow, wantsHigh, isNight: false)) }
             let peak = s.hours.max { $0.temperature < $1.temperature }, dip = s.hours.min { $0.temperature < $1.temperature }
             let isPast = v.offset(p.start) == 0 && (peak.map { v.units.temperature(high) - v.units.temperature($0.temperature) >= 2 } ?? false)
             let highText = "\(owner)'s high is \(v.temp(high))" + (isPast ? ", which has passed" : peak.map { ", around \(v.clock($0.time))" } ?? "")
@@ -430,8 +474,8 @@ extension ForecastReplies {
 
     /// "What's the high today?" after dark is about the day that's ending. The rest of the day may never reach it.
     private func todays(_ wantsHigh: Bool, _ wantsLow: Bool) -> Reply? {
-        guard wantsHigh != wantsLow || q.has(#"\bhighs? and lows?\b"#), q.has(#"\b(highs?|lows?)\b"#), !q.isYesNo, !q.has(#"\b(tonight|overnight|night|this evening)\b"#), q.days.isEmpty || q.days == [0],
-              q.period.map({ v.offset($0.start) == 0 && ($0.shape == .day || $0.isNight) }) ?? true, let card = v.dailies(v.now, v.start(ofDay: 1)).first else { return nil }
+        guard wantsHigh != wantsLow || q.has(#"\bhighs? and lows?\b"#), q.has(#"\b(highs?|lows?)\b"#), !q.isYesNo, isAboutToday else { return nil }
+        guard let card = v.todayCard else { return restOfToday(wantsHigh, wantsLow) }
         let rest = v.hours(v.now, v.start(ofDay: 1))
         func line(_ isHigh: Bool) -> (text: String, isPast: Bool) {
             let value = isHigh ? card.high : card.low, word = isHigh ? "high" : "low"
@@ -455,7 +499,7 @@ extension ForecastReplies {
     }
 
     private func highLow(_ p: AskPeriod) -> String? {
-        guard p.shape == .day, let day = v.dailies(p.start, p.end).first else { return nil }
+        guard p.shape == .day, let day = v.todayCard else { return nil }
         return "Today's high is \(v.temp(day.high)) and the low is \(v.temp(day.low))"
     }
 
@@ -525,7 +569,7 @@ extension ForecastReplies {
         // Already there: say so, and how far it goes.
         let current = v.report.current.temperature, isMetNow = isBelow ? current <= edge + 0.25 : current >= edge - 0.25
         if p.start <= v.now, isMetNow, !hours.allSatisfy(meets) || first.time <= v.now.addingTimeInterval(1800) {
-            return say(met, "It's already \(v.temp(v.report.current.temperature))", "The \(isBelow ? "low" : "high") is \(v.temp(extreme.temperature)), around \(v.at(extreme.time))")
+            return say(met, "It's already \(v.temp(v.report.current.temperature))", isLateToday(p) && !isBelow ? nil : "The \(isBelow ? "low" : "high") is \(v.temp(extreme.temperature)), around \(v.at(extreme.time))")
         }
         // Below freezing from the start of the day asked about.
         if first.time == hours.first?.time, hours.count > 2, p.start > v.now || hours.allSatisfy(meets) {
@@ -551,7 +595,7 @@ extension ForecastReplies {
         let isLow = p.isNight || q.has(#"\b(lows?|overnight|at night|tonight)\b"#) || (!q.has(#"\bhighs?\b"#) && !days.contains { holds($0.high) } && days.contains { holds($0.low) })
         func shown(_ day: DailyForecast) -> Int { Int(v.units.temperature(isLow ? day.low : day.high).rounded()) }
         func fits(_ day: DailyForecast) -> Bool { part.contains(shown(day) - base) }
-        guard !days.isEmpty else { return nil }
+        guard !days.isEmpty, !isLateToday(p) else { return nil }
         // "Still in the 90s at 8 tonight?" is about 8, not the day's high or low.
         let hours = p.isNight || p.shape == .day || p.shape == .days ? [] : v.hours(p.start, p.end)
         if !hours.isEmpty {
@@ -579,13 +623,16 @@ extension ForecastReplies {
     private func trend() -> Reply? {
         if q.has(#"\bheat ?wave\b"#) { return heatWave() }
         // "Does it cool off at night?" is about tonight's low, not the week.
-        if q.has(#"\b(at night|nights?|tonight|overnight|this evening|after dark|(when|once|after) the sun)\b"#), q.has(#"\bcool\w*\b"#), let high = v.dailies(v.now, v.start(ofDay: 1)).first?.high {
+        if q.has(#"\b(at night|nights?|tonight|overnight|this evening|after dark|(when|once|after) the sun)\b"#), q.has(#"\bcool\w*\b"#) {
             let night = q.period.flatMap { $0.isNight ? $0 : nil } ?? AskQuestion.part("night", 0, v)
             guard let low = v.hours(night.start, v.time(day: v.offset(night.end), hour: 9)).map(\.temperature).min() else { return nil }
-            let gap = (high - low) * 1.8
-            return say(gap >= 18 ? .yes : gap >= 10 ? .somewhat : .notReally, nightLow(night), "Today's high is \(v.temp(high))")
+            // Without today's high, it cools at least as much as it still has to go.
+            let high = v.todayCard?.high, gap = ((high ?? v.report.current.temperature) - low) * 1.8
+            return say(gap >= 18 ? .yes : gap >= 10 ? .somewhat : high == nil ? nil : .notReally, nightLow(night), high.map { "Today's high is \(v.temp($0))" } ?? leftOfToday.now)
         }
-        let days = v.dailies(q.period?.start ?? v.now, .distantFuture)
+        // The highs start with tomorrow's then, and a "no" would leave out whether tomorrow is already a change.
+        let from = q.period?.start ?? v.now, isLate = v.hasLostHigh(of: from)
+        let days = v.dailies(isLate ? v.start(ofDay: 1) : from, .distantFuture)
         guard let today = days.first, days.count > 1 else { return nil }
         // Turning points at least five degrees apart.
         var turns: [DailyForecast] = [today]
@@ -599,7 +646,7 @@ extension ForecastReplies {
         let isEnding = q.has(Self.endWords) || q.has(#"\bhow (long|much longer)\b"#)
         let wantsCold = q.has(#"\b(cool\w*|cold\w*|chill\w*|freez\w*)\b"#) != isEnding
         let target = days.dropFirst().first { wantsCold ? $0.high <= today.high - 2.7 : $0.high >= today.high + 2.7 }
-        guard turns.count > 1 else { return say(.no, "Highs stay close to \(v.temp(today.high)) \(horizon)") }
+        guard turns.count > 1 else { return say(isLate ? nil : .no, "Highs stay close to \(v.temp(today.high)) \(horizon)") }
         var parts: [String] = []
         for (last, day) in zip(turns, turns.dropFirst()).prefix(3) {
             parts.append("\(day.high > last.high ? (parts.isEmpty ? "rise to" : "climb to") : "drop to") \(v.temp(day.high)) \(v.day(day.date))")
@@ -610,7 +657,7 @@ extension ForecastReplies {
             let against = "with a high of \(v.temp(day.high)) against \(v.temp(today.high))"
             return q.asksWhen || isEnding ? "\(isEnding ? "Until " : "")\(v.day(day.date)), \(against) \(v.day(today.date))" : "\(v.day(day.date)) is \(wantsCold ? cooler(day.high) : "warmer") than \(v.day(today.date)), \(against)"
         }
-        return say(target == nil ? .no : .yes, lead, story)
+        return say(target != nil ? .yes : isLate ? nil : .no, lead ?? (isLate ? "\(v.day(today.date))'s high is \(v.temp(today.high))" : nil), story)
     }
 
     /// 80°F after 90°F is cooler, not colder.

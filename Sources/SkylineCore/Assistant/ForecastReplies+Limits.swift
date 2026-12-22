@@ -65,7 +65,7 @@ extension ForecastReplies {
             return say(nil, "I don't have averages or records for \(place)\(q.isYesNo ? ", so I can't say how this compares" : "")", dayLine(p))
         }
         if q.reading.isHistory, q.has(Self.weatherWords) || q.has(#"\b(yesterday|like|it)\b"#) {
-            let today = v.dailies(v.now, v.start(ofDay: 1)).first
+            let today = v.todayCard
             if q.has(#"\b(than|compared?|vs|versus|warmer|colder|cooler|hotter)\b"#) {
                 return say(nil, "This forecast doesn't include yesterday, so I can't say whether it's warmer or colder",
                            today.map { "Today's high is \(v.temp($0.high))" })

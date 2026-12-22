@@ -248,6 +248,72 @@ struct ForecastRepliesTests {
     ])
     func metNorwayAlone(_ ask: Ask) { check(ask, Self.metNorway) }
 
+    /// From 6 PM the weather service has no day card for today, only the evening's hours. The day peaked at 46°F, and it's 43°F now.
+    /// So today's high isn't a number to give, and nobody can say whether tomorrow's 55°F beats it.
+    @Test(arguments: [
+        Ask("what's the high today?", "Today's high has passed, and this forecast no longer has it.", ["43°F now", "Tonight's low is around 35°F"]),
+        Ask("how warm does it get today", "Today's high has passed", ["43°F now"]),
+        Ask("what are the high and low today", "Today's high has passed", ["Tonight's low is around 35°F"], not: ["Today's low"]),
+        Ask("is today's high above 45", "Today's high has passed", ["43°F now"], not: ["Yes", "No."]),
+        Ask("what's the low today", "Tonight's low is around 35°F", [], not: ["Today's"]),
+        Ask("what's the temperature today", "It's 43°F now.", ["Tonight's low"], not: ["high"]),
+        Ask("is it warm today", "No.", ["43°F now"], not: ["high"]),
+        Ask("is tomorrow warmer than today?", "Tomorrow's high is 55°F.", ["no longer has it", "43°F now"], not: ["Yes", "No."]),
+        Ask("is tomorrow colder than today", "Tomorrow's high is 55°F.", ["no longer has it", "43°F now"], not: ["Yes", "No.", "A little"]),
+        Ask("which is warmer, today or tomorrow", "Tomorrow's high is 55°F.", ["no longer has it"]),
+        Ask("will it be warmer this week", "The warmest it gets this week is 61°F, Thursday.", ["no longer has it"], not: ["Yes", "No."]),
+        Ask("does it cool off tonight", nil, ["Tonight's low is around 35°F", "43°F now"], not: ["Friday"]),
+        // Today got at least as warm as it still is, so a day that stays under 43°F is colder for sure.
+        Ask("will it be warmer friday", "No. Friday's high is 37°F.", ["43°F now"], not: ["no longer"]),
+        Ask("is friday colder than today", "Yes. Friday's high is 37°F.", ["43°F now"]),
+        Ask("is today warmer than saturday", "Yes. Saturday's high is 33°F.", ["43°F now"]),
+    ])
+    func onceTodaysHighIsGone(_ ask: Ask) { check(ask, Self.weatherService(at: Self.date(12, 22, 19))) }
+
+    /// From 8 PM, "today" is the rest of the night. Its high isn't today's either.
+    @Test func lateInTheEveningItsStillGone() {
+        let late = Self.weatherService(at: Self.date(12, 22, 21))
+        check(Ask("what's the high today?", "Today's high has passed", ["39°F now"]), late)
+        check(Ask("is today's high above 45", "Today's high has passed", ["39°F now"], not: ["No."]), late)
+        check(Ask("is tomorrow warmer than today?", "Tomorrow's high is 55°F.", ["39°F now"], not: ["Yes", "No."]), late)
+    }
+
+    /// At 2 PM the day card is still there. An ordinary forecast keeps it all day, and so does a weather service forecast saved before 6 PM.
+    @Test func todaysHighWhileItsKnown() {
+        let evening = Self.date(12, 22, 19)
+        var ordinary = Self.december, saved = Self.weatherService(at: evening)
+        ordinary.now = evening
+        saved.report.daily = Self.weatherService.report.daily
+        for (forecast, high) in [(Self.weatherService(at: Self.date(12, 22, 14)), "Today's high is 46°F, around 3 PM."), (Self.metNorway(at: Self.date(12, 22, 14)), "Today's high is 46°F, around 3 PM."),
+                                 (ordinary, "Today's high was 46°F."), (saved, "Today's high was 46°F.")] {
+            check(Ask("what's the high today?", high, []), forecast)
+            check(Ask("is tomorrow warmer than today?", "Yes. Tomorrow is warmer than today, with a high of 55°F against 46°F.", []), forecast)
+        }
+    }
+
+    /// Day cards made from the hours only cover the hours that are left. MET Norway's are, and with nothing but an hourly forecast
+    /// from the weather service, so would any others be.
+    @Test func hoursThatAreLeftDontMakeTodaysHigh() {
+        let now = Self.date(12, 22, 19)
+        for forecast in [Self.metNorway(at: now), Self.weatherService(at: now, hasDays: false)] {
+            for question in ["what's the high today?", "how warm does it get today", "is tomorrow warmer than today?", "how cold is it", "will it be in the 40s today"] {
+                let answer = said(question, forecast)
+                #expect(!answer.contains("high is 43°F") && !answer.contains("against 43°F") && !answer.hasPrefix("No."), "\(question) → \(answer)")
+            }
+        }
+        check(Ask("what's the high today?", "Today's high has passed", ["43°F now"]), Self.metNorway(at: now))
+        check(Ask("is tomorrow warmer than today?", "Tomorrow's high is 55°F.", ["no longer has it"], not: ["Yes"]), Self.metNorway(at: now))
+    }
+
+    /// When a warm front comes through after dark, the evening can still beat the afternoon.
+    @Test func aWarmingEveningMayNotHavePeaked() {
+        var front = Self.weatherService(at: Self.date(12, 22, 19))
+        for i in 0..<5 { front.report.hourly[i].temperature = Self.celsius(43 + Double(i)) }
+        check(Ask("what's the high today?", "This forecast no longer has today's high.", ["43°F now", "47°F around 11 PM"], not: ["passed"]), front)
+        check(Ask("what's the weather today", "Cloudy today, 43°F now, rising to 47°F.", [], not: ["high"]), front)
+        check(Ask("is monday colder than today", "Yes. Monday's high is 41°F.", ["47°F around 11 PM"]), front)
+    }
+
     /// The reason a plan fails is the one that rules it out. Tomorrow is warm enough to paint, but not dry for long enough.
     @Test(arguments: [
         Ask("is tomorrow a good day to paint the deck", "No.", ["11 AM to 3 PM", "4 PM tomorrow", "12 hours"], not: ["only reaches"]),
@@ -429,7 +495,10 @@ struct ForecastRepliesTests {
     }()
 
     /// The December week as the National Weather Service alone would have it, through the app's own code for that.
-    private static let weatherService: ForecastGroundingSnapshot = {
+    private static let weatherService = weatherService(at: december.now)
+
+    /// The service leaves out each period once it has ended. Its hourly forecast can also arrive without its daily one.
+    private static func weatherService(at now: Date, hasDays: Bool = true) -> ForecastGroundingSnapshot {
         let words = [0: "Sunny", 1: "Mostly Sunny", 2: "Partly Cloudy", 61: "Light Rain", 63: "Rain", 65: "Heavy Rain", 73: "Snow"]
         let hours = december.report.hourly.map { hour in
             NWSPeriod(name: "", startTime: hour.time, endTime: hour.time.addingTimeInterval(3600), isDaytime: hour.isDay, temperatureC: hour.temperature,
@@ -441,24 +510,26 @@ struct ForecastRepliesTests {
                       probabilityOfPrecipitation: day.precipitationProbability, relativeHumidity: nil, windSpeedKmh: nil, windDirection: nil, shortForecast: words[day.weatherCode] ?? "Cloudy",
                       detailedForecast: day.date == date(12, 24, 0) ? "Rain, mainly before 2pm. High near 61. New rainfall amounts between 1 and 2 inches possible." : "")
         }
-        let parts = NWSOnlyForecast.build(periods: days, hourlyPeriods: hours, coordinate: place.coordinate, timeZone: tz, now: december.now)!
-        return backup(parts.current, parts.hourly, parts.daily)
-    }()
+        let parts = NWSOnlyForecast.build(periods: hasDays ? days.filter { $0.endTime > now } : [], hourlyPeriods: hours.filter { $0.endTime > now }, coordinate: place.coordinate, timeZone: tz, now: now)!
+        return backup(parts.current, parts.hourly, parts.daily, now)
+    }
 
     /// The same week from MET Norway: hourly for 60 hours, then every six hours with no rain or sky.
-    private static let metNorway: ForecastGroundingSnapshot = {
+    private static let metNorway = metNorway(at: december.now)
+
+    private static func metNorway(at now: Date) -> ForecastGroundingSnapshot {
         let symbols = [0: "clearsky_day", 61: "lightrain", 63: "rain", 65: "heavyrain", 73: "snow"]
-        let ahead = december.report.hourly.filter { $0.time > december.now.addingTimeInterval(-3600) }
+        let ahead = december.report.hourly.filter { $0.time > now.addingTimeInterval(-3600) }
         let hours = ahead.enumerated().filter { $0.offset < 60 || $0.offset % 6 == 0 }.map { i, hour in
             MetNorwayDisplay.Hour(time: hour.time, temperatureC: hour.temperature, windKmh: hour.windSpeed, precipMM: i < 60 ? hour.precipitation : nil,
                                   symbolCode: i < 60 ? symbols[hour.weatherCode] ?? "cloudy" : nil)
         }
-        let parts = MetNorwayDisplay.build(hours: hours, coordinate: place.coordinate, timeZone: tz, now: december.now)!
-        return backup(parts.current, parts.hourly, parts.daily)
-    }()
+        let parts = MetNorwayDisplay.build(hours: hours, coordinate: place.coordinate, timeZone: tz, now: now)!
+        return backup(parts.current, parts.hourly, parts.daily, now)
+    }
 
-    private static func backup(_ current: CurrentConditions, _ hourly: [HourlyForecast], _ daily: [DailyForecast]) -> ForecastGroundingSnapshot {
-        let report = WeatherReport(location: place, fetchedAt: december.now, timeZoneIdentifier: tz.identifier, current: current, hourly: hourly, daily: daily, minutely: [], isOfflineFallback: false)
-        return ForecastGroundingSnapshot(report: report, units: .imperial, now: december.now, accuracy: nil)
+    private static func backup(_ current: CurrentConditions, _ hourly: [HourlyForecast], _ daily: [DailyForecast], _ now: Date) -> ForecastGroundingSnapshot {
+        let report = WeatherReport(location: place, fetchedAt: now, timeZoneIdentifier: tz.identifier, current: current, hourly: hourly, daily: daily, minutely: [], isOfflineFallback: false)
+        return ForecastGroundingSnapshot(report: report, units: .imperial, now: now, accuracy: nil)
     }
 }

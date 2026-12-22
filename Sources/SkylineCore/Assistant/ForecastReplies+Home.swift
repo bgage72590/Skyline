@@ -97,9 +97,11 @@ extension ForecastReplies {
         if let first = rain.first(where: { $0.isLikely }) ?? rain.first, total >= 4 {
             return say(first.isLikely ? .no : .maybe, v.says(shown(first, p), chance: first.chance), "The total is about \(v.rain(total))\(first.isLikely ? "" : " if it falls")")
         }
-        let high = (p.isNight ? days.first?.high : days.map(\.high).max()) ?? v.report.current.temperature
-        if f(high) < 45 { return say(.unlikely, "It only reaches \(v.temp(high)), and most plants need little water when it's that cold") }
-        return say(.yes, rain.first.map { "Only \(v.amount($0) ?? "a trace") of rain is likely \(p.phrase)" } ?? "\(p.title) look\(p.name.hasSuffix("days") ? "" : "s") dry", "The high is \(v.temp(high))")
+        // Today's high can be gone from the forecast by evening.
+        let now = v.report.current.temperature, isLate = p.shape != .days && v.hasLostHigh(of: p.start)
+        let high = isLate ? now : (p.isNight ? days.first?.high : days.map(\.high).max()) ?? now
+        if f(high) < 45 { return say(.unlikely, "\(isLate ? "It's \(v.temp(now)) now" : "It only reaches \(v.temp(high))"), and most plants need little water when it's that cold") }
+        return say(.yes, rain.first.map { "Only \(v.amount($0) ?? "a trace") of rain is likely \(p.phrase)" } ?? "\(p.title) look\(p.name.hasSuffix("days") ? "" : "s") dry", isLate ? "It's \(v.temp(now)) now" : "The high is \(v.temp(high))")
     }
 
     private func windows() -> Reply? {

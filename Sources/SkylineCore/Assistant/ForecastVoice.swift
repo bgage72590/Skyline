@@ -279,6 +279,18 @@ struct ForecastVoice: Sendable {
         return report.daily.filter { $0.date >= first && $0.date < end }.sorted { $0.date < $1.date }
     }
 
+    /// Today's day card, for its high and low. Nil in the evening when Open-Meteo is down, because they can't be known then. The
+    /// forecasts Skyline falls back on only look ahead: from 6 PM the National Weather Service's day cards start with tomorrow,
+    /// and one made from the hours only covers the evening.
+    var todayCard: DailyForecast? {
+        // MET Norway's cards are made from its hours, and so are any for a forecast that came without them.
+        let isFromHours = !hasChances || snapshot.report.daily.isEmpty
+        return isFromHours && hour(now) >= 18 ? nil : dailies(now, start(ofDay: 1)).first
+    }
+
+    /// True of today, once the forecast no longer has its high.
+    func hasLostHigh(of date: Date) -> Bool { offset(date) == 0 && todayCard == nil }
+
     static func isWet(_ hour: HourlyForecast) -> Bool {
         RainTiming.isWet(hour) || (hour.precipitation ?? 0) >= ForecastRainRules.amountMillimetres
     }
