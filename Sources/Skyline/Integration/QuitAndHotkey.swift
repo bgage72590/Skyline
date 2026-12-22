@@ -263,6 +263,9 @@ enum GlobalHotkey {
             print("[hotkey-test] duplicateRegistration=\(conflict) (non-zero means a conflict is detected)")
             let registered = isRegistered
             let found = statusButton() != nil
+            // One icon has one of these on each display. Builds 270 to 282 had a second, blank item.
+            let strips = NSApp.windows.filter { $0.className == "NSStatusBarWindow" }.count
+            let isAlone = strips <= max(1, NSScreen.screens.count)
             fire()
             try? await Task.sleep(for: .seconds(1.5))
             // The MenuBarExtra's window: visible, untitled, not the status-bar strip itself.
@@ -271,8 +274,8 @@ enum GlobalHotkey {
             fire()
             try? await Task.sleep(for: .milliseconds(500))
             let closedAgain = !isPanelOpen
-            print("[hotkey-test] registered=\(registered) statusButton=\(found) panelOpen=\(open) secondPressCloses=\(closedAgain) windows=\(classes)")
-            print(registered && found && open && closedAgain ? "[hotkey-test] PASS" : "[hotkey-test] FAIL")
+            print("[hotkey-test] registered=\(registered) statusButton=\(found) onlyIcon=\(isAlone) (\(strips) on \(NSScreen.screens.count) displays) panelOpen=\(open) secondPressCloses=\(closedAgain) windows=\(classes)")
+            print(registered && found && isAlone && open && closedAgain ? "[hotkey-test] PASS" : "[hotkey-test] FAIL")
             fflush(stdout)
             NSApp.terminate(nil)
         }

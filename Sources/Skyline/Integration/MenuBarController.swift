@@ -74,6 +74,8 @@ final class MenuBarController: NSObject {
     func install() {
         guard item == nil else { return }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        // macOS keeps whether an item shows by its order, and builds 270 to 282 put a hidden helper first.
+        item.isVisible = true
         self.item = item
         guard let button = item.button else { return }
         button.identifier = MenuBarStatusID.button
