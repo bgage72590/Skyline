@@ -4,25 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      mac_check:
-        type: boolean
-        default: false
-      model_probe:
-        type: boolean
-        default: false
-      icon_test:
-        type: boolean
-        default: false
-      reuse_run:
-        type: string
-        default: ""
 concurrency:
-  group: tests-${{ github.ref }}-${{ (inputs.mac_check || inputs.model_probe || inputs.icon_test) && github.sha || 'tests' }}
+  group: tests-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   swift-test:
-    if: ${{ !inputs.mac_check && !inputs.model_probe && !inputs.icon_test }}
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -92,64 +78,3 @@ jobs:
       - name: Summary
         if: always()
         run: grep -E "Executed [0-9]+ tests" test.log | tail -1 >> "$GITHUB_STEP_SUMMARY" || true
-
-  # Temporary: builds four versions and runs them on a hosted Mac. Nothing is published or installed.
-  mac-build:
-    if: ${{ inputs.mac_check && !inputs.reuse_run }}
-    runs-on: xcode-27
-    timeout-minutes: 25
-    permissions: { contents: read }
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: combined, ref: "${{ github.sha }}" }
-    steps:
-      - uses: actions/checkout@v4
-        with: { path: ci }
-      - uses: actions/checkout@v4
-        with: { path: src, fetch-depth: 0 }
-      - run: git -C src checkout -q ${{ matrix.ref }} && ci/ci-maccheck/build.sh ${{ matrix.name }}
-      - uses: actions/upload-artifact@v4
-        with: { name: "${{ matrix.name }}", path: "${{ matrix.name }}.tgz", retention-days: 1 }
-  mac-run:
-    needs: mac-build
-    if: ${{ !cancelled() && inputs.mac_check && (needs.mac-build.result == 'success' || inputs.reuse_run) }}
-    runs-on: xcode-27
-    timeout-minutes: 30
-    permissions: { contents: read, actions: read }
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: launch-combined, cmd: "launch.sh combined" }
-    name: ${{ matrix.name }}
-    steps:
-      - uses: actions/checkout@v4
-        with: { path: ci }
-      - uses: actions/download-artifact@v4
-        with: { path: dl, merge-multiple: true, run-id: "${{ inputs.reuse_run || github.run_id }}", github-token: "${{ github.token }}" }
-      - run: for f in dl/*.tgz; do tar xzf "$f"; done; ls apps; ci/ci-maccheck/${{ matrix.cmd }}
-  icon-test:
-    if: ${{ inputs.icon_test }}
-    strategy:
-      fail-fast: false
-      matrix: { os: [xcode-27, macos-26] }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
-    permissions: { contents: read }
-    steps:
-      - uses: actions/checkout@v4
-        with: { path: ci }
-      - run: ci/ci-maccheck/icontest.sh
-  model-probe:
-    if: ${{ inputs.model_probe }}
-    strategy:
-      fail-fast: false
-      matrix: { os: [xcode-27, macos-26] }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
-    permissions: { contents: read }
-    steps:
-      - uses: actions/checkout@v4
-      - run: sw_vers; xcodebuild -version; swiftc -parse-as-library -version 2>/dev/null | head -1; xcrun --show-sdk-version; swift ci-maccheck/probe.swift
