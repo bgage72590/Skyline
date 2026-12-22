@@ -1,37 +1,80 @@
 name: Tests
 on:
+  pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
-permissions: { contents: read }
-# Temporary, on this branch only: build 225 against the merged version, on the same Mac.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
-  mac-build:
-    runs-on: xcode-27
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: b225, ref: 882de0f }
-          - { name: merged, ref: fc35ca1d42b9c5b1f8b2cc5ce2018bff182d0347 }
-    steps:
-      - uses: actions/checkout@v4
-        with: { path: ci }
-      - uses: actions/checkout@v4
-        with: { path: src, fetch-depth: 0 }
-      - run: git -C src checkout -q ${{ matrix.ref }} && ci/ci-maccheck/build.sh ${{ matrix.name }}
-      - uses: actions/upload-artifact@v4
-        with: { name: "${{ matrix.name }}", path: "${{ matrix.name }}.tgz", retention-days: 1 }
-  mac-run:
-    needs: mac-build
-    runs-on: xcode-27
+  swift-test:
+    runs-on: macos-26
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix: { speed: [1, 4] }
-    name: speed ${{ matrix.speed }}
     steps:
       - uses: actions/checkout@v4
-        with: { path: ci }
-      - uses: actions/download-artifact@v4
-        with: { path: dl, merge-multiple: true }
-      - run: for f in dl/*.tgz; do tar xzf "$f"; done; ls apps; ci/ci-maccheck/cpu.sh ${{ matrix.speed }} b225 merged merged b225
+        with:
+          # The share gating test diffs against 096fa3bc. A depth-1 checkout does not have it.
+          fetch-depth: 0
+      - name: Select newest Xcode
+        run: |
+          XC=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          sudo xcode-select -s "$XC"
+          swift --version
+      - name: swift test
+        shell: bash
+        run: swift test 2>&1 | tee test.log
+      - name: Default variant
+        shell: bash
+        run: |
+          swift build 2>&1 | tee default-build.log
+          if grep -E ': warning:' default-build.log; then
+            echo "default variant build has warnings" >&2
+            exit 1
+          fi
+      - name: Share variant
+        shell: bash
+        run: |
+          swift build -Xswiftc -DSKYLINE_SHARE 2>&1 | tee share-build.log
+          if grep -E ': warning:' share-build.log; then
+            echo "share variant build has warnings" >&2
+            exit 1
+          fi
+      - name: QA variant
+        shell: bash
+        run: |
+          swift build -Xswiftc -DSKYLINE_QA_IDENTITY 2>&1 | tee qa-build.log
+          if grep -E ': warning:' qa-build.log; then
+            echo "QA variant build has warnings" >&2
+            exit 1
+          fi
+      - name: Release feed strings
+        shell: bash
+        run: |
+          check() {
+            local variant="$1" flag="$2" scratch="$3"
+            # The app executable links SkylineCore statically. A non-dynamic library product
+            # does not emit libSkylineCore.*, so strings runs on the Skyline binary.
+            local args=(-c release --product Skyline --scratch-path "$scratch")
+            if [[ -n "$flag" ]]; then
+              args+=(-Xswiftc "$flag")
+            fi
+            swift build "${args[@]}"
+            local bin_dir bin
+            bin_dir="$(swift build "${args[@]}" --show-bin-path)"
+            bin="$bin_dir/Skyline"
+            if [[ ! -f "$bin" ]]; then
+              echo "FAIL: missing release executable: $bin" >&2
+              echo "show-bin-path was: $bin_dir" >&2
+              ls -la "$bin_dir" >&2 || true
+              exit 1
+            fi
+            echo "strings binary ($variant): $bin"
+            scripts/check-feed-resolvers.sh --binary "$bin" --variant "$variant"
+          }
+          check default "" "$RUNNER_TEMP/rel-default"
+          check share -DSKYLINE_SHARE "$RUNNER_TEMP/rel-share"
+          check qa -DSKYLINE_QA_IDENTITY "$RUNNER_TEMP/rel-qa"
+      - name: Summary
+        if: always()
+        run: grep -E "Executed [0-9]+ tests" test.log | tail -1 >> "$GITHUB_STEP_SUMMARY" || true
