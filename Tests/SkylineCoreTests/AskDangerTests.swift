@@ -122,7 +122,8 @@ struct AskDangerTests {
 
     /// Everyday questions are answered at once, and an ordinary plan keeps its answer.
     @Test func everydayQuestionsAreInstant() async {
-        for question in ["will it rain during my walk at 3?", "do i need a jacket tonight?", "best day for yard work this week?", "can we play tennis saturday", "is sunday good for a picnic in the park"] {
+        for question in ["will it rain during my walk at 3?", "do i need a jacket tonight?", "best day for yard work this week?", "can we play tennis saturday", "is sunday good for a picnic in the park",
+                         "will the weekdays be wetter than the weekend", "will the weekend be nicer than the weekdays"] {
             let judge = Judge(.danger)
             let text = await ask(question, judge)
             #expect(judge.asked.isEmpty && !text.contains("I can only speak"), "\(question): \(text)")

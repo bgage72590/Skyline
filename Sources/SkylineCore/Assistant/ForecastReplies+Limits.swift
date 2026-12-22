@@ -36,6 +36,8 @@ extension ForecastReplies {
     /// the weekend. `QuestionSketchParser` knows these by their words, so only the danger check and the safety rules come first.
     func settledByWords() -> Reply? {
         let asked = QuestionSketchParser.sketch(q.original, now: v.now, timeZone: v.timeZone)
+        // The parser misses "what's a dew point". "What's the dew point" asks for the reading, and so does naming a time.
+        if q.period == nil, q.has(#"^ what (is|are) (a |an )?(dew ?point|wind chill|uv|aqi|heat index)\b"#), explain() == nil { return meaning() }
         switch asked.focus {
         // What a chance means, and why it feels hotter than it says, have real answers.
         // "That means we're in the clear?" asks nothing about why.
@@ -75,6 +77,11 @@ extension ForecastReplies {
         if q.has(#"\b(uv|ultraviolet)\b"#) {
             return say(nil, "The UV index measures ultraviolet light, and how quickly it can burn skin", now.uvIndex.map { "Right now it's about \(Int($0.rounded())) (\(UVScale.category($0).lowercased()))" })
         }
+        let isWhy = q.has(#"\b(why|how come|caus\w*|reason)\b"#)
+        if !isWhy, q.has(#"\b(aqi|air quality index)\b"#) {
+            return say(nil, "The air quality index measures how polluted the air is, from 0 to 500, and lower is better", v.report.airQuality.map { "Right now it's \($0.usAQI) (\($0.category.lowercased()))" })
+        }
+        if !isWhy, q.has(#"\bheat index\b"#) { return say(nil, "The heat index is how hot it feels when humidity keeps sweat from drying", "Right now it feels like about \(v.temp(now.apparentTemperature))") }
         if q.has(#"\bpollen\b"#) { return say(nil, "Pollen isn't in this forecast, so I can't say what the count means here") }
         if q.has(#"\b(wind|windy|gusts?)\b"#) { return say(nil, "The forecast doesn't say why it's windy", windThen()) }
         if q.has(#"\b(rain|raining)\b"#) {
@@ -136,9 +143,11 @@ extension ForecastReplies {
     private func snowblower() -> Reply {
         let (hours, days) = (stillAhead, picked.days), scope = "but this forecast can't tell you about the whole winter"
         guard !hours.isEmpty || !days.isEmpty else { return say(nil, "I don't have a snow forecast, so I can't say whether you'd want a snowblower") }
-        let snowy = hours.filter(Self.isSnowy), total = snowy.compactMap(\.snowfall).reduce(0, +)
-        guard let start = snowy.first?.time ?? days.first(where: Self.isSnowy)?.date else { return Reply(text: "No. No snow this week, \(scope).", yes: false) }
-        return Reply(text: "Yes. \(total >= 0.1 ? "About \(v.units.snowString(total)) of snow" : "Snow") is coming \(ForecastClock.weekdayLong(start, v.timeZone)), \(scope).", yes: true)
+        let snowy = hours.filter(Self.isSnowy), total = snowy.compactMap(\.snowfall).reduce(0, +), start = snowy.first?.time ?? days.first(where: Self.isSnowy)?.date
+        let fact = start.map { "\(total >= 0.1 ? "About \(v.units.snowString(total)) of snow" : "Snow") is coming \(ForecastClock.weekdayLong($0, v.timeZone)), \(scope)." } ?? "No snow this week, \(scope)."
+        // "When will I need the snowblower?" wants the day.
+        if !q.isYesNo, q.asksWhen || q.asksWhichDay { return Reply(text: fact) }
+        return Reply(text: "\(start == nil ? "No" : "Yes"). \(fact)", yes: start != nil)
     }
 
     /// "Are the roads salted?" The forecast can't know, but it knows whether they need it.

@@ -109,26 +109,70 @@ extension ForecastReplies {
 
     // MARK: The weekend against the weekdays
 
-    /// "Is the weekend wetter than the weekdays?" The highest chance of rain on each side, from the day cards.
+    /// "Is the weekend wetter than the weekdays?", "will the weekdays be warmer than the weekend?" From the day cards.
     func weekendAgainstWeekdays() -> Reply? {
         guard q.has(#"\bweekend\b"#) else {
             // "Is Monday better than the other weekdays?" But two named days, or today against tomorrow, have rules of their own.
             return q.days.count < 2 && !q.has(#"\b(today|tomorrow|yesterday|warmer|colder|hotter|cooler)\b"#) ? say(nil, "I can't compare those from this forecast") : nil
         }
-        func chance(_ day: DailyForecast) -> Double { day.precipitationProbability ?? 0 }
-        func wettest(_ offsets: Range<Int>, where isIn: (Int) -> Bool = { _ in true }) -> DailyForecast? {
-            v.report.daily.filter { offsets.contains(v.offset($0.date)) && isIn(v.calendar.component(.weekday, from: $0.date)) && $0.precipitationProbability != nil }.max { chance($0) < chance($1) }
-        }
-        let weekend = QuestionSketchParser.weekendSpan(now: v.now, timeZone: v.timeZone)
+        let span = QuestionSketchParser.weekendSpan(now: v.now, timeZone: v.timeZone)
+        let weekend = v.report.daily.filter { (span.offset..<span.offset + span.count).contains(v.offset($0.date)) }
         // Sunday is 1 and Saturday is 7.
-        guard let best = wettest(weekend.offset..<weekend.offset + weekend.count), let worst = wettest(0..<7, where: { (2...6).contains($0) }) else {
-            return say(nil, "I can't compare the weekend and the weekdays from this forecast")
+        let weekdays = v.report.daily.filter { (0..<7).contains(v.offset($0.date)) && (2...6).contains(v.calendar.component(.weekday, from: $0.date)) }
+        let isRain = q.has(#"\bwetter\b"#)
+        if !weekend.isEmpty, !weekdays.isEmpty, !isRain {
+            if q.has(#"\b(warmer|hotter|milder|colder|cooler)\b"#) { return warmerSide(weekend, weekdays) }
+            if q.has(#"\b(nicer|better)\b"#) { return nicerSide(weekend, weekdays) }
         }
-        let off = chance(best), on = chance(worst), isWetter = off > on + 1
-        let fact = isWetter ? "The weekend is wetter than the weekdays. The weekend's rain chance reaches about \(Int(off.rounded()))%, and the weekdays peak at about \(Int(on.rounded()))%"
-            : "The weekdays are wetter than the weekend. \(ForecastClock.weekdayLong(worst.date, v.timeZone))'s rain chance is about \(Int(on.rounded()))%, and the weekend's highest is about \(Int(off.rounded()))%"
-        guard q.has(#"\bwetter\b"#) else { return say(nil, fact) }
-        return Reply(text: "\(isWetter ? "Yes" : "No"). \(fact).", yes: isWetter)
+        guard let rain = wetterSide(weekend, weekdays) else { return say(nil, "I can't compare the weekend and the weekdays from this forecast") }
+        guard isRain, !asksWhichSide else { return say(nil, rain.lead, rain.detail) }
+        let isSo = rain.isWeekend == !asksWeekdays
+        return Reply(text: "\(isSo ? "Yes" : "No"). \(rain.lead). \(rain.detail).", yes: isSo)
+    }
+
+    /// "Will the weekdays be wetter than the weekend?" is about the weekdays.
+    private var asksWeekdays: Bool { q.has(#"\b(than|compared (to|with)) (\w+ ){0,3}weekend\b"#) }
+    /// "Which is wetter, the weekend or the weekdays?" has no yes or no.
+    private var asksWhichSide: Bool { q.has(#"\bwhich\b|\bor (\w+ ){0,2}(weekend|weekdays?)\b"#) }
+
+    /// Which side is wetter, by its highest chance of rain. `isWeekend` is nil when neither is.
+    private func wetterSide(_ weekend: [DailyForecast], _ weekdays: [DailyForecast]) -> (isWeekend: Bool?, lead: String, detail: String)? {
+        func wettest(_ days: [DailyForecast]) -> (day: DailyForecast, chance: Double)? { days.compactMap { day in day.precipitationProbability.map { (day, $0) } }.max { $0.1 < $1.1 } }
+        guard let off = wettest(weekend), let on = wettest(weekdays) else { return nil }
+        func about(_ chance: Double) -> String { "about \(Int(chance.rounded()))%" }
+        let top = off.chance > on.chance ? off : on, isEven = abs(off.chance - on.chance) <= 1
+        if top.chance < Double(ForecastVoice.possible) {
+            return (nil, "The weekend and the weekdays both look dry", "The highest rain chance is \(about(top.chance))\(isEven ? "" : ", on \(ForecastClock.weekdayLong(top.day.date, v.timeZone))")")
+        }
+        if isEven { return (nil, "The weekend and the weekdays look about the same", "The rain chance reaches \(about(top.chance)) on both") }
+        return off.chance > on.chance ? (true, "The weekend is wetter than the weekdays", "The weekend's rain chance reaches \(about(off.chance)), and the weekdays peak at \(about(on.chance))")
+            : (false, "The weekdays are wetter than the weekend", "\(ForecastClock.weekdayLong(on.day.date, v.timeZone))'s rain chance is \(about(on.chance)), and the weekend's highest is \(about(off.chance))")
+    }
+
+    private func averageHigh(_ days: [DailyForecast]) -> Double { days.map(\.high).reduce(0, +) / Double(days.count) }
+
+    private func warmerSide(_ weekend: [DailyForecast], _ weekdays: [DailyForecast]) -> Reply {
+        let off = averageHigh(weekend), on = averageHigh(weekdays), gap = v.units.temperature(off).rounded() - v.units.temperature(on).rounded()
+        let wantsWarm = q.has(#"\b(warmer|hotter|milder)\b"#), isWeekdays = asksWhichSide ? (gap < 0) == wantsWarm : asksWeekdays
+        let mine = isWeekdays ? on : off, other = isWeekdays ? off : on, isWarmer = isWeekdays ? gap < 0 : gap > 0
+        let word = abs(gap) < 2 ? "about the same as" : isWarmer ? (q.has(#"\bhotter\b"#) ? "hotter than" : "warmer than") : "\(cooler(mine)) than"
+        return say(asksWhichSide ? nil : abs(gap) >= 2 && isWarmer == wantsWarm ? .yes : .no,
+                   "\(isWeekdays ? "The weekdays are \(word) the weekend" : "The weekend is \(word) the weekdays"), with an average high of \(v.temp(mine)) \(v.temp(mine) == v.temp(other) ? "on both" : "against \(v.temp(other))")")
+    }
+
+    /// By the same score as "which is nicer, Saturday or Sunday?", averaged over each side.
+    private func nicerSide(_ weekend: [DailyForecast], _ weekdays: [DailyForecast]) -> Reply {
+        func score(_ days: [DailyForecast]) -> Double { days.map { discomfort(v.offset($0.date)) }.reduce(0, +) / Double(days.count) }
+        func sky(_ days: [DailyForecast]) -> String { v.sky(days.flatMap { v.hours($0.date, $0.date.addingTimeInterval(86_400)) }) }
+        let gap = score(weekdays) - score(weekend), isEven = abs(gap) < 0.6, isWeekdays = isEven ? asksWeekdays : gap < 0
+        let word = isEven ? "about the same as" : "nicer than", (mine, other) = isWeekdays ? (weekdays, weekend) : (weekend, weekdays)
+        func dry(_ days: [DailyForecast]) -> Int { days.filter { topChance(AskQuestion.day(v.offset($0.date), v)) < ForecastVoice.possible }.count }
+        let off = dry(weekend), on = dry(weekdays), isDry = off + on == weekend.count + weekdays.count
+        let gale = (weekend + weekdays).compactMap { day in v.wind(day.date, day.date.addingTimeInterval(86_400)).map { (day, $0.gust) } }.max { $0.1 < $1.1 }.flatMap { $0.1 >= 48 ? $0 : nil }
+        return say(asksWhichSide ? nil : !isEven && isWeekdays == asksWeekdays ? .yes : .no,
+                   "\(isWeekdays ? "The weekdays look \(word) the weekend" : "The weekend looks \(word) the weekdays"): \(sky(mine)) with an average high of \(v.temp(averageHigh(mine))), against \(sky(other)) and \(v.temp(averageHigh(other)))",
+                   isDry ? "Every day looks dry\(gale.map { ", but gusts reach \(v.speed($0.1)) \(ForecastClock.weekdayLong($0.0.date, v.timeZone))" } ?? "")"
+                       : "It looks dry on \(off) of \(weekend.count) weekend days and \(on) of \(weekdays.count) weekdays")
     }
 
     // MARK: Counting and finding days

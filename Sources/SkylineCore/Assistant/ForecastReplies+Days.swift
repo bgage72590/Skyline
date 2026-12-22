@@ -615,7 +615,7 @@ extension ForecastReplies {
     }
 
     /// 80°F after 90°F is cooler, not colder.
-    private func cooler(_ celsius: Double) -> String { celsius >= 14 ? "cooler" : "colder" }
+    func cooler(_ celsius: Double) -> String { celsius >= 14 ? "cooler" : "colder" }
 
     /// In the Northeast, three days in a row at 90°F or more.
     private func heatWave() -> Reply {

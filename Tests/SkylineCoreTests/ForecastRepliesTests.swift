@@ -326,6 +326,51 @@ struct ForecastRepliesTests {
     ])
     func wordForWordInJuly(_ question: String, _ answer: String) { #expect(said(question, Self.july) == answer) }
 
+    /// These used to answer something else: why, for "what is a good day", rain, for "warmer", and "Yes." for "when". One verdict contradicted
+    /// its own sentence.
+    @Test(arguments: [
+        ("what is a good day for a picnic", "Tomorrow is the only good day for a picnic: dry, cloudy, around 54°F, light wind. Rain is expected from 4 PM tomorrow to 2 PM Thursday."),
+        ("what is a good time to run", "Noon to 4 PM today: dry, cloudy, around 45°F, light wind."),
+        ("what's a dew point", "The dew point is the temperature the air has to cool to before dew forms. Right now it's about 27°F, which is dry."),
+        ("what's wind chill", "Wind chill is how much colder it feels when the wind pulls heat away. Right now it feels like about 34°F."),
+        ("what is aqi", "The air quality index measures how polluted the air is, from 0 to 500, and lower is better."),
+        ("what is a heat index", "The heat index is how hot it feels when humidity keeps sweat from drying. Right now it feels like about 34°F."),
+        ("will the weekdays be wetter than the weekend", "Yes. The weekdays are wetter than the weekend. Thursday's rain chance is about 100%, and the weekend's highest is about 5%."),
+        ("which is wetter, the weekend or the weekdays", "The weekdays are wetter than the weekend. Thursday's rain chance is about 100%, and the weekend's highest is about 5%."),
+        ("will the weekend be warmer than the weekdays", "No. The weekend is colder than the weekdays, with an average high of 36°F against 48°F."),
+        ("will the weekend be colder than the weekdays", "Yes. The weekend is colder than the weekdays, with an average high of 36°F against 48°F."),
+        ("will the weekdays be warmer than the weekend", "Yes. The weekdays are warmer than the weekend, with an average high of 48°F against 36°F."),
+        ("which is colder, the weekend or the weekdays", "The weekend is colder than the weekdays, with an average high of 36°F against 48°F."),
+        ("will the weekend be nicer than the weekdays", "Yes. The weekend looks nicer than the weekdays: partly cloudy with an average high of 36°F, against cloudy and 48°F. It looks dry on 2 of 2 weekend days and 2 of 5 weekdays."),
+        ("when will I need the snowblower", "About 1 in of snow is coming Friday, but this forecast can't tell you about the whole winter."),
+        ("make sure I bring a coat", "It feels like 43°F around 3 PM and 37°F around 9 PM tonight."),
+        // With "the", it's the reading.
+        ("what's the dew point", "The humidity is 62% and the dew point is 27°F right now, which feels dry.")
+    ])
+    func answersWhatWasAsked(_ question: String, _ answer: String) { #expect(said(question, Self.december) == answer) }
+
+    @Test(arguments: [
+        ("what is aqi", "The air quality index measures how polluted the air is, from 0 to 500, and lower is better. Right now it's 112 (unhealthy for sensitive groups)."),
+        ("what is a heat index", "The heat index is how hot it feels when humidity keeps sweat from drying. Right now it feels like about 97°F."),
+        ("will the weekend be warmer than the weekdays", "No. The weekend is cooler than the weekdays, with an average high of 84°F against 89°F."),
+        ("when will I need the snowblower", "No snow this week, but this forecast can't tell you about the whole winter.")
+    ])
+    func answersWhatWasAskedInJuly(_ question: String, _ answer: String) { #expect(said(question, Self.july) == answer) }
+
+    /// Neither side is wetter when both are dry, or just as wet.
+    @Test func neitherSideIsWetter() {
+        let dry = "The weekend and the weekdays both look dry. The highest rain chance is about 0%."
+        #expect(said("is the weekend wetter than the weekdays?", Self.dry) == "No. \(dry)")
+        #expect(said("will the weekdays be wetter than the weekend", Self.dry) == "No. \(dry)")
+        #expect(said("weekend vs weekdays", Self.dry) == dry)
+        // "Look dry" is a go-ahead for a plan, but not for this.
+        #expect(!ForecastReplies(AskQuestion("weekend vs weekdays", Self.dry)).needsSecondLook(dry))
+        #expect(said("will the weekend be nicer than the weekdays", Self.dry).hasSuffix("Every day looks dry, but gusts reach 40 mph Wednesday."))
+        var even = Self.december
+        even.report.daily[4].precipitationProbability = 100
+        #expect(said("will the weekdays be wetter than the weekend", even) == "No. The weekend and the weekdays look about the same. The rain chance reaches about 100% on both.")
+    }
+
     /// Pollen isn't in the forecast, but frost is.
     @Test func frostCountsEvenNextToPollen() {
         let answer = said("will the frost kill the pollen", Self.december)
@@ -345,6 +390,7 @@ struct ForecastRepliesTests {
         ("what's the dew point?", "Dew point now is 27°F (Dry). Humidity 62%."),
         ("Best day for yard work this week?", "I don't have enough of the daily forecast to pick a yard-work day."),
         ("best day to golf?", "I don't have enough of the daily forecast to pick a day for golf."),
+        ("what is a good day for a picnic", "I don't have enough of the daily forecast to pick a day for a picnic."),
         ("which day is warmest?", "I don't have the daily forecast to say which day is warmest."),
         ("should I bring the plants inside?", "I don't have enough of the forecast to say whether to bring the plants inside."),
         ("what should I wear to the wedding?", "I don't have enough of the forecast to say what to wear."),
@@ -518,6 +564,14 @@ struct ForecastRepliesTests {
         report.alerts = [WeatherAlert(id: "heat", event: "Heat Advisory", headline: "Heat Advisory", severity: .moderate, urgency: nil, areaDescription: nil, description: "",
                                       instruction: nil, effective: now.addingTimeInterval(-3600), expires: date(7, 15, 20), ends: date(7, 15, 20), senderName: nil)]
         return ForecastGroundingSnapshot(report: report, units: .imperial, now: now, accuracy: nil)
+    }()
+
+    /// The July week with no rain in it.
+    private static let dry: ForecastGroundingSnapshot = {
+        var dry = july
+        for i in dry.report.daily.indices { (dry.report.daily[i].precipitationProbability, dry.report.daily[i].precipitationSum, dry.report.daily[i].weatherCode) = (0, 0, 1) }
+        for i in dry.report.hourly.indices { (dry.report.hourly[i].precipitationProbability, dry.report.hourly[i].precipitation, dry.report.hourly[i].weatherCode) = (0, 0, 1) }
+        return dry
     }()
 
     /// The December week as the National Weather Service alone would have it, through the app's own code for that.

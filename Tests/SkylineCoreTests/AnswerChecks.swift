@@ -19,7 +19,7 @@ enum AnswerChecks {
             if decision { return false }
             return hasChoice(lower)
         case .comparison:
-            let words = ["than", "same", "warmer", "cooler", "colder", "hotter", "wetter", "drier", "windier", "nicer",
+            let words = ["than", "same", "both", "warmer", "cooler", "colder", "hotter", "wetter", "drier", "windier", "nicer",
                          "doesn't include", "does not include", "can't compare", "cannot compare", "versus"]
             return words.contains { lower.contains($0) }
         case .amount:

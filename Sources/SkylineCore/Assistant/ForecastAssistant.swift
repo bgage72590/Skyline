@@ -679,7 +679,10 @@ public enum QuestionSketchParser {
         if tokens.contains("why") || tokens.contains("explain") { return true }
         if tokens.contains("mean") || tokens.contains("means") || tokens.contains("meaning") { return true }
         let asksWhat = tokens.contains("what") || tokens.contains("whats")
-        if asksWhat && tokens.contains("is") && (tokens.contains("a") || tokens.contains("an")) { return true }
+        // "What is a good day for a picnic?" picks a day. It doesn't ask what one is.
+        let picks = !Set(["day", "days", "time", "times"]).isDisjoint(with: tokens)
+            && !Set(["good", "best", "better", "nice", "nicest", "great", "perfect", "ideal", "decent"]).isDisjoint(with: tokens)
+        if asksWhat && tokens.contains("is") && (tokens.contains("a") || tokens.contains("an")) && !picks { return true }
         // "What is wind chill" names the idea. "What's the dew point" asks for the reading.
         let concept = !Set(["chill", "dewpoint", "dew", "humidity", "uv", "pollen", "aqi"]).isDisjoint(with: tokens)
         return asksWhat && tokens.contains("is") && !tokens.contains("the") && concept
