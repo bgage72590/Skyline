@@ -14,7 +14,7 @@ final class DropdownPlacementTests: XCTestCase {
     }
 
     func placed(_ height: Double, status: DropdownBox? = nil, visible: DropdownBox? = nil) -> DropdownBox {
-        DropdownPlacement.frame(content: content(height), status: status ?? self.status, visible: visible ?? self.visible)
+        DropdownPlacement.frame(content: content(height), status: status ?? self.status, visible: visible ?? self.visible, screenTop: 900)
     }
 
     func testTopEdgeStaysOnTheStatusItemForEveryHeight() {
@@ -57,20 +57,57 @@ final class DropdownPlacementTests: XCTestCase {
         XCTAssertEqual(frame.midX, status.midX, accuracy: 0.001)
 
         let left = DropdownBox(x: 4, y: 876, width: 30, height: 24)
-        let clampedLeft = DropdownPlacement.frame(content: content(300), status: left, visible: visible)
+        let clampedLeft = DropdownPlacement.frame(content: content(300), status: left, visible: visible, screenTop: 900)
         XCTAssertEqual(clampedLeft.x, visible.minX + DropdownPlacement.screenInset, accuracy: 0.001)
 
         let right = DropdownBox(x: 1400, y: 876, width: 30, height: 24)
-        let clampedRight = DropdownPlacement.frame(content: content(300), status: right, visible: visible)
+        let clampedRight = DropdownPlacement.frame(content: content(300), status: right, visible: visible, screenTop: 900)
         XCTAssertEqual(clampedRight.maxX, visible.maxX - DropdownPlacement.screenInset, accuracy: 0.001)
         XCTAssertEqual(clampedRight.maxY, right.minY - DropdownPlacement.gap, accuracy: 0.001)
     }
 
     func testMissingStatusItemAnchorsToTheVisibleFrame() {
-        let frame = DropdownPlacement.frame(content: content(250), status: nil, visible: visible)
+        let frame = DropdownPlacement.frame(content: content(250), status: nil, visible: visible, screenTop: 900)
         XCTAssertEqual(frame.maxY, visible.maxY - DropdownPlacement.gap, accuracy: 0.001)
         let raw = (visible.maxX - 200) - 344 / 2
         XCTAssertEqual(frame.x, raw, accuracy: 0.001)
+    }
+
+    /// What GitHub's Mac reported in the first second after launch, on a 1512×982 screen: the icon's window waits at
+    /// the bottom left, then passes 15 pt below the menu bar on its way up. The dropdown used to open below the screen.
+    func testAnIconNotYetInTheMenuBarDoesNotMoveTheDropdown() {
+        let visible = DropdownBox(x: 0, y: 0, width: 1512, height: 951)
+        func at(_ status: DropdownBox?) -> DropdownBox {
+            DropdownPlacement.frame(content: content(841), status: status, visible: visible, screenTop: 982)
+        }
+        for early in [DropdownBox(x: 0, y: 0, width: 60, height: 30), DropdownBox(x: 1205, y: 937, width: 60, height: 30)] {
+            XCTAssertFalse(DropdownPlacement.isInMenuBar(early, screenTop: 982))
+            XCTAssertEqual(at(early), at(nil))
+        }
+        XCTAssertEqual(at(nil).maxY, 947, accuracy: 0.001)
+
+        let placed = DropdownBox(x: 1205, y: 952, width: 60, height: 30)
+        XCTAssertTrue(DropdownPlacement.isInMenuBar(placed, screenTop: 982))
+        XCTAssertEqual(at(placed).midX, placed.midX, accuracy: 0.001)
+        XCTAssertEqual(at(placed).maxY, 948, accuracy: 0.001)
+    }
+
+    /// A lower display to the left of the main one, and a menu bar that hides itself, where the visible frame
+    /// is the whole screen.
+    func testOtherScreensAndAHiddenMenuBarStillCountAsTheMenuBar() {
+        let second = DropdownBox(x: -1920, y: -200, width: 1920, height: 1049)
+        let onSecond = DropdownBox(x: -300, y: 850, width: 60, height: 30)
+        let frame = DropdownPlacement.frame(content: content(400), status: onSecond, visible: second, screenTop: 880)
+        XCTAssertEqual(frame.maxY, 846, accuracy: 0.001)
+        XCTAssertEqual(frame.midX, onSecond.midX, accuracy: 0.001)
+
+        let whole = DropdownBox(x: 0, y: 0, width: 1512, height: 982)
+        for y in [952.0, 982] {
+            let status = DropdownBox(x: 1205, y: y, width: 60, height: 30)
+            let frame = DropdownPlacement.frame(content: content(400), status: status, visible: whole, screenTop: 982)
+            XCTAssertEqual(frame.midX, status.midX, accuracy: 0.001)
+            XCTAssertEqual(frame.maxY, y - DropdownPlacement.gap, accuracy: 0.001)
+        }
     }
 
     func testClickWhileTheMainWindowIsOpenCanOpenAgainAfterResign() {

@@ -1,0 +1,52 @@
+{
+  "deletedByUser": {},
+  "format": 1,
+  "locationStamps": {
+    "25.7617,-80.1918": "2026-12-22T02:07:29Z",
+    "44.4759,-73.2121": "2026-12-22T02:07:29Z",
+    "45.5152,-122.6784": "2026-12-22T02:07:29Z"
+  },
+  "locations": [
+    {
+      "coordinate": {
+        "latitude": 25.7617,
+        "longitude": -80.1918
+      },
+      "country": "United States",
+      "id": "25.7617,-80.1918",
+      "isCurrentLocation": false,
+      "name": "Miami",
+      "region": "Florida",
+      "timeZoneIdentifier": "America/New_York"
+    },
+    {
+      "coordinate": {
+        "latitude": 44.4759,
+        "longitude": -73.2121
+      },
+      "country": "United States",
+      "id": "44.4759,-73.2121",
+      "isCurrentLocation": false,
+      "name": "Burlington",
+      "region": "Vermont",
+      "timeZoneIdentifier": "America/New_York"
+    },
+    {
+      "coordinate": {
+        "latitude": 45.5152,
+        "longitude": -122.6784
+      },
+      "country": "United States",
+      "id": "45.5152,-122.6784",
+      "isCurrentLocation": false,
+      "name": "Portland",
+      "region": "Oregon",
+      "timeZoneIdentifier": "America/Los_Angeles"
+    }
+  ],
+  "removed": {},
+  "settingStamps": {},
+  "settings": {},
+  "writtenAt": "0001-01-01T00:00:00Z",
+  "writtenBy": ""
+}

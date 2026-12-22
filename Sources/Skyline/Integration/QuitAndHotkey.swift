@@ -166,8 +166,19 @@ enum GlobalHotkey {
         }
         let p = panel ?? HotkeyPanel(store: store)
         panel = p
-        p.show(under: statusButton()?.window?.frame)
+        if !p.show(under: statusButton()?.window?.frame) { followIcon() }
         return true
+    }
+
+    /// Opened before macOS put the icon in the menu bar, which takes a second or so after launch:
+    /// move under the icon once it is there.
+    private static func followIcon() {
+        Task {
+            for _ in 0..<40 where isPanelOpen {
+                try? await Task.sleep(for: .milliseconds(250))
+                if reanchor() { return }
+            }
+        }
     }
 
     static func hidePanel() {
@@ -191,9 +202,11 @@ enum GlobalHotkey {
         }
     }
 
-    static func reanchor() {
-        guard let panel, panel.isVisible else { return }
-        panel.place(under: statusButton()?.window?.frame)
+    /// True when the panel hangs from the icon.
+    @discardableResult
+    static func reanchor() -> Bool {
+        guard let panel, panel.isVisible else { return false }
+        return panel.place(under: statusButton()?.window?.frame)
     }
 
     /// Skyline's status item. The button we install is identified even when macOS 27 leaves its
@@ -336,37 +349,43 @@ final class HotkeyPanel: NSPanel {
 
     override func cancelOperation(_ sender: Any?) { MenuBarActions.perform(.userClose) } // Esc
 
-    func show(under statusFrame: NSRect?) {
+    /// True when the panel hangs from the icon.
+    func show(under statusFrame: NSRect?) -> Bool {
         layoutIfNeeded()
-        place(under: statusFrame)
+        let isUnderIcon = place(under: statusFrame)
         // Nonactivating panel: show without NSApp.activate(), which would also raise the main window
         // in front of whatever the user was looking at (QA #9).
         orderFrontRegardless()
         makeKey()
+        return isUnderIcon
     }
 
     /// Top edge is the status item's current minY minus the gap, for whatever height the content
     /// has now. The previous frame is not an input, so a shorter forecast moves the bottom up.
-    func place(under statusFrame: NSRect?) {
+    /// False while the icon isn't in the menu bar yet.
+    @discardableResult
+    func place(under statusFrame: NSRect?) -> Bool {
         let size = resolvedSize()
         let screen = NSScreen.screens.first { screen in
             guard let statusFrame else { return false }
             return screen.frame.intersects(statusFrame)
         } ?? NSScreen.main
         let visibleRect = screen?.visibleFrame ?? NSScreen.screens.first?.visibleFrame ?? .zero
+        let visible = DropdownBox(x: visibleRect.origin.x, y: visibleRect.origin.y, width: visibleRect.width, height: visibleRect.height)
+        let status = statusFrame.map { DropdownBox(x: $0.origin.x, y: $0.origin.y, width: $0.width, height: $0.height) }
+        let screenTop = screen.map { Double($0.frame.maxY) } ?? visible.maxY
+        let isUnderIcon = status.map { DropdownPlacement.isInMenuBar($0, screenTop: screenTop) } ?? false
         let placed = DropdownPlacement.frame(
-            content: DropdownBox(x: 0, y: 0, width: size.width, height: size.height),
-            status: statusFrame.map { DropdownBox(x: $0.origin.x, y: $0.origin.y, width: $0.width, height: $0.height) },
-            visible: DropdownBox(x: visibleRect.origin.x, y: visibleRect.origin.y,
-                                 width: visibleRect.width, height: visibleRect.height))
+            content: DropdownBox(x: 0, y: 0, width: size.width, height: size.height), status: status, visible: visible, screenTop: screenTop)
         let next = NSRect(x: placed.x, y: placed.y, width: placed.width, height: placed.height)
         if abs(frame.origin.x - next.origin.x) < 0.5,
            abs(frame.origin.y - next.origin.y) < 0.5,
            abs(frame.size.width - next.size.width) < 0.5,
            abs(frame.size.height - next.size.height) < 0.5 {
-            return
+            return isUnderIcon
         }
         setFrame(next, display: true)
+        return isUnderIcon
     }
 
     private func resolvedSize() -> CGSize {
