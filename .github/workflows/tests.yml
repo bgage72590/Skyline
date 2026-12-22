@@ -13,23 +13,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { path: ci, fetch-depth: 0 }
-      - name: Run the pasted command
+      - name: Checks
         run: |
-          for f in vdisplay.m mactool.swift; do git -C ci show c9a8bfd:ci-maccheck/$f > $f; done
+          cd "$RUNNER_TEMP"
+          for f in vdisplay.m mactool.swift; do git -C "$GITHUB_WORKSPACE/ci" show c9a8bfd:ci-maccheck/$f > $f; done
           swiftc -O mactool.swift -o mactool 2>/dev/null
           clang -fobjc-arc vdisplay.m -framework CoreGraphics -framework Foundation -o vdisplay
           ./mactool display; sleep 2
           ./mactool scale | grep -q '@2.0' || { (./vdisplay > vdisplay.log 2>&1 &); sleep 5; }
           ./mactool scale
-          # Pretend settings for the pretend installed app, to see the backup and the comparison work.
+          # Pretend settings, so there is something to back up and compare.
           defaults write com.briangage.Skyline savedLocations.v1 -data "$(printf '[{"name":"A","coordinate":{"latitude":1}},{"name":"B","coordinate":{"latitude":2}}]' | xxd -p | tr -d '\n')"
           set +e
-          cd ~ && mkdir -p SkylineTest/check && cd SkylineTest/check && { [ -d Skyline ] || git clone -q --branch claude/tender-bell-ivm8iw https://github.com/bgage72590/Skyline.git; } && git -C Skyline pull -q && bash Skyline/scripts/mac-check/check.sh
-          echo "FIRST RUN exit code $?"
-          bash Skyline/scripts/mac-check/check.sh
-          echo "SECOND RUN, test app still open, exit code $?"
-          ls -la ~/SkylineTest/check ~/SkylinePrefsBackup
-          echo "=== frames"; for f in logs/still-frames.txt logs/loop-1x-frames.txt logs/loop-4x-frames.txt; do echo "$f"; sort "$f" | uniq -c | sort -rn | head -4; done
-          echo "=== launch logs"; cat logs/launch-1.log logs/launch-2.log logs/dropdown.log | grep -v '^\[measure\]' | cut -c1-300 | head -20
-          echo "=== ask"; cat logs/ask.txt; tail -5 logs/ask-build.log
+          mkdir -p ~/SkylineTest/check && git clone -q --branch claude/tender-bell-ivm8iw https://github.com/bgage72590/Skyline.git ~/SkylineTest/check/Skyline
+          bash ~/SkylineTest/check/Skyline/scripts/mac-check/check.sh
+          echo "CHECK exit code $?"
+          bash "$GITHUB_WORKSPACE/ci/ci-maccheck/extra.sh"
           exit 0
