@@ -15,12 +15,10 @@ look() { # name variant city args...
   shot $p "$name" 1500
   kill $p 2>/dev/null; wait $p 2>/dev/null; sleep 1
 }
-look miami-before    b225     "$MIAMI"      -SkylineOpenRadar YES
 look miami-dark      combined "$MIAMI"      -SkylineOpenRadar YES
 look miami-light     combined "$MIAMI"      -SkylineOpenRadar YES -radarMapStyle.v1 light
+look miami-before    b225     "$MIAMI"      -SkylineOpenRadar YES
 look burlington-dark  combined "$BURLINGTON" -SkylineOpenRadar YES
 look burlington-light combined "$BURLINGTON" -SkylineOpenRadar YES -radarMapStyle.v1 light
-look burlington-pr74 pr74     "$BURLINGTON" -SkylineOpenRadar YES
-WAIT=25 look card-dark  combined "$MIAMI"
-WAIT=25 look card-light combined "$MIAMI" -radarMapStyle.v1 light
+look portland-dark   combined "45.5152,-122.6784" -SkylineOpenRadar YES
 echo "LOOKS DONE"

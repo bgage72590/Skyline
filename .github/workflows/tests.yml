@@ -9,7 +9,7 @@ on:
         type: boolean
         default: false
 concurrency:
-  group: tests-${{ github.ref }}-${{ inputs.mac_check && 'mac' || 'tests' }}
+  group: tests-${{ github.ref }}-${{ inputs.mac_check && github.sha || 'tests' }}
   cancel-in-progress: true
 jobs:
   swift-test:
@@ -95,8 +95,6 @@ jobs:
       matrix:
         include:
           - { name: b225, ref: 882de0f }
-          - { name: main, ref: fb8f4e5 }
-          - { name: pr74, ref: 0c78d0f }
           - { name: combined, ref: "${{ github.sha }}" }
     steps:
       - uses: actions/checkout@v4
@@ -116,8 +114,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: cpu-1x, cmd: "cpu.sh 1 b225 main pr74 combined combined pr74 main b225" }
-          - { name: cpu-4x, cmd: "cpu.sh 4 b225 main pr74 combined combined pr74 main b225" }
           - { name: launch-b225, cmd: "launch.sh b225" }
           - { name: launch-combined, cmd: "launch.sh combined" }
           - { name: looks, cmd: "looks.sh" }
