@@ -4,11 +4,16 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      mac_check:
+        type: boolean
+        default: false
 concurrency:
-  group: tests-${{ github.ref }}
+  group: tests-${{ github.ref }}-${{ inputs.mac_check && 'mac' || 'tests' }}
   cancel-in-progress: true
 jobs:
   swift-test:
+    if: ${{ !inputs.mac_check }}
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -78,3 +83,48 @@ jobs:
       - name: Summary
         if: always()
         run: grep -E "Executed [0-9]+ tests" test.log | tail -1 >> "$GITHUB_STEP_SUMMARY" || true
+
+  # Temporary: builds four versions and runs them on a hosted Mac. Nothing is published or installed.
+  mac-build:
+    if: ${{ inputs.mac_check }}
+    runs-on: xcode-27
+    timeout-minutes: 25
+    permissions: { contents: read }
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: b225, ref: 882de0f }
+          - { name: main, ref: fb8f4e5 }
+          - { name: pr74, ref: 0c78d0f }
+          - { name: combined, ref: "${{ github.sha }}" }
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ci }
+      - uses: actions/checkout@v4
+        with: { path: src, fetch-depth: 0 }
+      - run: git -C src checkout -q ${{ matrix.ref }} && ci/ci-maccheck/build.sh ${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with: { name: "${{ matrix.name }}", path: "${{ matrix.name }}.tgz", retention-days: 1 }
+  mac-run:
+    needs: mac-build
+    if: ${{ inputs.mac_check }}
+    runs-on: xcode-27
+    timeout-minutes: 30
+    permissions: { contents: read }
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: cpu-1x, cmd: "cpu.sh 1 b225 main pr74 combined combined pr74 main b225" }
+          - { name: cpu-4x, cmd: "cpu.sh 4 b225 main pr74 combined combined pr74 main b225" }
+          - { name: launch-b225, cmd: "launch.sh b225" }
+          - { name: launch-combined, cmd: "launch.sh combined" }
+          - { name: looks, cmd: "looks.sh" }
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ci }
+      - uses: actions/download-artifact@v4
+        with: { path: dl, merge-multiple: true }
+      - run: for f in dl/*.tgz; do tar xzf "$f"; done; ls apps; ci/ci-maccheck/${{ matrix.cmd }}
