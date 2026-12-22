@@ -87,18 +87,19 @@ public enum RadarPalette {
         Stop(75, 170, 55, 185),
     ]
 
-    /// Snow on a light basemap. A medium blue throughout: the dark ramp's light blue and white
-    /// disappear on a light map, and a near-navy would disappear on the dark legend chip.
+    /// Snow on a light basemap. The dark ramp's light blue and white disappear there, so heavier snow
+    /// runs from blue through indigo to purple instead: each step stays readable on white, pale land
+    /// and pale water, and none is dark enough to disappear on the dark legend chip.
     public static let lightSnow: [Stop] = [
-        Stop(0, 42, 90, 200, 0),
-        Stop(5, 42, 90, 200, 0.94),
-        Stop(10, 40, 88, 198, 0.97),
-        Stop(15, 40, 88, 200),
-        Stop(20, 42, 90, 202),
-        Stop(25, 44, 92, 204),
-        Stop(30, 46, 94, 206),
-        Stop(35, 48, 96, 206),
-        Stop(45, 52, 94, 200),
+        Stop(0, 34, 104, 194, 0),
+        Stop(5, 34, 104, 194, 0.95),
+        Stop(10, 34, 100, 199, 0.98),
+        Stop(15, 38, 92, 206),
+        Stop(20, 52, 82, 210),
+        Stop(25, 72, 68, 208),
+        Stop(30, 96, 56, 200),
+        Stop(35, 118, 44, 188),
+        Stop(45, 142, 28, 160),
     ]
 
     public static func rainStops(for style: RadarMapStyle) -> [Stop] {

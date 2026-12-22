@@ -81,6 +81,24 @@ struct RadarMapStyleTests {
         #expect(light.0 != dark.0 || light.1 != dark.1 || light.2 != dark.2)
     }
 
+    /// A flurry and a heavy band must not be the same blue: each 5 dBZ of snow looks different, and
+    /// heavier snow is never lighter.
+    @Test func heavierSnowLooksHeavierOnTheLightMap() {
+        func color(_ dbz: Double) -> (Double, Double, Double) {
+            let c = RadarPalette.color(dbz: dbz, precipClass: 2, style: .light)
+            return (Double(c.0), Double(c.1), Double(c.2))
+        }
+        func distance(_ a: (Double, Double, Double), _ b: (Double, Double, Double)) -> Double {
+            let red = a.0 - b.0, green = a.1 - b.1, blue = a.2 - b.2
+            return (red * red + green * green + blue * blue).squareRoot()
+        }
+        for dbz in stride(from: 10.0, through: 35, by: 5) {
+            #expect(distance(color(dbz - 5), color(dbz)) >= 5, "\(dbz - 5) and \(dbz) dBZ look the same")
+            #expect(Self.luminance(color(dbz)) <= Self.luminance(color(dbz - 5)) + 0.001, "\(dbz) dBZ is lighter")
+        }
+        #expect(distance(color(5), color(35)) >= 80)
+    }
+
     @Test func lightRampKeepsClearAirOffAndNeverFadesAsEchoGrows() {
         #expect(RadarPalette.color(dbz: 4.9, style: .light).3 == 0)
         var last = 0
