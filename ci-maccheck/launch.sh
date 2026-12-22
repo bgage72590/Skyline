@@ -25,6 +25,14 @@ done
 echo "  icon centre: ${icon:-not found},15"
 stop
 
+echo "== A2. dropdown opened once the app has settled"
+start "$O/$V-settled.log" -SkylineShowDropdown 10; sleep 13; p=$(pid)
+now=$("$TOOL" windows "${p:-0}" | grep 'onscreen=true' | grep 'w=344 ' | grep -o 'x=.* h=[0-9]*' | head -1)
+echo "SETTLED $V panel ${now:-none}"
+icon=$(echo "$now" | sed -E 's/x=(-?[0-9]+).*/\1/' | awk '{print $1 + 172}')
+echo "  icon centre: ${icon:-not found},15"
+stop
+
 echo "== B. real clicks: open the dropdown, click the main window, click the icon again"
 start "$O/$V-click.log"; sleep 11; p=$(pid)
 panel() { "$TOOL" windows "$p" | awk '/onscreen=true/ && / w=344 / {sub(/^ +window /, ""); print "OPEN " $0; f = 1} END {if (!f) print "closed"}'; }

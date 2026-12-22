@@ -11,6 +11,9 @@ on:
       model_probe:
         type: boolean
         default: false
+      reuse_run:
+        type: string
+        default: ""
 concurrency:
   group: tests-${{ github.ref }}-${{ (inputs.mac_check || inputs.model_probe) && github.sha || 'tests' }}
   cancel-in-progress: true
@@ -89,7 +92,7 @@ jobs:
 
   # Temporary: builds four versions and runs them on a hosted Mac. Nothing is published or installed.
   mac-build:
-    if: ${{ inputs.mac_check }}
+    if: ${{ inputs.mac_check && !inputs.reuse_run }}
     runs-on: xcode-27
     timeout-minutes: 25
     permissions: { contents: read }
@@ -109,23 +112,22 @@ jobs:
         with: { name: "${{ matrix.name }}", path: "${{ matrix.name }}.tgz", retention-days: 1 }
   mac-run:
     needs: mac-build
-    if: ${{ inputs.mac_check }}
+    if: ${{ !cancelled() && inputs.mac_check && (needs.mac-build.result == 'success' || inputs.reuse_run) }}
     runs-on: xcode-27
     timeout-minutes: 30
-    permissions: { contents: read }
+    permissions: { contents: read, actions: read }
     strategy:
       fail-fast: false
       matrix:
         include:
           - { name: launch-b225, cmd: "launch.sh b225" }
           - { name: launch-combined, cmd: "launch.sh combined" }
-          - { name: looks, cmd: "looks.sh" }
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
         with: { path: ci }
       - uses: actions/download-artifact@v4
-        with: { path: dl, merge-multiple: true }
+        with: { path: dl, merge-multiple: true, run-id: "${{ inputs.reuse_run || github.run_id }}", github-token: "${{ github.token }}" }
       - run: for f in dl/*.tgz; do tar xzf "$f"; done; ls apps; ci/ci-maccheck/${{ matrix.cmd }}
   model-probe:
     if: ${{ inputs.model_probe }}
