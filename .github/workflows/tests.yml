@@ -78,3 +78,27 @@ jobs:
       - name: Summary
         if: always()
         run: grep -E "Executed [0-9]+ tests" test.log | tail -1 >> "$GITHUB_STEP_SUMMARY" || true
+
+  # Temporary: the dropdown right after launch, and icon clicks on two displays, in the real app.
+  dropdown:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: Skyline, fetch-depth: 0, ref: "${{ github.event.pull_request.head.sha || github.sha }}" }
+      - name: Checks
+        run: |
+          cd "$RUNNER_TEMP"
+          for f in vdisplay.m mactool.swift; do git -C "$GITHUB_WORKSPACE/Skyline" show c9a8bfd:ci-maccheck/$f > $f; done
+          swiftc -O mactool.swift -o mactool 2>/dev/null
+          clang -fobjc-arc vdisplay.m -framework CoreGraphics -framework Foundation -o vdisplay
+          ./mactool display; sleep 2
+          ./mactool scale | grep -q '@2.0' || { (./vdisplay > vdisplay.log 2>&1 &); sleep 5; }
+          ./mactool scale
+          defaults write com.briangage.Skyline savedLocations.v1 -data "$(printf '[{"name":"A","coordinate":{"latitude":1}},{"name":"B","coordinate":{"latitude":2}}]' | xxd -p | tr -d '\n')"
+          set +e
+          bash "$GITHUB_WORKSPACE/Skyline/scripts/mac-check/check.sh"
+          echo "CHECK exit code $?"
+          bash "$GITHUB_WORKSPACE/Skyline/ci-maccheck/extra.sh"
+          exit 0
