@@ -52,6 +52,8 @@ struct AskPeriod: Equatable, Sendable {
 /// A question in terms the forecast can answer: plain words, and the time it is about.
 struct AskQuestion: Sendable {
     let original: String
+    /// The same words, spelled out: "rain sat 5ish" is "rain saturday around 5". Punctuation and capitals stay.
+    let typed: String
     /// Lowercase, contractions opened up, named times replaced, one space on each side.
     private(set) var text: String
     private(set) var reading: QuestionTime.Reading
@@ -65,8 +67,9 @@ struct AskQuestion: Sendable {
 
     init(_ question: String, _ snapshot: ForecastGroundingSnapshot) {
         original = question
+        typed = Self.withoutHistory(QuestionWords.respell(question))
         voice = ForecastVoice(snapshot)
-        let plain = Self.plain(question)
+        let plain = Self.plain(typed)
         reading = QuestionTime.read(plain, now: voice.now, timeZone: voice.timeZone, lastDay: voice.lastDay)
         if let day = reading.dayOffset, day > 0, let holiday = reading.holiday { voice.names[day] = holiday }
         text = " " + reading.question.lowercased() + " "
@@ -76,10 +79,10 @@ struct AskQuestion: Sendable {
         period = Self.period(text, reading, voice)
         days = Self.days(text, reading, voice)
         isYesNo = Self.isYesNo(text) || Self.matches(Self.inOrOut, text)
-            || (Self.isFragment(text) && QuestionSketchParser.sketch(question, now: voice.now, timeZone: voice.timeZone).form == .yesNo)
+            || (Self.isFragment(text) && QuestionSketchParser.sketch(typed, now: voice.now, timeZone: voice.timeZone).form == .yesNo)
     }
 
-    var asksWhen: Bool { has(#"\bwhen\b|\bwhat time\b|\bhow soon\b|\bhow (long|much time)\b.*\b(until|till|before)\b|\b(best|good|next) time\b"#) }
+    var asksWhen: Bool { has(#"\bwhen\b|\b(what|which) (time|hours?)\b|\bhow (soon|early)\b|\bhow (long|much time)\b.*\b(until|till|before)\b|\b(best|good|next) time\b"#) }
     var asksWhichDay: Bool { has(#"\b(what|which)( is| are| would be)?( a| the)?( \w+)? days?\b|\b(best|worst|nicest|better) (\w+ )?days?\b"#) }
 
     /// "Should we eat inside or outside?"
@@ -92,18 +95,9 @@ struct AskQuestion: Sendable {
         text.range(of: pattern, options: .regularExpression) != nil
     }
 
-    /// "What's it gonna be like tmrw?" → "what is it going to be like tomorrow"
-    static func plain(_ question: String) -> String {
-        var text = " " + question.lowercased().replacingOccurrences(of: "’", with: "'") + " "
-        for (from, to) in [("what's", "what is"), ("whats", "what is"), ("how's", "how is"), ("hows", "how is"),
-                           ("when's", "when is"), ("whens", "when is"), ("where's", "where is"), ("it's", "it is"),
-                           ("that's", "that is"), ("there's", "there is"), ("i'm", "i am"), ("we're", "we are"),
-                           ("gonna", "going to"), ("wanna", "want to"), ("tmr", "tomorrow"), ("2nite", "tonight"),
-                           ("temps", "temperatures"), ("wknd", "weekend"), ("rn", "right now")] {
-            text = text.replacingOccurrences(of: #"(?<![\w'])\#(from)(?![\w'])"#, with: to, options: .regularExpression)
-        }
-        // Sentence punctuation goes; "3:30", "p.m.", "12/24" and "40%" stay.
-        text = text.replacingOccurrences(of: #"\b([ap])\.\s?m\b\.?"#, with: "$1m", options: .regularExpression)
+    /// Lowercase, without sentence punctuation or idioms that only sound like weather. "3:30", "12/24" and "40%" stay.
+    static func plain(_ typed: String) -> String {
+        var text = " " + typed.lowercased() + " "
         text = text.replacingOccurrences(of: #"[?!,;"()]|\.(?!\d)|:(?!\d)"#, with: " ", options: .regularExpression)
         let fixed = text.split(separator: " ").map { QuestionSketchParser.spelling(String($0)) }
         text = " " + fixed.joined(separator: " ") + " "
@@ -126,6 +120,10 @@ struct AskQuestion: Sendable {
         (#"\bdry[ -]?clean(ing|ers?|ed)?\b"#, "errands"),
         (#"\bdry[ -]?(erase|wall|skin|cough|shampoo|ice|rub)\b"#, "thing"),
         (#"\b(skin|hands?|lips|throat|eyes?|hair|mouth|nose|scalp|knuckles) (is|are|feels?|gets?|getting|has been|have been) (so |really |very |super |always |all |getting |this )*(dry|cracked|chapped)\b"#, "$1 hurts"),
+        (#"\b(more|less) (hot|warm|cold|cool|chilly)\b"#, "$1$2"), (#"\bmore(hot|warm|cold|cool|chilly)\b"#, "$1er"), (#"\bless(hot|warm)\b"#, "cooler"), (#"\bless(cold|cool|chilly)\b"#, "warmer"),
+        (#"\bhoter\b"#, "hotter"), (#"\bchillyer\b"#, "colder"),
+        // "Will I get caught in anything?" is about rain.
+        (#"\bcaught (out )?in (anything|something|it|one|a downpour)\b"#, "rained on"),
         // "Yes or no?" asks nothing new.
         (#"\b(yes or no|or (not|no|nah|what|naw|so))(?= ($|today|tonight|tomorrow|this|on))"#, ""),
         (#"\bis (it|that) cool (if|with|that)\b"#, "is $1 okay $2"),
@@ -164,6 +162,8 @@ struct AskQuestion: Sendable {
 
     private static func isYesNo(_ text: String) -> Bool {
         let core = opened(text)
+        // "Think the game gets called?"
+        if matches(#"^ (?:(?:so|ok|okay|hey) )*(?:you )?(?:think|guessing|reckon) (?!about)\w+"#, text) { return true }
         // "Good day to paint?"
         if matches(#"^ (?:a )?(good|bad|nice|great|decent|perfect|ok|okay|safe) (day|time|night|week|weekend|morning|afternoon|evening|idea|weather)\b"#, core) { return true }
         if matches("^ (\(helpers))\\b(?! (ideas?|suggestions?|advice)\\b)", core) { return true }
@@ -286,13 +286,18 @@ struct AskQuestion: Sendable {
         case "afternoon": (12, 18)
         case "late afternoon": (15, 18)
         case "evening": (17, 22)
+        case "late night": (21, 27)
         default: underway ? (0, 7) : (18, 30)
         }
         let start = v.time(day: offset, hour: from), end = v.time(day: offset, hour: to)
-        let day = offset == 0 ? "this" : v.day(v.start(ofDay: offset))
-        let name = word == "night" && offset == 0 ? "tonight" : "\(day) \(word)"
+        let isNight = word.hasSuffix("night")
+        // "Christmas morning", not "Christmas Day morning".
+        let day = offset == 0 ? "this" : v.day(v.start(ofDay: offset)).replacingOccurrences(of: "Christmas Day", with: "Christmas")
+        // "Late tomorrow afternoon", "early Thursday morning".
+        let lead = word.hasPrefix("early ") ? "early " : word.hasPrefix("late ") ? "late " : "", bare = String(word.dropFirst(lead.count))
+        let name = isNight && offset == 0 ? "\(lead)tonight" : "\(lead)\(day) \(bare)"
         return AskPeriod(shape: .part, start: offset == 0 ? max(start, min(v.now, end)) : start, end: end,
-                         name: name, isNamed: isNamed, isNight: word == "night")
+                         name: name, isNamed: isNamed, isNight: isNight)
     }
 
     private static func days(_ from: Int, _ count: Int, _ name: String, _ v: ForecastVoice) -> AskPeriod {
@@ -334,13 +339,33 @@ struct AskQuestion: Sendable {
             }
         }
         // Several days.
+        // "Now through Friday", "between now and Thursday".
+        if let hit = groups(#"\b(?:now (?:and|until|through|to)|(?<!day )through) (sun|mon|tues|wednes|thurs|fri|satur)day\b"#, text), let named = weekdays.firstIndex(of: hit[1] + "day") {
+            let last = (named + 1 - weekday + 7) % 7
+            if last > 0 { return days(0, last + 1, "through \(v.day(v.start(ofDay: last)))", v) }
+        }
+        if let stretch = weekPart(text, weekday, v) { return stretch }
+        // "Christmas weekend" is the holiday and the days off around it.
+        if let hit = groups(#"\b(sun|mon|tues|wednes|thurs|fri|satur)day weekend\b"#, text), let named = weekdays.firstIndex(of: hit[1] + "day"), let offset = reading.dayOffset {
+            let name = "\((v.names[offset] ?? v.day(v.start(ofDay: offset))).replacingOccurrences(of: "Christmas Day", with: "Christmas")) weekend"
+            // Sunday is 0. A Tuesday or Wednesday holiday keeps the ordinary weekend.
+            let around: (first: Int, count: Int)? = switch named {
+            case 0: (offset - 1, 2)
+            case 1: (offset - 2, 3)
+            case 4: (offset, 4)
+            case 5: (offset, 3)
+            case 6: (offset, 2)
+            default: nil
+            }
+            if let around { return days(max(0, around.first), around.count, name, v) }
+        }
         if matches(#"\bweekend"#, text) {
             let away = weekday == 1 ? 0 : 7 - weekday
             if matches(#"\bnext weekend"#, text) { return days(away + (weekday == 1 ? 6 : 7), 2, "next weekend", v) }
             return days(away, weekday == 1 ? 1 : 2, "this weekend", v)
         }
-        if let run = groups(#"\b(sun|mon|tues|wednes|thurs|fri|satur)day (?:to|through|thru|until|till|and) (sun|mon|tues|wednes|thurs|fri|satur)day\b"#, text),
-           !matches(#"\b(or|than|versus|vs|better|move|from .* to|between)\b"#, text) || matches(#"\bthrough\b"#, text),
+        if let run = groups(#"\b(sun|mon|tues|wednes|thurs|fri|satur)day (?:to|through|until|and) (sun|mon|tues|wednes|thurs|fri|satur)day\b"#, text),
+           !matches(#"\b(or|than|versus|vs|better|move|switch|change|push|postpone|reschedule|pick|choose|decide|compare)\b"#, text) || matches(#"\bthrough\b"#, text),
            let first = weekdays.firstIndex(of: run[1] + "day"), let last = weekdays.firstIndex(of: run[2] + "day") {
             let from = (first + 1 - weekday + 7) % 7
             let length = (last - first + 7) % 7 + 1
@@ -374,10 +399,18 @@ struct AskQuestion: Sendable {
 
         // Parts of a day.
         let hourNow = v.hour(v.now)
+        if let parts = joinedParts(text, day, v) { return parts }
+        if matches(#"\bduring the day\b|\bday ?time\b|\bdaylight hours\b"#, text) {
+            let offset = day ?? (hourNow >= 17 ? 1 : 0)
+            return AskPeriod(shape: .hours, start: max(v.now, v.time(day: offset, hour: 8)), end: v.time(day: offset, hour: 18), name: "during the day\(offset == 0 ? "" : " \(v.day(v.start(ofDay: offset)))")")
+        }
+        // "Is it all day or just the morning?" is about the day.
+        if let day, matches(#"\b(all|whole|entire) day or\b|\bor (is it |will it be |for )?(all|the whole|the entire) day\b"#, text) { return Self.day(day, v) }
         for (pattern, word, over) in [(#"\bearly (?:in the |\w+ )?morning\b|\bbefore sunrise\b|\bat dawn\b"#, "early morning", 9),
                                       (#"\bmornings?\b"#, "morning", 11),
                                       (#"\blate(?:r)? (?:this |in the )?afternoon\b"#, "late afternoon", 17), (#"\bafternoons?\b"#, "afternoon", 17),
-                                      (#"\bevenings?\b"#, "evening", 21), (#"\b(tonight|overnight|nights?)\b"#, "night", 24)]
+                                      (#"\blate (?:at |\w+day |tomorrow )?(?:tonight|night)\b|\blate \w+day evening\b"#, "late night", 24),
+                                      (#"\bevenings?\b|\blate (?:in the day|\w+day|tomorrow)\b"#, "evening", 21), (#"\b(tonight|overnight|nights?)\b"#, "night", 24)]
         where matches(pattern, text) {
             // "Tomorrow night" was rewritten to "tomorrow evening" for the older parser. Undo that here.
             let night = word == "evening" && matches(#"\bnight\b"#, " \(reading.original.lowercased()) ")
@@ -390,6 +423,41 @@ struct AskQuestion: Sendable {
         return nil
     }
 
+    /// "Later this week", "early next week", "midweek".
+    private static func weekPart(_ text: String, _ weekday: Int, _ v: ForecastVoice) -> AskPeriod? {
+        let sunday = (8 - weekday) % 7, monday = sunday + 1
+        if matches(#"\b(early|beginning of|start of|first (half|part) of) next week\b|\bnext week (early|at the start)\b"#, text) { return days(monday, 2, "early next week", v) }
+        if matches(#"\b(late|later|end of|second half of) next week\b"#, text) { return days(monday + 3, 3, "late next week", v) }
+        if matches(#"\bmid-?\s?week\b|\bmiddle of (the|this) week\b"#, text) { return day((4 - weekday + 7) % 7, v) }
+        if matches(#"\blater? (this|in the|on this|on in the) week\b|\b(?<!by )(?<!before )(?<!by the )(the )?end of (the|this) week\b|\brest of (the|this) week after\b"#, text), !matches(#"\bby (the )?end\b"#, text), sunday >= 2 {
+            return days(2, sunday - 1, "later this week", v)
+        }
+        return nil
+    }
+
+    /// "This afternoon and tonight", "Friday night into Saturday". But "morning or afternoon?" is a choice within the day.
+    private static func joinedParts(_ text: String, _ day: Int?, _ v: ForecastVoice) -> AskPeriod? {
+        let part = "(morning|afternoon|evening|night|tonight)s?"
+        if let hit = groups("\\b\(part) (and|or|into|through|to|until) (?:into |through |on |the |tomorrow |early |\\w+day )*\(part)\\b", text) {
+            let first = hit[1] == "tonight" ? "night" : hit[1], second = hit[3] == "tonight" ? "night" : hit[3]
+            let order = ["morning", "afternoon", "evening", "night"]
+            guard let i = order.firstIndex(of: first), let j = order.firstIndex(of: second), i != j else { return nil }
+            let offset = day ?? 0
+            if hit[2] == "or", first == "morning" { return Self.day(offset, v) }
+            let from = part_(first, offset, v), to = part_(second, i < j ? offset : offset + 1, v)
+            guard to.end > v.now else { return nil }
+            return AskPeriod(shape: .hours, start: from.start, end: to.end, name: "\(from.name) \(i < j ? "and" : "into") \(i < j && offset > 0 ? second : to.name)")
+        }
+        // "Tonight and tomorrow", "Friday night into Saturday".
+        guard matches(#"\b(tonight|overnight|night|evening) (and|into|through) (into )?(tomorrow|\w+day)\b(?! (morning|afternoon|evening|night))"#, text), !matches(#"\b(or|than|vs|versus|better)\b"#, text) else { return nil }
+        let offset = matches(#"\b(tonight|overnight) (and|into|through)\b"#, text) ? 0 : day ?? 0
+        let from = part_("night", offset, v), next = v.start(ofDay: offset + 1)
+        let isInto = matches(#"\binto\b"#, text)
+        return AskPeriod(shape: .hours, start: from.start, end: isInto ? v.time(day: offset + 1, hour: 12) : v.start(ofDay: offset + 2), name: "\(from.name) \(isInto ? "into" : "and") \(v.day(next))")
+    }
+
+    private static func part_(_ word: String, _ offset: Int, _ v: ForecastVoice) -> AskPeriod { part(word, offset, v) }
+
     /// "This week" with a day named ("Thursday of this week") is about the day.
     private static func namedDayOnly(_ text: String, _ reading: QuestionTime.Reading) -> Bool {
         reading.dayOffset != nil || matches(#"\b(sun|mon|tues|wednes|thurs|fri|satur)day\b|\b(today|tomorrow|tonight)\b"#, text)
@@ -397,7 +465,9 @@ struct AskQuestion: Sendable {
 
     /// "At 3", "around 5:30 pm", "between 2 and 5", "from 9 to noon", "after 4", "before 10 am".
     private static func clockPeriod(_ text: String, _ day: Int?, _ v: ForecastVoice) -> AskPeriod? {
-        let isLate = matches(#"\b(tonight|evening|night|afternoon|dinner)\b"#, text), isEarly = matches(#"\bmorning\b"#, text)
+        let isLate = matches(#"\b(tonight|evening|night|afternoon|dinner)\b"#, text)
+        // "My train to work is at 7."
+        let isEarly = matches(#"\bmorning\b"#, text) || (!isLate && matches(#"\b(to (work|school|class|the office|the gym|mass|church)|school bus|bus stop|breakfast|wake up|alarm|sunrise)\b"#, text) && !matches(#"\b(after|from|home|leaving|leave)\b"#, text))
         /// With no am or pm, 1 to 7 is the afternoon unless the question says morning.
         func hour(_ raw: String, _ meridiem: String) -> Int? {
             guard let n = Int(raw), (0...24).contains(n) else { return nil }
@@ -418,8 +488,10 @@ struct AskQuestion: Sendable {
         let clock = #"(\d{1,2})(?::\d{2})? ?(am|pm)?"#
         let range = groups(#"\b(?:between|from) "# + clock + #" ?(?:and|to|until|till|til|-|–) ?"# + clock + #"\b"#, text)
             ?? groups(#"\b"# + clock + #" ?(?:-|–|to|until|till) ?(\d{1,2})(?::\d{2})? ?(am|pm)\b"#, text)
-        if let range, let to = hour(range[3], range[4]) {
-            var from = hour(range[1], range[2].isEmpty && !range[4].isEmpty ? range[4] : range[2]) ?? to
+        if let range, let until = hour(range[3], range[4]) {
+            // "4 to midnight".
+            let to = until == 0 ? 24 : until
+            var from = hour(range[1], !range[2].isEmpty ? range[2] : to == 24 ? "pm" : range[4]) ?? to
             if from > to { from = hour(range[1], "am") ?? from }
             if from < to {
                 let offset = place(to)

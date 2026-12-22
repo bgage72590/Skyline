@@ -32,6 +32,10 @@ extension ForecastReplies {
             return never(", not even for a few minutes", f(high) < 50 ? "A parked car soon gets as cold as the air outside, and it only reaches \(v.temp(high)) \(p.phrase)"
                          : "A parked car can heat up \(rise) in 10 minutes, even with the windows cracked, and it's \(v.temps(low, high)) outside \(p.phrase)")
         }
+        if q.has(#"\b(sleep\w*|nap|spend the night|crash|camp)\b"#), q.has(#"\b(in|inside) (the |my |a |our |his |her |their )?(\w+ )?(car|truck|van|minivan|suv|vehicle)\b"#) {
+            let feel = f(low) < 40 ? "A parked car gets about as cold as the air outside, and it drops to \(v.temp(low)) \(p.phrase)" : f(high) >= 80 ? "A parked car stays hotter than the air outside, and it's \(v.temps(low, high)) \(p.phrase)" : "It's \(v.temps(low, high)) \(p.phrase)"
+            return say(f(low) < 25 || f(high) >= 88 ? .no : f(low) < 40 || f(high) >= 80 ? .maybe : .yes, feel, "Don't sleep with the engine running, because the exhaust can build up inside")
+        }
         guard q.has(#"\b(leave|leaving|left|keep|store)\b"#) else { return nil }
         let isHot = f(high) >= 70, hotter = "A parked car gets much hotter than the \(v.temp(high)) outside"
         if q.has(#"\b(food|groceries|meat|chicken|fish|seafood|milk|dairy|cheese|eggs|leftovers|cake|turkey|ham)\b"#), f(high) > 40 {
@@ -100,13 +104,19 @@ extension ForecastReplies {
     private func homeHeat() -> Reply? {
         let ac = #"(ac|a/c|air ?condition\w*|power)"#, heat = #"(heat|heating|heater|furnace|boiler|power)"#, out = #"( (is|are|has been|just|went|has|still))* (out|off|broken?|broke|down|died|dead|not working|quit)\b"#
         func lost(_ thing: String) -> Bool { q.has(#"\b(no|without|lost|((does|do|did) not|doesn't|don't|didn't) have)( \w+)? "# + thing + #"\b"#) || q.has(#"\b"# + thing + out) }
-        guard q.has(#"\b(ok|okay|safe|fine|dangerous|risky|worr(y|ied)|survive|bad|too (hot|cold))\b"#), lost(ac) || lost(heat), !q.has(#"\b(lose|will (the|my|our) (power|electricity)|outages?)\b"#) else { return nil }
-        let p = span
+        guard q.has(#"\b(ok|okay|safe|fine|dangerous|risky|worr(y|ied)|survive|bad|too (hot|cold)|how (hot|warm|cold))\b"#), lost(ac) || lost(heat), !q.has(#"\b(lose|will (the|my|our) (power|electricity)|outages?)\b"#) else { return nil }
+        var p = span
+        // A night's heat is what's left at bedtime, not the evening before it.
+        if p.isNight { p.start = max(p.start, v.time(day: v.offset(p.start), hour: 21)) }
         let feels = v.hours(p.start, p.end).map { ($0, $0.apparentTemperature ?? $0.temperature) }
         guard let hottest = feels.max(by: { $0.1 < $1.1 }), let coldest = feels.min(by: { $0.1 < $1.1 }) else { return nil }
         if lost(ac), f(hottest.1) >= 90 {
             return say(q.isChoice ? nil : asksDanger ? .yes : .no, "It could be dangerous. It feels like \(v.temp(hottest.1)) around \(v.at(hottest.0.time))",
                        "A fan won't prevent heat illness in that, so spend the hottest hours somewhere with air conditioning, like a library or a cooling center")
+        }
+        if lost(ac), p.isNight, f(coldest.0.temperature) >= 70 {
+            return say(q.isChoice ? nil : asksDanger ? .maybe : .unlikely, "It feels like \(v.temp(hottest.1)) around \(v.at(hottest.0.time)), and the low is only \(v.temp(coldest.0.temperature))", "A room without air conditioning usually stays warmer than that",
+                       q.isTender ? "Heat is harder on babies and older people, so a room with air conditioning is safer" : nil)
         }
         if lost(heat), coldest.0.temperature <= 4.5 {
             return say(nil, "It drops to \(v.temp(coldest.0.temperature)) around \(v.at(coldest.0.time)), so have a warm place to go",

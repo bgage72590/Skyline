@@ -3,7 +3,7 @@ import Foundation
 /// The weather's part in jobs around the house: plants, windows, pipes, power, flooding, frost, salt, and loose furniture.
 extension ForecastReplies {
     func household() -> Reply? {
-        let topics: [() -> Reply?] = [plants, leftOut, windows, pipes, power, flooding, windshield, salting, looseThings]
+        let topics: [() -> Reply?] = [plants, leftOut, windows, pipes, power, flooding, windshield, salting, shade, looseThings]
         for topic in topics {
             if let reply = topic() { return reply }
         }
@@ -22,7 +22,7 @@ extension ForecastReplies {
     }
 
     private func plants() -> Reply? {
-        let isPlant = q.has(#"\b(plants?|garden|flowers?|tomato(es)?|vegetables|veggies|herbs|shrubs|bushes|seedlings|roses|citrus)\b"#)
+        let isPlant = q.has(#"\b(plants?|garden|flowers?|tomato(es)?|vegetables|veggies|herbs|rosemary|basil|mint|lavender|succulents?|cactus|ferns?|mums|poinsettias?|orchids?|hydrangeas?|palms?|ficus|lemon tree|planters?|shrubs|bushes|seedlings|roses|citrus)\b"#)
         if isPlant || q.has(#"\b(lawn|grass|yard|seeds?)\b"#), q.has(#"\b(water|watering|watered|sprinklers?|irrigat\w*)\b"#) { return watering() }
         if q.has(#"\b(run|use|turn on|need) (the |my |our )?sprinklers?\b"#) { return watering() }
         guard isPlant else { return nil }
@@ -64,7 +64,9 @@ extension ForecastReplies {
         // "Can I skip watering?" is the opposite question.
         let isSkipping = q.has(#"\b(skip|hold off|without|stop|not) (on )?(the )?water\w*\b|\bwater\w* (can )?wait\b"#)
         func say(_ verdict: Verdict, _ sentences: String?...) -> Reply {
-            self.say(isSkipping ? verdict.opposite : verdict, sentences.compactMap { $0 }.map(Self.sentence).joined(separator: " "))
+            // "Do I water, or will the rain do it?"
+            if q.isChoice, verdict == .yes || verdict == .no { return self.say(nil, verdict == .yes ? "Water them" : "Let the rain do it", sentences.compactMap { $0 }.map(Self.sentence).joined(separator: " ")) }
+            return self.say(isSkipping ? verdict.opposite : verdict, sentences.compactMap { $0 }.map(Self.sentence).joined(separator: " "))
         }
         let p = q.period ?? AskPeriod(shape: .days, start: v.now, end: v.start(ofDay: 3), name: "the next two days")
         let rain = spells(in: p).filter { !$0.isFrozen }
@@ -77,18 +79,22 @@ extension ForecastReplies {
         if let first = rain.first(where: { $0.isLikely }) ?? rain.first, total >= 4 {
             return say(first.isLikely ? .no : .maybe, v.says(shown(first, p), chance: first.chance), "The total is about \(v.rain(total))\(first.isLikely ? "" : " if it falls")")
         }
-        let high = days.map(\.high).max() ?? v.report.current.temperature
+        let high = (p.isNight ? days.first?.high : days.map(\.high).max()) ?? v.report.current.temperature
         if f(high) < 45 { return say(.unlikely, "It only reaches \(v.temp(high)), and most plants need little water when it's that cold") }
         return say(.yes, rain.first.map { "Only \(v.amount($0) ?? "a trace") of rain is likely \(p.phrase)" } ?? "\(p.title) look\(p.name.hasSuffix("days") ? "" : "s") dry", "The high is \(v.temp(high))")
     }
 
     private func windows() -> Reply? {
-        if q.has(#"\b(ac|a/c|air ?condition\w*|heat(er|ing)? on|furnace|turn (on|off|up|down) the (heat|ac)|(run|need) (the |a )?(heat|fan))\b"#) { return indoorClimate() }
+        if q.has(#"\b(ac|a/c|air ?condition\w*|heat(er|ing)? on|furnace|turn (on|off|up|down) the (heat|ac)|(run|need) (the |a )?(heat|fan))\b"#), !q.has(#"\bwindows?\b"#) { return indoorClimate() }
         guard q.has(#"\b(windows?|sunroof|skylight)\b"#), !q.has(#"\bwash\w*\b"#) else { return nil }
         // "Should I close them?" and "is it too hot to sleep with them open?" ask for the opposite of "can I open them?"
         let isShut = q.has(#"\b(close|closed|shut|closing|shutting)\b|\btoo (hot|warm|cold|cool|chilly|humid|muggy|wet|noisy|windy)\b"#)
         func answer(_ open: Verdict, _ sentences: String?...) -> Reply {
-            say(isShut ? open.opposite : open, sentences.compactMap { $0 }.map(Self.sentence).joined(separator: " "))
+            // "Windows open, or run the AC?"
+            if q.isChoice, q.has(#"\b(ac|a/c|air ?condition\w*)\b"#), open == .yes || open == .no {
+                return say(nil, open == .yes ? "Open the windows" : "The AC", sentences.compactMap { $0 }.map(Self.sentence).joined(separator: " "))
+            }
+            return say(isShut ? open.opposite : open, sentences.compactMap { $0 }.map(Self.sentence).joined(separator: " "))
         }
         let isSleeping = q.has(#"\b(sleep\w*|bed|overnight|all night)\b"#)
         var p = isSleeping && q.period == nil ? AskQuestion.part("night", 0, v) : span
@@ -130,7 +136,7 @@ extension ForecastReplies {
     }
 
     private func pipes() -> Reply? {
-        guard q.has(#"\b(pipes?|faucets?|spigots?|hoses?|sprinkler system|irrigation|hose bibs?)\b"#), let low = dip(coldHours) else { return nil }
+        guard q.has(#"\b(pipes?|faucets?|spigots?|hoses?|sprinkler system|irrigation|hose bibs?|(tap|taps|water) (drip\w*|running))\b"#), let low = dip(coldHours) else { return nil }
         if q.has(#"\b(outside|outdoor|hoses?|spigots?|sprinkler|irrigation|hose bibs?|garden)\b"#) {
             return low.hour.temperature <= 0 ? warns(.yes, "It drops to \(low.text), cold enough to freeze water left in an outside line")
                 : warns(.no, "It stays above freezing \(q.period?.phrase ?? horizon)", "The coldest it gets is \(low.text)")
@@ -159,6 +165,10 @@ extension ForecastReplies {
         guard q.has(#"\bflood\w*\b|\bsump\b|\bbasement\b.*\b(wet|water|leak\w*|dry|ok|okay)\b|\b(wet|water|leak\w*)\b.*\bbasement\b"#) else { return nil }
         let p = stretch
         if let alert = v.report.activeAlerts(at: v.now).first(where: { $0.event.lowercased().contains("flood") }) { return warns(.yes, alertLine(alert)) }
+        // "Is the road flooded?" is about now.
+        if q.period == nil || q.period?.shape == .now, q.has(#"^ (is|are) (the |my |our )?(\w+ )?(roads?|streets?|highway|basement|bridge|\w+ expressway|\w+ parkway) flooded\b"#) {
+            return say(nil, "I can't see roads, only the weather", v.report.current.condition.isPrecipitation ? rightNow : "It's dry right now", spells(in: ahead).first.map { tell($0) })
+        }
         guard let wet = spells(in: p).filter({ !$0.isFrozen }).max(by: { $0.rainMM < $1.rainMM }), wet.rainMM >= 12 else {
             return warns(.no, "There isn't enough rain to flood \(q.period?.phrase ?? horizon)", spells(in: p).first.map { tell($0, p) })
         }
@@ -185,6 +195,21 @@ extension ForecastReplies {
         let p = stretch
         if let why = slick(in: p) { return warns(.yes, why) }
         return warns(.no, "There's no snow or ice in the forecast \(q.period?.phrase ?? horizon)", dip(coldHours).map { "The coldest it gets is \($0.text)" })
+    }
+
+    /// "Do I need to rent a canopy?" It could be for rain or for sun.
+    private func shade() -> Reply? {
+        guard q.has(#"\b(canopy|awning|shade|pop ?up tent|party tent|event tent|(rent|rental|renting) (a |an |the |some )?(\w+ )?tent|tent rental)\b"#), q.has(#"\b(need|should|rent\w*|worth|get|bring|set up|put up|want|have to)\b"#),
+              !q.has(#"\b(camp\w*|take (it |the \w+ )?down|blow\w*|secure|tie|cover|stay|find|in the shade)\b"#) else { return nil }
+        let p = q.period ?? span
+        let hours = v.hours(p.start, p.end).filter(\.isDay)
+        let gust = v.wind(p.start, p.end)?.gust ?? 0
+        let windy = gust >= 48 ? "Gusts reach \(v.speed(gust)), so anchor it well" : nil
+        if let wet = spells(in: p).first { return say(wet.isLikely ? .yes : .maybe, v.says(shown(wet, p), chance: wet.chance), windy) }
+        let uv = hours.compactMap(\.uvIndex).max() ?? 0, feel = hours.map { $0.apparentTemperature ?? $0.temperature }.max() ?? -99
+        guard uv >= 5.5 || f(feel) >= 82 else { return say(.no, "\(looks("dry", p)), and the sun isn't strong", windy) }
+        let reasons = [uv >= 5.5 ? "the UV index reaches \(Int(uv.rounded()))" : nil, f(feel) >= 82 ? "it feels like \(v.temp(feel))" : nil].compactMap { $0 }
+        return say(.yes, "Not for rain, because \(looks("dry", p).lowercasedFirst)", "For shade: \(Self.list(reasons))", windy)
     }
 
     private func looseThings() -> Reply? {

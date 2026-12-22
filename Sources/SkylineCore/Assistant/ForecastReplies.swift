@@ -42,6 +42,7 @@ struct ForecastReplies {
             reply.text += " The forecast only runs \(horizon)."
         }
         reply.text = tidy(reply.text)
+        if q.isChoice { reply.yes = nil }
         return reply
     }
 
@@ -49,7 +50,7 @@ struct ForecastReplies {
     private func topic() -> Reply? {
         // "Who won the game last night?" isn't about the game's weather.
         if q.reading.isHistory { return limits() }
-        let topics: [() -> Reply?] = [accuracy, limits, alerts, sunStrength, airQuality, household, travel, activity, clothing, rankedDay, compare,
+        let topics: [() -> Reply?] = [accuracy, limits, alerts, beforeHeat, sunStrength, dryAir, airQuality, household, shoes, travel, activity, clothing, rankedDay, compare,
                                       ice, snow, thunder, rain, storm, wind, daylight, humidity, pressure, temperature, moon, sky, overview]
         for topic in topics {
             if let reply = topic() { return reply }
@@ -107,14 +108,20 @@ struct ForecastReplies {
         case .notReally: "Not really."
         case .no: "No."
         }
-        parts.insert(word, at: 0)
         let yes: Bool? = switch verdict {
         case .yes, .somewhat: true
         case .partly, .maybe: nil
         case .unlikely, .notReally, .no: false
         }
+        // "Any sun, or just gray?" and "it doesn't warm up at all, does it?" get the facts, not a yes or no that could mean either.
+        // "Partly. Partly cloudy…" says it twice.
+        let isBare = q.isChoice || (verdict == .yes && q.isDoubting) || (verdict == .partly && parts.first?.hasPrefix("Partly") == true)
+        if !isBare || parts.isEmpty { parts.insert(word, at: 0) }
         return Reply(text: parts.joined(separator: " "), yes: yes)
     }
+
+    /// The opening `say` gives a verdict.
+    static let verdictWord = #"^(Yes|No|A little|Partly|Possibly|Probably not|Not really)\. "#
 
     /// For a plan: the verdict says whether the weather suits it. "Will it be a problem?" turns it round.
     func suits(_ verdict: Verdict, _ sentences: String?...) -> Reply {
@@ -173,7 +180,13 @@ struct ForecastReplies {
         AskPeriod(shape: .days, start: v.now, end: v.start(ofDay: (v.lastDay.map(v.offset) ?? 0) + 1), name: "the days ahead", isNamed: false)
     }
 
-    func story(_ p: AskPeriod) -> ForecastVoice.Story { v.story(p.start, p.end) }
+    func story(_ p: AskPeriod) -> ForecastVoice.Story {
+        var story = v.story(p.start, p.end)
+        // A summer night starts in daylight, but nobody calls a night sunny.
+        let dark = p.isNight ? story.hours.filter { !$0.isDay } : []
+        if !dark.isEmpty { story.sky = v.sky(dark) }
+        return story
+    }
 
     func spells(in p: AskPeriod) -> [WetSpell] { v.spells(p.start, p.end).filter { $0.chance >= ForecastVoice.possible } }
 
@@ -181,6 +194,7 @@ struct ForecastReplies {
 
     private func limits() -> Reply? {
         if let settings = units() { return settings }
+        if isOffTopic { return Reply(text: ForecastAssistantCopy.uncovered()) }
         let past = isPastForecast
         if !past, let other = elsewhere {
             return say(nil, "I only have the forecast for \(place) here", "Search for \(other) in the sidebar, pick it, and ask again there")
@@ -201,7 +215,7 @@ struct ForecastReplies {
                 return say(nil, "This forecast doesn't include yesterday, so I can't say whether it's warmer or colder",
                            today.map { "Today's high is \(v.temp($0.high))" })
             }
-            return say(nil, "The forecast only looks ahead, so I can't see what already happened", rightNow)
+            return say(nil, "The forecast only looks ahead, so I can't see what already happened", q.days.contains { $0 > 0 } ? q.period.map(dayLine) : rightNow)
         }
         let far = q.period == nil && q.has(#"\b(next|this|the) (month|year|winter|summer|spring|fall|autumn|season)\b|\b(two|2|three|3|four|4) weeks\b|\bin (january|february|march|april|may|june|july|august|september|october|november|december)\b"#)
         if past || (far && !q.has(#"\bsnow ?blower\b"#)) {
@@ -209,6 +223,18 @@ struct ForecastReplies {
             return say(nil, "That's past the end of this forecast, which runs \(horizon)", when.map { "Ask again closer to \($0)" })
         }
         return nil
+    }
+
+    /// "My laptop keeps freezing", "what temp do I pull a prime rib at?", "did the Giants win?" Weather words about something else.
+    private var isOffTopic: Bool {
+        let isDevice = q.has(#"\b(laptop|computer|phone|iphone|ipad|android|tablet|screen|zoom|apps?|wifi|internet|browser|printer|tv|xbox|playstation|website|netflix)\b"#)
+            && q.has(#"\b(keeps?|froze|freez\w*|crash\w*|slow|updat\w*|lag\w*|delete|storage|password|log ?in|battery|download\w*|install\w*|restart|reboot)\b"#)
+            && !q.has(#"\b(outside|outdoors|in the (cold|heat|sun|rain|snow|car)|weather|beach|too (hot|cold))\b"#)
+        let isCooking = q.has(#"\b(medium rare|internal temp\w*|prime rib|sous vide|preheat|air ?fryer|meat thermometer)\b"#)
+            || q.has(#"\b(what temp\w*|how long|how hot|what heat)\b.*\b(cook|bake|roast|boil|fry|broil|reheat|pull)\b"#)
+        let isScore = q.has(#"\b(did|do|does|will|can|are) (the )?(?!it\b|we\b|i\b|you\b|rain\b|snow\b)\w+( \w+)? (win|won|winning|beat)\b|\b(final|box) score\b|\bpoint spread\b"#)
+        let isElse = q.has(#"\b(retrograde|horoscopes?|zodiac|astrology|tarot|stocks?|stock market|nasdaq|dow jones|s&p|bitcoin|crypto|mortgages?|interest rates?|earnings|dividends?)\b"#)
+        return isDevice || isCooking || isScore || (isElse && !q.has(#"\b(rain\w*|snow\w*|storm\w*|weather|forecast)\b"#))
     }
 
     private var isPastForecast: Bool {
@@ -270,7 +296,8 @@ struct ForecastReplies {
 
     /// A place the question names that isn't this one.
     private var elsewhere: String? {
-        let own = [place, v.report.location.region ?? "", v.report.location.country ?? ""].joined(separator: " ").lowercased()
+        var own = [place, v.report.location.region ?? "", v.report.location.country ?? ""].joined(separator: " ").lowercased()
+        if place.hasPrefix("New York") { own += " nyc manhattan brooklyn queens bronx staten island harlem" }
         func isOwn(_ name: String) -> Bool { name.split(separator: " ").contains { own.contains($0.lowercased()) } }
         // "In Boston", typed with its capital.
         let common: Set<String> = ["the", "my", "our", "this", "that", "a", "an", "general", "advance", "fahrenheit", "celsius", "bed", "time"]
@@ -330,6 +357,10 @@ struct ForecastReplies {
     }
 
     private func rain() -> Reply? {
+        // "How many inches are they calling for?" could be either.
+        if q.has(#"\binches\b"#), !q.has(#"\b(rain\w*|snow\w*)\b"#), let most = strongest(q.period ?? ahead) {
+            return falling(Falling(noun: most.isFrozen ? "snow" : "rain", isNow: false) { $0.isFrozen == most.isFrozen })
+        }
         guard q.has(#"\b(rain\w*|showers?|drizzl\w*|umbrellas?|poncho|wet|dry|precip\w*|pour(ing)?(?! (concrete|cement|a|the))|downpours?|sprinkl(e|es|ing)|soak\w*|muddy)\b"#) else { return nil }
         let now = v.report.current.condition
         return falling(Falling(noun: "rain", isNow: now.isPrecipitation && now.category != .snow) { $0.kind != .snow })
@@ -395,8 +426,9 @@ struct ForecastReplies {
 
     func falling(_ it: Falling) -> Reply {
         // "Will it hold off until tonight?" is about the hours before tonight.
-        if q.has(Self.spared), let p = q.period, p.shape == .part || p.shape == .day, p.start > v.now, q.has(#"\b(until|till|til|before)\b"#) {
-            return ForecastReplies(q.about(AskPeriod(shape: .hours, start: v.now, end: p.start, name: "before \(p.name)"))).falling(it)
+        if q.has(Self.spared), let p = q.period, p.shape != .now, p.shape != .days, p.start > v.now, q.has(#"\b(until|till|til|before)\b"#) {
+            let name = p.shape == .hour || p.shape == .hours ? "until \(v.at(p.start))" : "before \(p.name)"
+            return ForecastReplies(q.about(AskPeriod(shape: .hours, start: v.now, end: p.start, name: name))).falling(it)
         }
         // "Rain or snow Friday?"
         if q.has(#"\b(rain|snow|sleet|ice)\w* or (be |just |all |mostly |still )?(rain|snow|sleet|ice)\w*\b"#), !q.asksWhen, !q.has(#"\bhow\b"#) {
@@ -531,11 +563,15 @@ struct ForecastReplies {
         guard isSnow ? total >= 0.5 : v.isMeasurable(total) else {
             return say(nil, isSnow ? "A dusting at most" : "Hardly any", v.says(whole(first), chance: first.chance))
         }
-        let amount = isSnow ? v.snow(total) : v.rain(total)
+        // "How many inches Thursday?" gets told which; "how much rain?" already knows.
+        let amount = (isSnow ? v.snow(total) : v.rain(total)) + (q.has(#"\b(rain\w*|snow\w*|precip\w*)\b"#) ? "" : " of \(it.noun)")
+        // "Like a sprinkle or a real soaking?"
+        let size = !q.has(#"\b(sprinkle|drizzle|soaking|soaker|downpour|dusting|washout)\b"#) || !q.has(#"\bor\b"#) ? nil
+            : isSnow ? (total < 2 ? "Just a dusting" : total < 12 ? "More than a dusting" : "A big one") : total < 2.5 ? "Just a sprinkle" : total < 12 ? "Somewhere in between" : "A real soaking"
         let when = q.period.map { hits.count == 1 && $0.shape != .day ? v.when(whole(first)) : $0.phrase } ?? (hits.count == 1 ? v.when(first) : horizon)
         let most = v.heaviest(shown(first, q.period)).map { "Most of it falls \($0)" }
         let kinds = hits.count > 1 && q.period?.shape != .day ? "It comes in \(hits.count == 2 ? "two" : "\(hits.count)") rounds, the first \(v.when(whole(first)))" : nil
-        return say(nil, "About \(amount) \(when)", kinds ?? most, first.isLikely || card != nil ? nil : "That's if it falls: the chance is \(first.chance)%")
+        return say(nil, size, "About \(amount) \(when)", kinds ?? most, first.isLikely || card != nil ? nil : "That's if it falls: the chance is \(first.chance)%")
     }
 
     private func whichDays(_ it: Falling, _ hits: [WetSpell]) -> Reply {
@@ -626,7 +662,13 @@ struct ForecastReplies {
         let isSafe = q.asksFine || q.isChoice || q.has(#"\b(clear|safe)\b"#)
         if let why = slick(in: p) { return say(isSafe ? nil : .maybe, why) }
         let low = story(p).low
-        return say(isSafe ? nil : .no, "There's no ice in the forecast \(q.period?.phrase ?? horizon)", low.map { "The coldest it gets is \(v.temp($0))" })
+        return say(isSafe ? nil : .no, "There's no ice in the forecast \(q.period?.phrase ?? horizon)", low.map { "The coldest it gets is \(v.temp($0))" }, caveat(p))
+    }
+
+    /// "No" to ice can still leave a storm worth knowing about.
+    private func caveat(_ p: AskPeriod) -> String? {
+        guard q.period != nil, let spell = strongest(p), spell.isLikely, strength(spell) >= 1 else { return nil }
+        return "But \(tell(spell, p).lowercasedFirst)"
     }
 
     // MARK: Storms
@@ -656,7 +698,7 @@ struct ForecastReplies {
             return (chance >= 90 ? "Thunderstorms are expected \(when)" : chance >= ForecastVoice.likely ? "Thunderstorms are likely \(when) (\(chance)%)" : "There's \(v.percent(chance)) chance of thunderstorms \(when)", chance)
         }
         guard let first = rounds.first, let told1 = told(first) else {
-            return say(risk == nil ? .no : .maybe, risk ?? "There are no thunderstorms in the forecast \(q.period?.phrase ?? horizon)", risk == nil && q.period != nil ? strongest(ahead).flatMap { $0.kind == .storms ? tell($0) : nil } : nil)
+            return say(risk == nil ? .no : .maybe, risk ?? "There are no thunderstorms in the forecast \(q.period?.phrase ?? horizon)", risk == nil && q.period != nil ? caveat(p) ?? strongest(ahead).flatMap { $0.kind == .storms ? tell($0) : nil } : nil)
         }
         if q.has(#"\bhail\w*\b"#) {
             let isForecast = hours.contains { [96, 99].contains($0.weatherCode) }
@@ -799,6 +841,12 @@ struct ForecastReplies {
             let moment = p.shape == .hours ? p.end.addingTimeInterval(-3600) : p.start
             let isLit = moment >= rise.addingTimeInterval(-1800) && moment <= set.addingTimeInterval(1800)
             return say(isLit != q.has(#"\b(dark|down)\b"#) ? .yes : .no, moment < v.time(day: offset, hour: 12) ? "Sunrise is \(time(rise)) \(name)" : "Sunset is \(time(set)) \(name)", "It's light for about half an hour \(moment < v.time(day: offset, hour: 12) ? "before that" : "after that")")
+        }
+        // "Will there be a decent sunset, or too many clouds?"
+        if isSet, !isRise, q.has(#"\b(decent|good|nice|pretty|beautiful|great|colorful|amazing|worth|see|watch\w*|view\w*|visible|clouds?|cloudy|clear)\b"#), !q.has(#"\b(what time|when|how long|before|after|until|dark)\b"#) {
+            let near = v.hours(set.addingTimeInterval(-5400), set.addingTimeInterval(1800))
+            let sky = v.sky(near), isWet = near.contains(where: ForecastVoice.isWet), isHidden = isWet || sky == "cloudy" || sky == "foggy"
+            return say(isHidden ? .unlikely : .yes, "It looks \(isWet ? "wet" : sky) around sunset, which is \(time(set)) \(name)", sky == "partly cloudy" && !isWet ? "A few clouds can make for better color" : nil)
         }
         if q.has(#"\bgolden hour\b"#) {
             return say(nil, isRise ? "Roughly \(time(rise)) to \(time(rise.addingTimeInterval(3600))) \(name), the hour after sunrise" : "Roughly \(time(set.addingTimeInterval(-3600))) to \(time(set)) \(name), the hour before sunset")

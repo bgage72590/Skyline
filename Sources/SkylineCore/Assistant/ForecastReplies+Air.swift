@@ -16,7 +16,7 @@ extension ForecastReplies {
     }
 
     func sunStrength() -> Reply? {
-        guard q.has(#"\b(uv|ultraviolet|sunscreen|sunblock|sunburn\w*|spf|get burn(ed|t))\b"#) else { return nil }
+        guard q.has(#"\b(uv|ultraviolet|sunscreen|sunblock|sunburn\w*|spf|get burn(ed|t)|sensitive to (the )?sun\w*|sun[- ]?sensitiv\w*|photosensitiv\w*|out of the sun|avoid the sun|sun exposure|burn easily|fair skin(ned)?|too much sun)\b"#) else { return nil }
         let p = q.period ?? (q.asksWhen ? ahead : AskQuestion.day(0, v))
         let hours = v.hours(p.start, p.end).filter { $0.uvIndex != nil }
         func index(_ hour: HourlyForecast) -> Double { hour.uvIndex ?? 0 }
@@ -51,8 +51,28 @@ extension ForecastReplies {
         return hours.max() ?? (p.start <= v.now.addingTimeInterval(3 * 3600) ? air.usAQI : nil)
     }
 
+    /// "Is the air going to stay this dry?", "when will the static stop?" Cold air holds little water, and heating it indoors
+    /// dries it further: with a dew point under 35°F, a heated room falls below about 30% humidity.
+    func dryAir() -> Reply? {
+        guard q.has(#"\b(static|humidifier|dry air|air (\w+ ){0,5}dry(er)?)\b"#), !q.has(#"\b(laundry|clothes|sheets|air ?dry|fryer)\b"#) else { return nil }
+        let p = q.period ?? ahead
+        let hours = v.hours(p.start, p.end).filter { $0.dewPoint != nil }
+        func dew(_ hour: HourlyForecast) -> Double { hour.dewPoint ?? 0 }
+        guard let first = hours.first, let driest = hours.min(by: { dew($0) < dew($1) }) else { return say(nil, "Humidity isn't in this forecast") }
+        func isDry(_ hour: HourlyForecast) -> Bool { f(dew(hour)) < 35 }
+        /// The first of six hours in a row that are all dry, or all not.
+        func turn(_ dry: Bool, from: Int) -> Int? { hours.indices.dropFirst(from).first { i in i + 6 <= hours.count && hours[i..<(i + 6)].allSatisfy { isDry($0) == dry } } }
+        let low = "The driest is around \(v.at(driest.time)), when the dew point falls to \(v.temp(dew(driest)))"
+        guard isDry(first) else {
+            guard let dries = turn(true, from: 0) else { return say(.no, "The air isn't especially dry \(q.period?.phrase ?? horizon)", "The dew point stays at \(v.temp(dew(driest))) or higher") }
+            return say(.partly, "The air turns dry around \(v.at(hours[dries].time))", low)
+        }
+        guard let damp = turn(false, from: 0) else { return say(.yes, "It stays dry \(q.period?.phrase ?? horizon)", low) }
+        return say(.no, "It gets more humid around \(v.at(hours[damp].time))" + (turn(true, from: damp).map { ", then dries out again around \(v.at(hours[$0].time))" } ?? ""), low)
+    }
+
     func airQuality() -> Reply? {
-        guard q.has(#"\b(air quality|aqi|the air|smog\w*|smoky|smoke|haz(e|y)|breathe|pollution)\b"#), !q.has(#"\bpollen\b|\ballerg\w*|\bsmoke (a|the|some)\b|\bin the air\b"#) else { return nil }
+        guard q.has(#"\b(air quality|aqi|(is|are) the air (quality|today|tonight|tomorrow|outside|out there|ok|okay|good|bad|clean|safe|unhealthy|dirty)|(clean|bad|dirty|unhealthy) air|the air (is )?(ok|okay|bad|unhealthy|dirty|safe|clean)|smog\w*|smoky|smoke|haz(e|y)|breathe|pollution)\b|\bthe air $"#), !q.has(#"\bpollen\b|\ballerg\w*|\bsmoke (a|the|some)\b|\bin the air\b"#) else { return nil }
         guard let air = v.report.airQuality else { return say(nil, "Air quality isn't in this forecast") }
         let p = q.period ?? AskQuestion.day(0, v)
         let isNow = q.period == nil || q.period?.shape == .now || (q.period.map { v.offset($0.start) == 0 } ?? true)
@@ -84,15 +104,20 @@ extension ForecastReplies {
         guard let dew = isNow ? now.dewPoint : dews.max() else {
             return now.humidity > 0 ? say(nil, "The humidity is \(Int(now.humidity.rounded()))% right now") : nil
         }
+        // "How hot and humid?" is two questions.
+        let heat: String? = !q.has(#"\b(hot|warm|heat|temp\w*|cold)\b"#) ? nil : isNow ? rightNow : hours.map(\.temperature).max().flatMap { high in
+            let feel = hours.map { $0.apparentTemperature ?? $0.temperature }.max() ?? high
+            return "It's \(v.temps(hours.map(\.temperature).min() ?? high, high)) \(q.period?.phrase ?? "")\(feel - high >= 1.5 ? ", and it feels like \(v.temp(feel))" : "")"
+        }
         let f = dew * 1.8 + 32
         let comfort = MenuSummary.comfort(dewPointC: dew).map { ", which feels \($0.lowercased())" } ?? ""
         // Damp is how close the air is to full. Muggy is how much water it holds.
         let relative = isNow ? now.humidity : damp.max() ?? 0
         let verdict: Verdict = q.has(#"\bdamp\w*\b"#) ? (relative >= 85 ? .yes : relative >= 70 ? .somewhat : .no) : f >= 65 ? .yes : f >= 60 ? .somewhat : .no
-        if isNow { return say(verdict, "The humidity is \(Int(now.humidity.rounded()))% and the dew point is \(v.temp(dew)) right now\(comfort)") }
+        if isNow { return say(verdict, heat, "The humidity is \(Int(now.humidity.rounded()))% and the dew point is \(v.temp(dew)) right now\(comfort)") }
         let low = Int((damp.min() ?? 0).rounded()), high = Int((damp.max() ?? 0).rounded())
         let range = damp.isEmpty ? nil : low == high ? "The humidity is about \(low)%" : "The humidity runs from \(low) to \(high)%"
-        return say(verdict, "The dew point \(dews.min().map { dew - $0 < 1 } ?? true ? "is about" : "peaks at") \(v.temp(dew)) \(q.period?.phrase ?? "")\(comfort)", range)
+        return say(verdict, heat, "The dew point \(dews.min().map { dew - $0 < 1 } ?? true ? "is about" : "peaks at") \(v.temp(dew)) \(q.period?.phrase ?? "")\(comfort)", range)
     }
 
     /// "When will this humidity let up?", "when does it get muggy?" A dew point under 60°F is comfortable, and one over 65°F is muggy.

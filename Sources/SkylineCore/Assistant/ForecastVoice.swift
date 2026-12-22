@@ -110,6 +110,8 @@ struct ForecastVoice: Sendable {
 
     /// "5 to 10 AM Friday", "11 AM to 3 PM Friday", "4 PM tomorrow to 2 PM Thursday".
     func range(_ from: Date, _ to: Date, naming: Bool = true) -> String {
+        // "8 PM to midnight tonight".
+        if hour(to) == 0, offset(to) == offset(from) + 1, naming { return "\(clock(from)) to midnight \(offset(from) == 0 && hour(from) >= 16 ? "tonight" : day(from))" }
         guard calendar.isDate(from, inSameDayAs: to) else { return "\(naming ? at(from) : clock(from)) to \(at(to))" }
         // "2 to 7 PM today", not "tonight", when it starts in the afternoon.
         let end = !naming ? clock(to) : offset(to) == 0 && hour(from) < 17 ? "\(clock(to)) \(day(to))" : at(to)

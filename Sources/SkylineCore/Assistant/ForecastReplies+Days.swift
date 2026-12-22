@@ -137,7 +137,8 @@ extension ForecastReplies {
         // "A good movie for tonight" isn't.
         let words = "nice|nicer|beautiful|pleasant|gorgeous|lovely|good|great|decent|perfect|bad|gross|ugly|gloomy|miserable|awful|terrible|crappy|nasty|dreary|lousy|mess|messy|washout|rough|brutal"
         guard q.has("\\b(\(words))( \\w+)? (day|days|night|weather|out|outside|outdoors|time|week|weekend|morning|afternoon|evening|one)\\b")
-                || q.has("\\b(is|be|are|it|looks?|looking|get|going|how) ((it|going|to|be|a|the|weather|really|very|so|pretty|that|any|gonna|\\w+day|today|tomorrow) )*(\(words))( $| (and|or|enough|today|tonight|tomorrow|this|on|for|in|at)\\b)") else { return nil }
+                || q.has("\\b(is|be|are|it|looks?|looking|get|going|how) ((it|going|to|be|a|the|weather|really|very|so|pretty|that|any|gonna|\\w+day|today|tomorrow) )*(\(words))( $| (and|or|enough|today|tonight|tomorrow|this|on|for|in|at|is it|right)\\b)")
+                || q.has("\\bany (good|nice) $|\\bsupposed to be (\(words))\\b") else { return nil }
         let p = q.period ?? AskQuestion.day(0, v)
         // "A good day to pour concrete" is about something the rules don't know.
         let isOpen = q.has(#"\b(day|time|night|week|morning|afternoon|evening|weekend) (to|for)\b"#)
@@ -178,7 +179,8 @@ extension ForecastReplies {
 
     private static let extremes: [(word: String, pattern: String)] = [
         ("calmest", "calmest|least wind(y|iest)?|lightest winds?"), ("driest", "driest|least (rain|rainy|wet)"), ("coolest", "coolest|least (hot|warm)"), ("warmest", "warmest|least cold"),
-        ("hottest", "hottest"), ("coldest", "coldest"), ("windiest", "windiest"), ("wettest", "wettest"), ("rainiest", "rainiest"), ("sunniest", "sunniest|least cloudy"), ("snowiest", "snowiest")
+        ("hottest", "hottest"), ("coldest", "coldest"), ("windiest", "windiest"), ("wettest", "wettest"), ("rainiest", "rainiest"), ("sunniest", "sunniest|least cloudy"), ("snowiest", "snowiest"),
+        ("least humid", "least (humid|muggy|sticky)"), ("most humid", "most (humid|muggy|sticky)|muggiest|stickiest")
     ]
 
     /// "The calmest day to clean the gutters": the day is picked by what it names, whatever the plan.
@@ -222,6 +224,12 @@ extension ForecastReplies {
         case "wettest", "rainiest":
             let day = top { ($0.precipitationSum ?? 0) + ($0.precipitationProbability ?? 0) / 100 }
             return say(nil, named(day), dayLine(AskQuestion.day(v.offset(day.date), v)))
+        case "least humid", "most humid":
+            func dew(_ day: DailyForecast) -> Double? { v.hours(day.date, day.date.addingTimeInterval(86_400)).compactMap(\.dewPoint).max() }
+            let known = days.compactMap { day in dew(day).map { (day: day, dew: $0) } }
+            guard let pick = word == "least humid" ? known.min(by: { $0.dew < $1.dew }) : known.max(by: { $0.dew < $1.dew }) else { return say(nil, "Humidity isn't in this forecast") }
+            let comfort = MenuSummary.comfort(dewPointC: pick.dew).map { ", which feels \($0.lowercased())" } ?? ""
+            return say(nil, "\(named(pick.day)), with a dew point \(word == "least humid" ? "no higher than" : "up to") \(v.temp(pick.dew))\(comfort)", rest(pick.day))
         case "snowiest":
             let day = top { $0.snowfallSum ?? 0 }
             return say(nil, spells(in: p).contains(where: \.isFrozen) ? named(day) : "There's no snow in the forecast \(p.isNamed ? p.phrase : horizon)", spells(in: p).first(where: \.isFrozen).map { tell($0) })
@@ -248,6 +256,15 @@ extension ForecastReplies {
         let a = q.days.first ?? 0
         func day(_ offset: Int) -> DailyForecast? { v.dailies(v.start(ofDay: offset), v.start(ofDay: offset + 1)).first }
         func name(_ offset: Int) -> String { v.day(v.start(ofDay: offset)) }
+        // "Which is colder, tonight or tomorrow night?" is about the lows.
+        if isWarmth, q.days.count >= 2, q.has(#"\b(tonight|nights?|overnight)\b"#), !q.has(#"\b(today|days?|afternoon|morning)\b"#) {
+            func low(_ offset: Int) -> Double? { v.hours(v.time(day: offset, hour: 18), v.time(day: offset + 1, hour: 9)).map(\.temperature).min() }
+            func night(_ offset: Int) -> String { offset == 0 ? "tonight" : "\(name(offset)) night" }
+            if let x = low(a), let y = low(q.days[1]) {
+                let gap = v.units.temperature(x).rounded() - v.units.temperature(y).rounded(), wantsWarm = q.has(#"\b(warmer|hotter|milder)\b"#)
+                return say(abs(gap) < 2 ? .no : (gap > 0) == wantsWarm ? .yes : .no, "\(night(a)) is \(abs(gap) < 2 ? "about the same as" : gap > 0 ? "warmer than" : "\(cooler(x)) than") \(night(q.days[1])), with a low of \(v.temp(x)) against \(v.temp(y))")
+            }
+        }
         if isWarmth || q.has(#"\b(warm|cold|hot|temperatures?)\b"#) {
             // "Warmer this weekend?" is against today.
             let isDays = q.period?.shape == .days && (q.days.isEmpty || q.days == [0])
@@ -276,7 +293,7 @@ extension ForecastReplies {
             let feels = story(outing()).hours.map { self.f($0.apparentTemperature ?? $0.temperature) }.max() ?? 60
             return say(feels <= 52 ? .yes : feels <= 62 ? .somewhat : .no, dayLine(span))
         }
-        guard q.has(#"\b(temp|temperatures?|degrees?|hot|hotter|hottest|heat|heating|cold\w*|warm\w*|cool|cooler|coolest|cooling|chill|chilly|freez\w*|froze\w*|frost\w*|frigid|highs?|lows?|feels? like|mild|milder|\d0'?s|(above|below)(?= (-?\d|zero|freezing))|thaw\w*|melt\w*|sweltering|scorching|toasty|nippy|balmy)\b"#) else { return nil }
+        guard q.has(#"\b(temp|temperatures?|degrees?|hot|hotter|hottest|heat|heating|cold\w*|warm\w*|cool|cooler|coolest|cooling|chill|chilly|freez\w*|froze\w*|frost\w*|frigid|highs?|lows?|feels? like|real ?feel|mild|milder|\d0'?s|(above|below)(?= (-?\d|zero|freezing))|(hit|reach|top|break|crack|touch)(s|es|ing|ting|ping)?(?= (\w+ )?\d{2,3}\b(?! (percent|people|mph|miles)))|thaw\w*|melt\w*|sweltering|scorching|toasty|nippy|balmy)\b"#) else { return nil }
         if let range = decade() ?? threshold() { return range }
         // "How long is this cold supposed to last?"
         if q.has(#"\b(how (long|much longer)|when|until when)\b.*\b(last\w*|end\w*|stop\w*|over|break\w*|let up|ease\w*|go away|leave|leaving|stick around|stay|continue|done|gone)\b"#) { return trend() }
@@ -294,6 +311,7 @@ extension ForecastReplies {
             let words = p.shape == .hour || v.temp(first.temperature) == v.temp(last.temperature) ? "About \(v.temp(first.temperature)) \(p.phrase)"
                 : "\(v.temp(first.temperature)) \(p.phrase.hasPrefix("from") ? "at the start and" : "now and") \(v.temp(last.temperature)) by \(v.at(last.time))"
             let feel = first.apparentTemperature.flatMap { abs($0 - first.temperature) >= 1.6 ? "It feels like \(v.temp($0))" : nil }
+            if p.shape == .hour, let feel, q.has(#"\b(feels? like|real ?feel)\b"#) { return say(judge(first.apparentTemperature ?? first.temperature, wantsLow, wantsHigh, isNight: false), "\(feel) \(p.phrase)", "The actual temperature is \(v.temp(first.temperature))") }
             return say(judge(first.apparentTemperature ?? first.temperature, wantsLow, wantsHigh, isNight: false), words, feel)
         }
         if q.has(#"\bheat index\b"#), let hottest = s.hours.max(by: { ($0.apparentTemperature ?? -99) < ($1.apparentTemperature ?? -99) }), let feel = hottest.apparentTemperature {
@@ -363,7 +381,8 @@ extension ForecastReplies {
     /// "Will it get above 60?", "when does it drop below freezing?"
     private func threshold() -> Reply? {
         let isFreeze = q.has(#"\b(freez\w*|froze\w*|frost\w*)\b"#) && !q.has(#"\bis it freezing\b"#)
-        let number = q.number(after: #"\b(?:above|over|below|under|reach|hit|past|to|break|top|than|into the)\b"#).map { v.units.temperature == .fahrenheit ? ($0 - 32) / 1.8 : $0 }
+        // "Drop to 20" is a temperature. "From 5 to 7" isn't.
+        let number = q.number(after: #"\b(?:above|over|below|under|reach(?:es|ing)?|hit(?:s|ting)?|past|(?:get|gets|getting|drop|drops|dropping|fall|falls|falling|go|goes|going|climb|climbs|climbing|rise|rises|warm|warms|cool|cools|heat|heats|up|down|close|near) (?:up |down |back |all the way )?to|break(?:s|ing)?|top(?:s|ping)?|crack(?:s|ing)?|touch(?:es|ing)?|than|into the)\b"#).map { v.units.temperature == .fahrenheit ? ($0 - 32) / 1.8 : $0 }
         guard isFreeze || number != nil else { return nil }
         // The air reaching freezing isn't yet "will the hot tub freeze?"
         let met: Verdict = q.has(#"\bwill (my|the|our|a) (?!temp|ground|road|weather)\w+( \w+)? freeze\b"#) ? .maybe : .yes
@@ -389,7 +408,9 @@ extension ForecastReplies {
         guard let first = hours.first(where: meets) else {
             if let cardHit { return say(met, "\(v.day(cardHit.date))'s \(isBelow ? "low is \(v.temp(cardHit.low))" : "high is \(v.temp(cardHit.high))")") }
             let best = "The \(isBelow ? "coldest" : "warmest") it gets is \(v.temp(extreme.temperature)), around \(v.at(extreme.time))"
-            let later = q.period == nil ? nil : v.hours(p.end, ahead.end).first(where: meets).map { "It first \(isBelow ? "drops to" : "reaches") \(name) around \(v.at($0.time))" }
+            // It never hits 100, but it feels like more.
+            let feel = !isBelow && f(limit) >= 80 ? hours.max { ($0.apparentTemperature ?? -99) < ($1.apparentTemperature ?? -99) }.flatMap { hour in hour.apparentTemperature.flatMap { $0 >= limit ? "It feels like \(v.temp($0)) around \(v.at(hour.time)), though" : nil } } : nil
+            let later = feel ?? (q.period == nil ? nil : v.hours(p.end, ahead.end).first(where: meets).map { "It first \(isBelow ? "drops to" : "reaches") \(name) around \(v.at($0.time))" })
             return say(.no, isFreeze && q.asksWhen ? "It doesn't, \(horizon)" : nil, best, later)
         }
         let verb = isBelow ? "drops to" : "reaches"
@@ -398,11 +419,12 @@ extension ForecastReplies {
             return say(.maybe, "It \(isBelow ? "bottoms out" : "peaks") right at \(name), around \(v.at(extreme.time))")
         }
         // Already there: say so, and how far it goes.
-        if first.time <= v.now.addingTimeInterval(1800) {
+        let current = v.report.current.temperature, isMetNow = isBelow ? current <= edge + 0.25 : current >= edge - 0.25
+        if p.start <= v.now, isMetNow, !hours.allSatisfy(meets) || first.time <= v.now.addingTimeInterval(1800) {
             return say(met, "It's already \(v.temp(v.report.current.temperature))", "The \(isBelow ? "low" : "high") is \(v.temp(extreme.temperature)), around \(v.at(extreme.time))")
         }
         // Below freezing from the start of the day asked about.
-        if first.time == hours.first?.time, hours.count > 2 {
+        if first.time == hours.first?.time, hours.count > 2, p.start > v.now || hours.allSatisfy(meets) {
             let all = hours.allSatisfy(meets)
             let high = hours.map(\.temperature).max() ?? 0, low = hours.map(\.temperature).min() ?? 0
             return say(met, all ? "It stays \(isBelow ? "below" : "above") \(name) \(p.phrase)" : nil, "The low is \(v.temp(low)) and the high is \(v.temp(high))")
@@ -424,6 +446,14 @@ extension ForecastReplies {
         func shown(_ day: DailyForecast) -> Int { Int(v.units.temperature(isLow ? day.low : day.high).rounded()) }
         func fits(_ day: DailyForecast) -> Bool { part.contains(shown(day) - base) }
         guard !days.isEmpty else { return nil }
+        // "Still in the 90s at 8 tonight?" is about 8, not the day's high or low.
+        let hours = p.isNight || p.shape == .day || p.shape == .days ? [] : v.hours(p.start, p.end)
+        if !hours.isEmpty {
+            let above = hours.map { Int(v.units.temperature($0.temperature).rounded()) - base }, count = above.filter(part.contains).count
+            let temps = hours.map(\.temperature), feel = hours.compactMap(\.apparentTemperature).max() ?? -99
+            return say(count == above.count ? .yes : count == 0 ? .no : .partly, "It's \(p.shape == .hour ? "about \(v.temp(temps[0]))" : v.temps(temps.min() ?? 0, temps.max() ?? 0)) \(p.phrase)",
+                       feel - (temps.max() ?? 0) >= 1.5 ? "It feels like \(v.temp(feel))" : nil)
+        }
         if p.isNight, let low = nightLow(p) { return say(v.hours(p.start, max(p.end, v.time(day: v.offset(p.end), hour: 9))).map { Int(v.units.temperature($0.temperature).rounded()) }.min().map { part.contains($0 - base) ? .yes : .no }, low) }
         let what = isLow ? "low" : "high", good = days.filter(fits)
         if q.asksWhen {

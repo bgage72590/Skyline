@@ -71,7 +71,10 @@ extension ForecastReplies {
         Activity(name: "a yard sale", pattern: #"\b(yard|garage|tag|estate|rummage) sale\b"#, ideal: 70, gust: 25, needsDaylight: true, usual: 8..<16, length: 4),
         Activity(name: "the market", pattern: #"\b(flea|farmers'?|christmas|holiday|outdoor) market\b"#, ideal: 65, gust: 30, usual: 9..<20, length: 2),
         Activity(name: "an outdoor party", pattern: #"\b(party|wedding|ceremony|reception|birthday|concert|parade|fireworks|festival|outdoor event)\b"#, floor: 45, ideal: 74, gust: 25, usual: 11..<22, length: 3, need: "that's cold for a party outside"),
-        Activity(name: "a walk", pattern: #"\b(walk\w*|stroll\w*)\b"#, ceiling: 95, ideal: 64, usual: 7..<21),
+        Activity(name: "caroling", pattern: #"\bcarol(s|ing|ers?)\b"#, ideal: 50, gust: 30, usual: 16..<21, length: 2),
+        Activity(name: "moving", pattern: #"\b(movers|u-?haul|moving (day|truck|van|apartments?|house|boxes|furniture)|(i am|we are) moving)\b"#, ceiling: 92, ideal: 62, gust: 35, usual: 8..<19, length: 4),
+        Activity(name: "taking photos", pattern: #"\b(photo ?shoot|(engagement|family|holiday|outdoor|senior) (photos|pictures|portraits)|tak(e|ing) (\w+ )?(photos|pictures))\b"#, ideal: 65, gust: 22, needsDaylight: true, usual: 8..<20, length: 2),
+        Activity(name: "a walk", pattern: #"\b(walk(s|ed|ing)?|stroll\w*)\b"#, ceiling: 95, ideal: 64, usual: 7..<21),
         Activity(name: "being outside", pattern: #"\b(outside|outdoors|outdoor|playground|the park|play (out|in the|at the)|(kids?|children|toddler|son|daughter|grandkids) (\w+ ){0,4}play|recess|gone all day|stroller|(take|bring) (the |my |our )?(baby|newborn|infant|toddler|(grand)?kids?|(grand)?children) (out|outside|for))\b"#, ceiling: 97, ideal: 68)
     ]
 
@@ -144,8 +147,12 @@ extension ForecastReplies {
         // "The calmest day to clean the gutters" names its own measure, and "is it light enough to run at 6?" asks about the light.
         guard !leadsWithWeather, !asksForExtreme, !asksAboutLight else { return nil }
         // "Should I buy a bike?" and "how much are tickets?" aren't about going.
-        guard !q.has(#"\b(buy\w*|sell\w*|fix\w*|repair\w*|assemble|price\w*|cheap\w*|cost|tickets?|recipes?|on tv|watch the (game|match|race))\b"#) || q.has(#"\b(outside|outdoors)\b"#) else { return nil }
-        guard let a = Self.activities.first(where: { q.has($0.pattern) }) else { return nil }
+        guard !q.has(#"\b(buy\w*|sell\w*|fix\w*|repair\w*|assemble|price\w*|cheap\w*|cost|tickets?|recipes?|on tv|watch the (game|match|race))\b"#) || q.has(#"\b(outside|outdoors|sleds?)\b"#) else { return nil }
+        guard var a = Self.activities.first(where: { q.has($0.pattern) }) else { return nil }
+        // A day's work outside takes more than one good hour, and hard work heats people up.
+        if a.name == "being outside", q.has(#"\bwork\w*\b"#) { a.length = 6; a.ceiling = 92 }
+        // People ride home after dark. They need lights, not a no.
+        if a.name == "a bike ride", let shape = q.period?.shape, shape != .day, shape != .days { a.needsDaylight = false }
         // "Will the snowman last?" is about the thaw.
         if a.name == "sledding", q.has(#"\b(last|survive|melt\w*|make it|still be)\b"#) { return nil }
         if q.has(Self.clothes) { return nil }
@@ -170,7 +177,7 @@ extension ForecastReplies {
 
     /// "Can I bike to work tomorrow?" is two rides.
     private func commute(_ a: Activity) -> Reply? {
-        guard ["a bike ride", "a motorcycle ride", "a walk", "a run"].contains(a.name), q.has(#"\b(to|from|into) (work|the office|school|campus|class)\b|\bcommut\w*\b"#),
+        guard ["a bike ride", "a motorcycle ride", "a walk", "a run"].contains(a.name), q.has(#"\b(to|from|into) (work|the office|school|campus|class)\b|\bcommut\w*\b|\b(each way|both ways|there and back)\b"#),
               !q.asksWhen, !q.asksWhichDay, q.days.count < 2 else { return nil }
         let p = scope(a)
         guard p.shape == .day else { return nil }
@@ -187,6 +194,12 @@ extension ForecastReplies {
         let there = leg(7, 9), back = leg(16, 18)
         guard !there.isEmpty, !back.isEmpty else { return nil }
         let isBad = (bad(there), bad(back))
+        // "Do I need to pack a change of clothes?" is about arriving soaked or sweaty.
+        if q.has(#"\b(change of clothes|(extra|spare|dry) (clothes|shirt|socks|shoes|pair))\b"#) {
+            let hottest = (there + back).map(feels).max() ?? 0, isWet = (there + back).contains(where: ForecastVoice.isWet)
+            let wet = isWet ? spells(in: p).first.map { v.says(shown($0, p), chance: $0.chance) } : nil
+            return say(isWet || f(hottest) >= 82 ? .yes : .no, f(hottest) >= 82 ? "It feels like up to \(v.temp(hottest)) on the way" : nil, wet, isWet || f(hottest) >= 82 ? nil : "Both ways look fine: \(conditions(there + back))")
+        }
         return suits(isBad == (false, false) ? .yes : isBad == (true, true) ? .no : .partly, told(there, "ride in".replacingOccurrences(of: "ride", with: a.name == "a walk" ? "walk" : a.name == "a run" ? "run" : "ride")),
                      told(back, a.name == "a walk" ? "walk home" : a.name == "a run" ? "run home" : "ride home"), alertNote(after: there[0].time))
     }
@@ -195,14 +208,17 @@ extension ForecastReplies {
     func decide(_ a: Activity) -> Reply {
         // Nobody holds a winter wedding in the yard.
         if a.name == "an outdoor party", !q.has(#"\b(outside|outdoors?|backyard|yard|tent|patio|deck|park|parade|fireworks|festival)\b"#), (story(scope(a)).high ?? 20) * 1.8 + 32 < a.floor { return getThere() }
-        if let wait = waiting(a) { return wait }
+        if let wait = waiting(a) ?? isWorthIt(a) { return wait }
         let reply = plan(a)
         // Whether it's called off isn't Skyline's to say, only whether the weather gives a reason to.
-        if q.isYesNo, q.has(#"\b(cancel\w*|postponed|rained out|rain out|called off|delayed)\b"#), !q.has(#"\b(should|do|need|have)\b.*\b(cancel|postpone|call off)\b"#), let isGood = reply.yes {
-            let rest = reply.text.replacingOccurrences(of: #"^(Yes|No|A little|Probably not|Not really)\. "#, with: "", options: .regularExpression)
+        if q.isYesNo, q.has(#"\b(cancel\w*|postponed|rained out|rain out|called off|(get|gets|getting|be|being) called(?! (in|up|back|by|at))|delayed)\b"#), !q.has(#"\b(should|do|need|have)\b.*\b(cancel|postpone|call off)\b"#), let isGood = reply.yes {
+            let rest = reply.text.replacingOccurrences(of: Self.verdictWord, with: "", options: .regularExpression)
             return Reply(text: "\(isGood ? "Probably not" : "It could be"). \(rest)", yes: isGood ? false : nil)
         }
-        if q.has(AskQuestion.inOrOut) { return Reply(text: reply.text.replacingOccurrences(of: #"^Yes\."#, with: "Outside.", options: .regularExpression).replacingOccurrences(of: #"^No\."#, with: "Inside.", options: .regularExpression)) }
+        if q.has(AskQuestion.inOrOut) {
+            let rest = reply.text.replacingOccurrences(of: Self.verdictWord, with: "", options: .regularExpression)
+            return Reply(text: (reply.yes == true ? "Outside. " : reply.yes == false ? "Inside. " : "") + rest)
+        }
         guard q.isYesNo, q.days.count < 2 else { return reply }
         if q.isChoice { return chosen(reply, a) }
         // "Should we postpone the game?" and "is it a bad day to paint?" are the opposite question.
@@ -215,15 +231,50 @@ extension ForecastReplies {
         return choose(a, [0, day])
     }
 
+    /// "Is there any point washing the car?" Not when it's about to rain on it.
+    private func isWorthIt(_ a: Activity) -> Reply? {
+        guard a.dryAfter > 0, q.isYesNo, q.has(#"\b(point|worth|waste|bother\w*|pointless|sense)\b"#) else { return nil }
+        let p = scope(a), wet = v.spells(p.start, p.end.addingTimeInterval(36 * 3600)).first { $0.chance >= 50 }
+        guard let all = wet.map(whole), all.start.timeIntervalSince(max(p.start, v.now)) < 60 * 3600 else { return nil }
+        return say(q.has(#"\b(waste|pointless)\b"#) ? .yes : .notReally, v.says(all), next(a, after: max(p.end, all.end)))
+    }
+
+    /// "What time should the crew knock off before the heat gets dangerous?", "how early do I start to beat the heat?"
+    /// The weather service asks for extreme caution from a heat index of 90°F and calls 103°F dangerous.
+    func beforeHeat() -> Reply? {
+        guard q.has(#"\bbefore (it|the (heat|day|sun|weather|temp\w*)) (\w+ ){0,3}(hot|hotter|heat|warm|dangerous|disgusting|gross|unbearable|brutal|miserable|nasty|humid|muggy|bad|oppressive|sweltering|awful|terrible|hits|up)\b|\b(beat|before) the heat\b"#) else { return nil }
+        // By the afternoon, the next cool stretch is tomorrow's.
+        let day = q.period.map { v.offset($0.start) } ?? (v.hour(v.now) >= 12 ? 1 : 0)
+        let hours = v.hours(v.time(day: day, hour: 5), v.time(day: day, hour: 22))
+        guard let hottest = hours.max(by: { feels($0) < feels($1) }) else { return nil }
+        guard let hot = hours.first(where: { f(feels($0)) >= 90 }) else {
+            return say(nil, "It doesn't get that hot \(day == 0 ? "today" : v.day(v.start(ofDay: day)))", "It feels like \(v.temp(feels(hottest))) at its hottest, around \(v.at(hottest.time))")
+        }
+        let line = v.temp((90 - 32) / 1.8)
+        let isDangerous = f(feels(hottest)) >= 103
+        let peak = "It peaks at \(v.temp(feels(hottest))) around \(v.at(hottest.time))\(isDangerous ? ", which is dangerous" : "")"
+        guard q.has(#"\b(start|how early|leave|head out|go|get up|wake up|begin|run|walk|hike|bike|miles)\b"#), !q.has(#"\b(knock off|finish|stop|quit|done|wrap up|end)\b"#) else {
+            // Asked about danger, and there is some: when that starts, and when to start being careful.
+            if q.has(#"\b(dangerous|unsafe|deadly)\b"#), let danger = hours.first(where: { f(feels($0)) >= 103 }), danger.time > hot.time {
+                return say(nil, "By \(v.at(danger.time)), when it feels like \(v.temp((103 - 32) / 1.8)) or more", "It already feels like \(line) from \(v.clock(hot.time)), so plan on water and shade breaks well before that", alertNote(after: danger.time))
+            }
+            return say(nil, "By \(v.at(hot.time)), when it starts to feel like \(line)", peak, alertNote(after: hot.time))
+        }
+        // A runner covers about six miles in an hour, and a walk or a ride is usually about as long.
+        let miles = q.text.range(of: #"\b\d+(?= ?(miles?|mi)\b)"#, options: .regularExpression).flatMap { Double(q.text[$0]) } ?? 5
+        let start = hot.time.addingTimeInterval(-max(1, (miles / 6).rounded(.up)) * 3600)
+        let cool = hours.first { $0.time >= start }.map { "It feels like \(v.temp(feels($0))) then" }
+        let rise = v.dailies(v.start(ofDay: day), v.start(ofDay: day + 1)).first?.sunrise
+        return say(nil, "Start by \(v.at(start)), because it feels like \(line) from \(v.clock(hot.time)) on", cool, peak, rise.map { "Sunrise is \(ForecastClock.time($0, v.timeZone))" })
+    }
+
     /// "Is it safe to run at 5, or will it be too hot?" and "should we grill or order in?" take more than a yes or a no.
     private func chosen(_ reply: Reply, _ a: Activity) -> Reply {
-        guard let hit = reply.text.range(of: #"^(Yes|No|Probably not|Not really|Possibly|Partly|A little)\. "#, options: .regularExpression) else { return reply }
-        let rest = String(reply.text[hit.upperBound...])
-        guard reply.yes == false else { return Reply(text: rest) }
+        guard reply.yes == false else { return reply }
         let isWaiting = q.has(#"\bor (will|would|is|are|does|do|should i (wait|hold)|wait|later|too|still|hold off)\b"#)
         let what = a.name.replacingOccurrences(of: #"^an? "#, with: "the ", options: .regularExpression)
         let canSkip = what.hasPrefix("the ") || ["golf", "grilling", "mowing", "swimming", "camping", "skiing", "skating", "eating outside"].contains(what)
-        return Reply(text: "\(isWaiting || !canSkip ? "Better to wait" : "Skip \(what)"). \(rest)")
+        return Reply(text: "\(isWaiting || !canSkip ? "Better to wait" : "Skip \(what)"). \(reply.text)")
     }
 
     /// "Is it too windy for a drone?", "will it be too hot for the dog?"
@@ -250,7 +301,9 @@ extension ForecastReplies {
         case .hot: hours.max { feels($0) < feels($1) }.map { "It feels like \(v.temp(feels($0))) around \(v.at($0.time))" }
         default: spells(in: p).first.map { v.says(shown($0, p), chance: $0.chance) } ?? looks("dry", p)
         }
-        guard !bad.isEmpty else { return say(.no, fact) }
+        // A five-month-old feels 42°F more than whoever is pushing the stroller.
+        let care = q.isTender && reason == .cold && f(hours.map(feels).min() ?? 20) < 50 ? "Dress them warmly" : nil
+        guard !bad.isEmpty else { return say(.no, fact, care) }
         let good = windows(a, hours).map { best(a, $0) }.max { $0.count < $1.count }
         return say(bad.count * 2 >= hours.count || good == nil ? .yes : .partly, fact, good.map { "\(span($0)) is better: \(conditions($0))" } ?? next(a, after: p.end), reason == .hot ? alertNote(after: p.start) : nil)
     }
@@ -270,8 +323,8 @@ extension ForecastReplies {
         let weather = #"\b(rain\w*|snow(ing|s|y)?|storm\w*|thunder\w*|showers?|hail|sleet)\b"#
         guard let first = q.text.range(of: weather, options: .regularExpression) else { return false }
         if q.has(#"\b(delay\w*|affect\w*|ruin\w*|mess|impact\w*|cancel\w*|slow|snow day|get in the way|problem)\b"#) { return false }
-        let plan = #"\b(should|can|could|may|driv\w*|flight|fly\w*|commute|travel\w*|walk\w*|run|party|game|picnic|golf|bike|hike|school|work|roads?|airport|trip)\b"#
-        return q.text.range(of: plan, options: .regularExpression).map { first.lowerBound < $0.lowerBound } ?? true
+        let plans = [#"\b(should|can|could|may|driv\w*|flight|fly\w*|commute|travel\w*|walk\w*|run|party|game|picnic|golf|bike|hike|school|work|roads?|airport|trip)\b"#] + Self.activities.map(\.pattern)
+        return plans.compactMap { q.text.range(of: $0, options: .regularExpression)?.lowerBound }.min().map { first.lowerBound < $0 } ?? true
     }
 
     private func plan(_ a: Activity) -> Reply {
@@ -315,7 +368,7 @@ extension ForecastReplies {
         let isBitter = a.floor < 0 && !a.wantsSnow && f((p.isNight ? feel.min() : feel.max()) ?? 10) < 22
         if isBitter { return say(.maybe, "\(isAll ? p.title : span(pick)) is \(conditions(pick))", caution(a, pick), isAll ? nil : around(a, pick, p)) }
         let water = q.has(#"\bsafe\b"#) && ["swimming", "the beach", "being on the water"].contains(a.name) && !q.has(#"\bpool\b"#) ? "Currents and water quality aren't in this forecast, so check locally" : nil
-        return say(.yes, lead, caution(a, pick), isAll && a.dryAfter == 0 ? nil : around(a, pick, p), again, airNote(a, pick), alertNote(after: pick[0].time), snowNote(a), water)
+        return say(.yes, lead, caution(a, pick), lights(a, pick), isAll && a.dryAfter == 0 ? nil : around(a, pick, p), again, airNote(a, pick), alertNote(after: pick[0].time), snowNote(a), water)
     }
 
     /// "9 AM to 3 PM today", or "now until 3 PM today".
@@ -338,9 +391,16 @@ extension ForecastReplies {
     private func caution(_ a: Activity, _ hours: [HourlyForecast]) -> String? {
         let feels = hours.map { $0.apparentTemperature ?? $0.temperature }
         guard let low = feels.min(), let high = feels.max() else { return nil }
+        if q.isTender, f(low) >= 32, f(low) < 50 { return "It feels like \(v.temp(low)), so \(q.has(#"\b(raynaud\w*|circulation|fingers|hands)\b"#) ? "wear warm gloves" : "dress warmly") and keep it short" }
         if f(high) < 40, a.name != "skiing" { return "It feels like \(v.temp(low))\(f(low) < 32 ? ", so bundle up" : ", so dress warmly")" }
         guard f(high) >= 90, let hottest = hours.max(by: { self.feels($0) < self.feels($1) }) else { return nil }
         return hottest.isDay && v.hour(hottest.time) < 18 ? "It feels like \(v.temp(high)), so take water and find shade" : "It still feels like \(v.temp(high)) around \(v.at(hottest.time))"
+    }
+
+    /// A ride after dark.
+    private func lights(_ a: Activity, _ hours: [HourlyForecast]) -> String? {
+        guard a.name == "a bike ride", let dark = hours.first(where: { !$0.isDay }), let last = hours.last, !last.isDay else { return nil }
+        return dark.time == hours.first?.time ? "It's dark then, so use lights" : "It's dark from about \(v.clock(dark.time)), so use lights"
     }
 
     /// Air bad enough to matter to someone breathing hard.
@@ -383,6 +443,8 @@ extension ForecastReplies {
         let wet = spells(in: p).max { $0.chance < $1.chance }
         let isStormy = wet.map { $0.isLikely && ($0.kind == .storms || $0.kind == .ice) } ?? false
         if count(.wet) > 0, main == .wet || isStormy, let wet { return isStormy ? tell(wet, p) : v.says(shown(wet, p), chance: wet.chance) }
+        // Wind and rain are both reasons.
+        if main == .wind, count(.wet) > 0, let wet, let wind = v.wind(p.start, p.end) { return "\(v.says(shown(wet, p), chance: wet.chance)), and gusts reach \(v.speed(wind.gust))" }
         if main == .cold, count(.cold) > 0 { return "It only reaches \(v.temp(light.map(\.temperature).max() ?? 0)) \(p.phrase)" + (a.need.isEmpty ? "" : ", and \(a.need)") }
         if main == .wind, count(.wind) > 0, let wind = v.wind(p.start, p.end) { return "Gusts reach \(v.speed(wind.gust))\(wind.gustAt.map { " around \(v.at($0))" } ?? "")" }
         if main == .cloudy, count(.cloudy) > 0 { return "It's \(v.sky(light)) \(p.phrase)" }
@@ -488,7 +550,8 @@ extension ForecastReplies {
         }
         let others = ranked.dropFirst().filter { $0.cost < top.cost + 8 }.prefix(2).sorted { $0.day.date < $1.day.date }.map { v.day($0.day.date) }
         let name = v.day(top.day.date)
-        return say(ranked.count * 2 >= days.count ? .yes : .somewhat,
+        // One good day is a yes to "any day?", and a partly to "is this week good?"
+        return say(ranked.count * 2 >= days.count || q.has(#"\b(any|a) (\w+ )?(days?|chance|time)\b"#) ? .yes : .partly,
                    ranked.count == 1 && days.count > 1 ? "\(name) is the only good day\(a.forIt): \(top.run.isEmpty ? conditions(top.day) : conditions(top.run))"
                        : "\(name) looks like the best day\(a.forIt): \(top.run.isEmpty ? conditions(top.day) : conditions(top.run))",
                    caution(a, top.run), others.isEmpty ? nil : "\(Self.list(others)) would also work",
@@ -548,7 +611,7 @@ extension ForecastReplies {
     }
 
     private static let garments = [
-        Garment(pattern: #"\b(heavy|hevy|winter|warm|big|thick) (coat|jacket)\b|\bparka\b"#, name: "a heavy coat", limit: 32, enough: 10),
+        Garment(pattern: #"\b(heavy|hevy|winter|warm|big|thick|puffy|down|wool) (coat|jacket)\b|\b(parka|puffer|puffy|overcoat|peacoat)\b"#, name: "a heavy coat", limit: 32, enough: 10),
         Garment(pattern: #"\b(gloves?|mittens?)\b"#, name: "gloves", limit: 40, isPlural: true),
         Garment(pattern: #"\b(hat|beanie|scarf)\b"#, name: "a hat", limit: 40),
         Garment(pattern: #"\b(boots?)\b"#, name: "boots", limit: 20, isPlural: true),
@@ -587,12 +650,24 @@ extension ForecastReplies {
         return say(nil, outfit(low, high), feelsLine(hours, p), wet.map { v.says(shown($0, p), chance: $0.chance) }, extra, isBlowing && wet.map { !$0.isFrozen } != true ? "Gusts reach \(v.speed(gust))" : nil)
     }
 
+    /// "Am I going to regret wearing heels?", "are suede shoes ok Thursday?"
+    func shoes() -> Reply? {
+        guard q.has(#"\b(heels|stilettos|suede|loafers|flats|sneakers|uggs|(dress|nice|good|new|white|leather|canvas) shoes)\b"#), !q.has(#"\b(buy|clean\w*|wash\w*|size)\b"#) else { return nil }
+        let p = outing()
+        if let wet = spells(in: p).first(where: \.isLikely) ?? spells(in: p).first {
+            let act = wet.isFrozen ? "Wear boots and carry them" : "Carry them, and wear something that can get wet"
+            return suits(wet.isLikely ? .no : .maybe, v.says(shown(wet, p), chance: wet.chance), wet.isLikely ? act : nil)
+        }
+        if let ice = slick(in: p) { return suits(.no, ice, "Wear something with grip") }
+        return suits(.yes, looks("dry", p), feelsLine(v.hours(p.start, p.end), p))
+    }
+
     /// "Heavy coat or light jacket?", "shorts or pants?": whichever suits the feels-like temperature (°F) better.
     private func whichToWear() -> Reply? {
         guard q.has(#"\bor\b"#) else { return nil }
         // Each with the middle of the range it suits. The first pattern that matches names the thing.
         let things: [(pattern: String, name: String, suits: Double)] = [
-            (#"\b(heavy|winter|warm|big|thick|puffy) (coat|jacket)\b|\bparka\b"#, "the heavy coat", 33), (#"\b(light|spring|rain|jean|denim|leather|fall) (coat|jacket)\b"#, "the light jacket", 58),
+            (#"\b(puffer|puffy)( (coat|jacket))?\b"#, "the puffer", 33), (#"\b(heavy|winter|warm|big|thick|down|wool) (coat|jacket)\b|\b(parka|overcoat|peacoat)\b"#, "the heavy coat", 33), (#"\b(light|spring|rain|jean|denim|leather|fall) (coat|jacket)\b"#, "the light jacket", 58),
             (#"\bcoat\b"#, "a coat", 37), (#"\bjacket\b"#, "a jacket", 52), (#"\b(hoodie|sweatshirt)\b"#, "the \(q.has(#"\bhoodie\b"#) ? "hoodie" : "sweatshirt")", 60), (#"\b(sweater|fleece|cardigan)\b"#, "a sweater", 60),
             (#"\b(pants|jeans|leggings|trousers)\b"#, "\(q.has(#"\bjeans\b"#) ? "jeans" : "pants")", 60), (#"\bshorts\b"#, "shorts", 82), (#"\b(t-?shirt|tee|tank top|short sleeves)\b"#, "short sleeves", 80), (#"\blong sleeves\b"#, "long sleeves", 62)
         ]
@@ -690,7 +765,7 @@ extension ForecastReplies {
     // MARK: Getting around
 
     func travel() -> Reply? {
-        let isFlight = q.has(#"\b(flights?|fly|flying|plane|airline|airport)\b"#) && !AskQuestion.matches(#"\b(santa|reindeer)\b"#, q.original.lowercased())
+        let isFlight = q.has(#"\b(flights?|fly|flying|plane|airline|airport|laguardia|lga|jfk|newark|ewr|layover|landing|circling|turbulen\w*|takeoff|taking off)\b"#) && !AskQuestion.matches(#"\b(santa|reindeer)\b"#, q.original.lowercased())
         let isService = q.has(#"\b(ferry|ferries|trains?|bus|buses|subways?|amtrak|metro[- ]north|lirr|shuttles?)\b"#) && !q.has(#"\btrain (for|my|the|a)\b|\b(bus|train) (stop|station)\b|\bat the (bus|train)\b"#)
         let isStay = q.has(#"\b(work from home|wfh|stay (home|in)(?! (bed|touch))|(go|going) (in ?to|to) (the office|work))\b"#)
         // "Should I leave work early Thursday?"
@@ -734,7 +809,9 @@ extension ForecastReplies {
         let isTrouble = q.asksTrouble || isEarly || (isStay && q.has(#"\b(home|stay in|wfh)\b"#))
         guard let trouble else {
             // "Will traffic be heavy?" leans neither way, so it gets the facts alone.
-            return say(q.isChoice ? nil : isTrouble ? .no : isSafe ? .yes : nil, "\(isEarly ? "The weather shouldn't slow you down" : "The weather shouldn't be a problem"): \(calm(p))", alertNote(after: p.start))
+            // A heat advisory is no reason to stay off the road.
+            let alert = alertNote(after: p.start).flatMap { $0.contains("Heat") || $0.contains("Air Quality") ? nil : $0 }
+            return say(q.isChoice ? nil : isTrouble ? .no : isSafe ? .yes : nil, "\(isEarly ? "The weather shouldn't slow you down" : "The weather shouldn't be a problem"): \(calm(p))", alert)
         }
         let clear = trouble.clears.map { "It's easier after \(v.at($0))" }
         if isStay {
