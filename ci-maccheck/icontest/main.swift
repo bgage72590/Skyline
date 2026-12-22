@@ -125,8 +125,10 @@ final class Panel: NSPanel { override var canBecomeKey: Bool { true } }
         if ownEnds > 0 { ownEnds -= 1; session = false } else { perform("ended") }
     }
 }
-let app = NSApplication.shared
-app.setActivationPolicy(.regular)
-let c = Controller()
-app.delegate = c
-app.run()
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.regular)
+    let c = Controller()
+    app.delegate = c
+    withExtendedLifetime(c) { app.run() }
+}

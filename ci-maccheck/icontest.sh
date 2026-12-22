@@ -6,7 +6,7 @@ set -u
 swiftc -O "$HERE/mactool.swift" -o "$TOOL" 2>&1 | grep error: ; sw_vers | tr '\n' ' '; echo
 caffeinate -dimsu &
 mkdir -p it && cd it
-swiftc -O ../ci/ci-maccheck/icontest/main.swift -o icontest-27 2>&1 | grep error: ; ls -la icontest-27 | awk '{print $5}'
+swiftc -swift-version 5 -O ../ci/ci-maccheck/icontest/main.swift -o icontest-27 > swiftc.log 2>&1 || { grep -A3 error: swiftc.log | head -60; echo "ICONTEST did not build"; exit 1; }
 xcrun vtool -set-build-version macos 26.0 26.5 -replace -output icontest-26 icontest-27 2>&1 | tail -1
 for sdk in 26 27; do
   a=IconTest$sdk.app; mkdir -p $a/Contents/MacOS; cp icontest-$sdk $a/Contents/MacOS/icontest
