@@ -54,6 +54,9 @@ struct AskQuestion: Sendable {
     let original: String
     /// The same words, spelled out: "rain sat 5ish" is "rain saturday around 5". Punctuation and capitals stay.
     let typed: String
+    /// The whole message in the person's own words: plain and lowercase, with nothing else rewritten. The danger check
+    /// reads this one, so "run the car in the garage" still says car, and a story before the question still counts.
+    let raw: String
     /// Lowercase, contractions opened up, named times replaced, one space on each side.
     private(set) var text: String
     /// The whole message in plain words, when this is only the part of it that asks something.
@@ -71,6 +74,7 @@ struct AskQuestion: Sendable {
         original = question
         typed = Self.withoutHistory(QuestionWords.respell(question))
         voice = ForecastVoice(snapshot)
+        raw = Self.raw(question)
         let plain = Self.plain(typed)
         reading = QuestionTime.read(plain, now: voice.now, timeZone: voice.timeZone, lastDay: voice.lastDay)
         if let day = reading.dayOffset, day > 0, let holiday = reading.holiday { voice.names[day] = holiday }
@@ -85,6 +89,12 @@ struct AskQuestion: Sendable {
             || (Self.isFragment(text) && QuestionSketchParser.sketch(typed, now: voice.now, timeZone: voice.timeZone).form == .yesNo)
     }
 
+    /// "Drive home" was read as 5 PM, and nobody said so.
+    var isAssumedHour: Bool {
+        Self.matches(#"\b(?:driv\w*|way|head\w*|get|getting|go|going|commute|ride|bike|walk\w*) (?:\w+ )?home\b"#, raw) && has(#"\bcommute at 5 pm\b"#)
+            && !Self.matches(#"\b(?:at|by|around|after|before) \d|\b(?:tomorrow|\w+day|rush hour|evening commute)\b"#, raw)
+    }
+
     var asksWhen: Bool { has(#"\bwhen\b|\b(what|which) (time|hours?)\b|\bhow (soon|early)\b|\bhow (long|much time)\b.*\b(until|till|before)\b|\b(best|good|next) time\b"#) }
     var asksWhichDay: Bool { has(#"\b(what|which)( is| are| would be)?( a| the)?( \w+)? days?\b|\b(best|worst|nicest|better) (\w+ )?days?\b"#) }
 
@@ -96,6 +106,12 @@ struct AskQuestion: Sendable {
 
     static func matches(_ pattern: String, _ text: String) -> Bool {
         text.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    /// Long enough for any story. Past that, only patterns get slower.
+    private static func raw(_ question: String) -> String {
+        let text = QuestionWords.respell(String(question.prefix(1500))).lowercased().replacingOccurrences(of: #"[?!,;:"()*…–—]|\.(?!\d)|(?<=\w)-(?=\w)"#, with: " ", options: .regularExpression)
+        return " " + text.split(separator: " ").joined(separator: " ") + " "
     }
 
     /// Lowercase, without sentence punctuation or idioms that only sound like weather. "3:30", "12/24" and "40%" stay.
@@ -112,7 +128,8 @@ struct AskQuestion: Sendable {
     /// and nobody asking about ice cream wants to hear about icy roads.
     private static let idioms: [(String, String)] = [
         (#"\b(best|good|better|perfect|ideal) window (to|for)\b"#, "$1 time $2"),
-        (#"\brun(ning)? (the |a |my |our |some )?(dishwasher|washer|washing machine|dryer|load|vacuum|meeting|program|update|backup|report|numbers|script|app|business|bath|car|engine|truck|mower)\b"#, "use the $3"),
+        (#"\brun(ning)? (the |a |an |my |our |some )?(dishwasher|washer|washing machine|dryer|load|vacuum|meeting|program|update|backup|report|numbers|script|app|business|bath|car|engine|truck|mower)\b"#, "use the $3"),
+        (#"\brun(ning)? (?:the |a |an |my |our |some |his |her )?(?:\w+ ){0,2}(heaters?|generators?|fans?|ac|a/c|air conditioner|humidifier|dehumidifier|furnace|sprinklers?|hose|pump|stove|oven|faucets?|taps?|water|cords?)\b"#, "use the $2"),
         (#"\brun (out )?(to|by|over to|into) (?!(the )?(park|beach|river|lake|trail|track)\b)"#, "go to "),
         (#"\b(ferry|ferries|trains?|bus|buses|subways?|shuttles?|flights?|planes?|races?|shows?) (still |be |going to be |going to )*run(ning)?\b"#, "$1 operate"),
         (#"\b(ice cream|iced (coffee|tea|latte)|ice (cubes?|maker|pack|bucket|chest)|(buy|bring|pick up|bags? of) (some |more )?ice|cold (brew|cuts?|medicine|sores?|pizza|beer|drinks?)|hot (dogs?|sauce|wings|pot|cakes?)|snow (peas?|crabs?|cones?)|frozen (pizza|foods?|dinners?|meals?|yogurt|peas|vegetables|fruit|turkey|chicken|meat|fish|drinks?|custard)|frosting|frosted (cookies|cakes?|cupcakes?|flakes|donuts?))\b"#, "food"),
@@ -499,7 +516,7 @@ struct AskQuestion: Sendable {
     private static func clockPeriod(_ text: String, _ day: Int?, _ v: ForecastVoice) -> AskPeriod? {
         let isLate = matches(#"\b(tonight|evening|night|afternoon|dinner)\b"#, text)
         // "My train to work is at 7."
-        let isEarly = matches(#"\bmorning\b"#, text) || (!isLate && matches(#"\b(to (work|school|class|the office|the gym|mass|church)|school bus|bus stop|breakfast|wake up|alarm|sunrise)\b"#, text) && !matches(#"\b(after|from|home|leaving|leave)\b"#, text))
+        let isEarly = matches(#"\bmorning\b"#, text) || (!isLate && matches(#"\b(((go|goes|going|get|gets|getting|drive|driving|drives|walk\w*|bike|biking|ride|riding|run|running|head\w*|leav\w*|commut\w*|train|bus|subway|way|trip|off|back|be|take|taking|kids) (\w+ )?to (work|school|class|the office|the gym|mass|church))|school bus|bus stop|breakfast|wake up|alarm|sunrise)\b"#, text) && !matches(#"\b(after|from|home|leaving|leave)\b"#, text))
         let isNight = matches(#"\b(tonight|night|midnight)\b"#, text)
         // "The crew starts at 7 tomorrow", "I leave at 6:15 tomorrow". But a game or a party starts at 7 in the evening.
         let startsDay = matches(#"\b(crews?|shift|job ?site|starts? work|class|school|leav(e|ing)|head(ing)? out|hit(ting)? the road|get(ting)? up|set(ting)? off|race|marathon|half|5k|10k|tee (time|off)|pour|concrete|contractors?|deliver(y|ies)|movers)\b"#, text)

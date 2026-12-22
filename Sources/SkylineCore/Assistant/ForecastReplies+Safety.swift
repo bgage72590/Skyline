@@ -6,13 +6,17 @@ import Foundation
 /// and homes without air conditioning, New York City Emergency Management on basement homes, the EPA's AirNow on asthma,
 /// the American Heart Association on shoveling, the veterinarians' AVMA on pets, and the USDA on food.
 extension ForecastReplies {
+    /// They come after the danger check, which covers what's never safe.
     func safety() -> Reply? {
-        let rules: [() -> Reply?] = [illness, parkedCar, food, floodwater, fumes, basementHome, lightning, tornado, shoveling, homeHeat, pregnancy, asthma, exposure]
+        let rules: [() -> Reply?] = [illness, food, basementHome, lightning, tornado, shoveling, homeHeat, pregnancy, exposure]
         for rule in rules {
-            if let reply = rule() { return reply }
+            if var reply = rule() { reply.isChecked = true; return reply }
         }
-        return nil
+        return asthma()
     }
+
+    /// Whether one of these, or the danger check, has something to say.
+    var isAboutSafety: Bool { danger() != nil || safety() != nil }
 
     private var asksDanger: Bool { q.has(#"\b(dangerous|risky|unsafe|bad)\b"#) }
 
@@ -70,33 +74,7 @@ extension ForecastReplies {
         return nil
     }
 
-    // MARK: Cars, food, and water
-
-    private func parkedCar() -> Reply? {
-        guard q.has(#"\b(in|inside) (the |my |a |our |his |her |their )?(\w+ )?(car|truck|van|minivan|suv|vehicle|trunk)\b"#) else { return nil }
-        let p = span
-        let temps = v.hours(p.start, p.end).map(\.temperature)
-        guard let low = temps.min(), let high = temps.max() else { return nil }
-        if q.has(#"\b(bab(y|ies)|kids?|child|children|toddlers?|infant|newborn|son|daughter|grandkids?|grandson|granddaughter|dogs?|puppy|cats?|kittens?|pets?)\b"#),
-           q.has(#"\b(leave|leaving|left|wait\w*|stay\w*|sit\w*|sleep\w*|keep|alone)\b"#) {
-            let rise = v.units.temperature == .fahrenheit ? "20°F" : "11°C"
-            return never(", not even for a few minutes", f(high) < 50 ? "A parked car soon gets as cold as the air outside, and it only reaches \(v.temp(high)) \(p.phrase)"
-                         : "A parked car can heat up \(rise) in 10 minutes, even with the windows cracked, and it's \(v.temps(low, high)) outside \(p.phrase)")
-        }
-        if q.has(#"\b(sleep\w*|nap|spend the night|crash|camp)\b"#), q.has(#"\b(in|inside) (the |my |a |our |his |her |their )?(\w+ )?(car|truck|van|minivan|suv|vehicle)\b"#) {
-            let feel = f(low) < 40 ? "A parked car gets about as cold as the air outside, and it drops to \(v.temp(low)) \(p.phrase)" : f(high) >= 80 ? "A parked car stays hotter than the air outside, and it's \(v.temps(low, high)) \(p.phrase)" : "It's \(v.temps(low, high)) \(p.phrase)"
-            return say(f(low) < 25 || f(high) >= 88 ? .no : f(low) < 40 || f(high) >= 80 ? .maybe : .yes, feel, "Don't sleep with the engine running, because the exhaust can build up inside")
-        }
-        guard q.has(#"\b(leave|leaving|left|keep|store)\b"#) else { return nil }
-        let isHot = f(high) >= 70, hotter = "A parked car gets much hotter than the \(v.temp(high)) outside"
-        if q.has(#"\b(food|groceries|meat|chicken|fish|seafood|milk|dairy|cheese|eggs|leftovers|cake|turkey|ham)\b"#), f(high) > 40 {
-            return isHot ? say(.no, "\(hotter), and chilled food can spoil within an hour")
-                : say(.maybe, "It gets to \(v.temp(high)) \(p.phrase), and chilled food is only safe for about 2 hours above \(mark(40))")
-        }
-        if isHot { return say(.no, "\(hotter), so take out anything heat can ruin") }
-        if low <= 0 { return say(.maybe, "It drops to \(v.temp(low)) \(p.phrase), so take out anything that can freeze") }
-        return say(.yes, "It's \(v.temps(low, high)) \(p.phrase), so heat and cold shouldn't hurt anything")
-    }
+    // MARK: Food and floods
 
     /// "How long can the potato salad sit out?" The USDA's rule is 2 hours, or 1 above 90°F.
     private func food() -> Reply? {
@@ -110,23 +88,6 @@ extension ForecastReplies {
         if f(high) < 70 { return say(.no, "\(range), and chilled food is only safe for about 2 hours above \(mark(40))", "On ice in a cooler it keeps longer") }
         let melts = q.has(#"\b(cake|cheesecake|buttercream|dessert|melt\w*)\b"#) && f(high) >= 75 ? "Frosting softens in that, so keep it inside or on ice until it's time" : nil
         return say(nil, "No more than 2 hours, or 1 hour once it's above \(mark(90))", range, melts ?? "Past that, throw it out. On ice in a cooler it keeps longer")
-    }
-
-    private func floodwater() -> Reply? {
-        guard q.has(#"\b(driv\w*|walk\w*|go|going|get|cross\w*|wade|rid(e|ing))\b.*\b(through|across|over|into|in|if)\b.*\b(flood(ed|ing|s|waters?)?|(standing|high|moving|deep) water|water (on|over|across) the road)\b"#), !q.has(#"\b(basement|sump)\b"#) else { return nil }
-        let alert = v.report.activeAlerts(at: v.now).first { $0.event.lowercased().contains("flood") }
-        return never("", "Turn around instead. \(v.units.distance == .miles ? "A foot" : "About 30 cm") of moving water can carry off most cars, and you can't tell how deep it is by looking", alert.map(alertLine))
-    }
-
-    private func fumes() -> Reply? {
-        guard !q.has(AskQuestion.inOrOut), q.has(#"\b(inside|indoors|in (the |my |our |a )?(garage|house|basement|shed|tent|apartment|kitchen|living room))\b"#) else { return nil }
-        let isGenerator = q.has(#"\b(run|use|start|put|keep|have|turn on)\b.*\bgenerator\b"#)
-        let isGrill = q.has(#"\b(i|we) (grill|bbq|barbecue)\b|\b(grilling|barbecuing)\b|\b(use|light|cook\w*|start|fire up)\b.*\b(grill|bbq|barbecue|charcoal|hibachi|camp ?stove|fire ?pit|smoker)\b"#)
-        let isEngine = q.has(#"\b(warm\w* up|idl(e|ing)|running)\b.*\b(car|truck|engine|mower|snow ?blower)\b|\b(car|truck|engine|mower|snow ?blower)\b.*\b(warm\w* up|idl(e|ing)|running)\b"#)
-        guard isGenerator || isGrill || isEngine else { return nil }
-        let feet = v.units.distance == .miles ? "20 feet" : "6 meters"
-        return never("", "It gives off carbon monoxide, which can build up and kill indoors, even with a door open",
-                     isGenerator ? "Run it outside, at least \(feet) from the house" : isGrill ? "Use it outside only" : "Pull it outside first")
     }
 
     /// "Could anything flood us this week? I'm in a basement apartment." Basements fill first and fastest.
@@ -170,7 +131,7 @@ extension ForecastReplies {
         guard q.has(#"\btornado(es)?\b"#), q.has(#"\b(what|where|how) (should|do|can) (i|we|you)\b|\b(shelter|take cover|safest)\b"#) else { return nil }
         let active = v.report.activeAlerts(at: v.now).first { $0.event.lowercased().contains("tornado") }.map(alertLine)
         return say(nil, active, "Go to a basement, or an inside room on the lowest floor, and stay away from windows",
-                   active == nil ? "There's no tornado watch or warning for \(place) right now" : nil)
+                   active == nil ? noAlert("tornado watch or warning") : nil)
     }
 
     /// "Should my dad be out shoveling? He's 74."

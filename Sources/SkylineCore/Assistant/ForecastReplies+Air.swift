@@ -56,8 +56,10 @@ extension ForecastReplies {
         }
         if p.shape == .hour { return say(index(peak) >= 2.5 ? .yes : .no, "The UV index is \(top) \(p.phrase) (\(Self.uvWord(index(peak))))",
                                                index(peak) >= 7.5 && AskQuestion.matches(#"\b(burn\w*|skin|kids?|baby|toddler|\d+ (yr|year)s?[- ]old)\b"#, q.message) ? "Bare skin burns quickly in that, so use shade, a hat, and SPF 30 or higher" : nil) }
-        if index(peak) < 2.5 { return say(.no, "The UV index \(q.isYesNo ? "only " : "")reaches \(top) \(p.phrase), which is low") }
-        return say(.yes, "The UV index reaches \(top) \(p.phrase) (\(Self.uvWord(index(peak))))", p.shape == .days ? nil : lasts)
+        // "Can I skip sunscreen?" is the opposite question.
+        let isSkipping = q.asksToSkip || q.asksFine
+        if index(peak) < 2.5 { return say(isSkipping ? .yes : .no, "The UV index \(q.isYesNo ? "only " : "")reaches \(top) \(p.phrase), which is low") }
+        return say(isSkipping ? .no : .yes, "The UV index reaches \(top) \(p.phrase) (\(Self.uvWord(index(peak))))", p.shape == .days ? nil : lasts)
     }
 
     // MARK: Air quality

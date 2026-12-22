@@ -241,6 +241,10 @@ struct ForecastColumn: View {
                     if !report.activeAlerts().isEmpty {
                         AlertBanner(alerts: report.activeAlerts(), timeZone: report.timeZone)
                     }
+                    if let note = AlertCheckText.note(report) {
+                        Label(note, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     if Briefing.rainDueSoon(report, now: Date()) {
                         NowcastCard(report: report, units: units)
                     }

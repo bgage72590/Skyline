@@ -64,7 +64,8 @@ public actor WeatherService {
     public enum MaxStale {
         public static let forecast: TimeInterval = 12 * 3600
         public static let nwsForecast: TimeInterval = NWSPeriod.maxForecastAge
-        public static let alerts: TimeInterval = 1 * 3600
+        /// Warnings carry their own end times and are dropped when they pass, so an old copy still beats none.
+        public static let alerts: TimeInterval = 12 * 3600
         public static let airQuality: TimeInterval = 6 * 3600
     }
 
@@ -447,12 +448,13 @@ public actor WeatherService {
         async let nwsBundle = inNWS ? fetchNWS(coord, force: force) : nil
         // Warnings don't need the /points lookup: fetched on their own so a /points failure (first
         // launch during an NWS hiccup) can't hide them (L2).
-        async let alertsFetch = inNWSArea ? fetchAlerts(coord, force: force) : []
+        async let alertsFetch = inNWSArea ? fetchAlerts(coord, force: force) : (alerts: [], check: .notCovered)
         async let outlooksFetch = location.isInCONUS ? fetchOutlooks(coord) : []
 
         let pairOutcome = await omPairFetch
         let nws = await nwsBundle
-        let alerts = await alertsFetch
+        let (alerts, alertCheck) = await alertsFetch
+        func checked(_ report: WeatherReport) -> WeatherReport { var report = report; report.alertCheck = alertCheck; return report }
         let air = await aqData.flatMap { try? OpenMeteoAirQualityResponse.decode($0) }
         let outlooks = await outlooksFetch
 
@@ -465,16 +467,16 @@ public actor WeatherService {
                 return isDailyLimited(host: OpenMeteoQuota.forecastHost)
             }()
             if limited {
-                return try await buildNWSOnlyOrThrow(location: location, coord: coord, nws: nws,
-                                                     alerts: alerts, air: air, outlooks: outlooks,
-                                                     error: error)
+                return checked(try await buildNWSOnlyOrThrow(location: location, coord: coord, nws: nws,
+                                                             alerts: alerts, air: air, outlooks: outlooks,
+                                                             error: error))
             }
             // No usable OM pair (nothing cached, or older than 12 h). NWS or MET can still be the report.
             if sourceFallbackEnabled(), FallbackCause(error) != .dailyLimit,
                let alternate = await assembleLiveAlternate(location: location, coord: coord, nws: nws,
                                                            alerts: alerts, air: air, outlooks: outlooks,
                                                            cause: FallbackCause(error), omAsOf: nil) {
-                return alternate
+                return checked(alternate)
             }
             throw error
         }
@@ -494,7 +496,7 @@ public actor WeatherService {
                let alternate = await assembleLiveAlternate(location: location, coord: coord, nws: nws,
                                                            alerts: alerts, air: air, outlooks: outlooks,
                                                            cause: cause, omAsOf: pair.storedAt) {
-                return alternate
+                return checked(alternate)
             }
         }
         let stripStaleSnow = degraded && pastLiveThreshold
@@ -739,6 +741,7 @@ public actor WeatherService {
                              dataAsOf: dataAsOf, isOfflineFallback: pair.isFallback)
         report.nwsGridID = nws?.point.gridID
         report.forecastAsOf = pair.storedAt
+        report.alertCheck = alertCheck
         report.fallbackCause = pair.isFallback ? (pair.cause ?? .unreachable) : nil
         report.earlierOutlook = earlier
         report.severeOutlooks = outlooks
@@ -1353,12 +1356,27 @@ public actor WeatherService {
         await cache.entry(Self.nwsMissingKey(Endpoints.nwsPoint(c)), maxAge: TTL.nwsMissing) != nil
     }
 
-    /// Active NWS warnings for a point (with zone outlines for zone-based ones). Independent of `/points`.
-    private func fetchAlerts(_ c: Coordinate, force: Bool) async -> [WeatherAlert] {
-        let data = await optionalFetch(Endpoints.nwsAlerts(c), ttl: TTL.alerts, force: force,
-                                       headers: ["Accept": "application/geo+json"], maxStale: MaxStale.alerts)
-        let alerts = data.flatMap { try? NWSAlertParser.decode($0, now: now()) } ?? []
-        return await withZoneOutlines(alerts)
+    /// Warnings have a back-off of their own. One 503 for a forecast used to pause the whole weather service, and with it
+    /// every city's warnings.
+    static let alertLane = "api.weather.gov/alerts"
+    /// Asked for this recently, warnings count as current even when the last try failed.
+    static let alertGrace: TimeInterval = 20 * 60
+
+    /// Active NWS warnings for a point (with zone outlines for zone-based ones), and whether they could be checked.
+    /// Independent of `/points`.
+    private func fetchAlerts(_ c: Coordinate, force: Bool) async -> (alerts: [WeatherAlert], check: AlertCheck) {
+        func get(_ force: Bool) async -> (alerts: [WeatherAlert], storedAt: Date)? {
+            guard let hit = try? await fetchEntry(Endpoints.nwsAlerts(c), ttl: TTL.alerts, force: force,
+                                                  headers: ["Accept": "application/geo+json"], maxStale: MaxStale.alerts, lane: Self.alertLane),
+                  let alerts = try? NWSAlertParser.decode(hit.data, now: now()) else { return nil }
+            return (alerts, hit.storedAt)
+        }
+        // A refresh by hand that has to wait falls back to the last copy, like any other.
+        var hit = await get(force)
+        if hit == nil, force { hit = await get(false) }
+        guard let hit else { return ([], .failed(nil)) }
+        let isCurrent = now().timeIntervalSince(hit.storedAt) < Self.alertGrace
+        return (await withZoneOutlines(hit.alerts), isCurrent ? .checked(hit.storedAt) : .failed(hit.storedAt))
     }
 
     /// Zone-based alerts (no polygon of their own) get their forecast zones' outlines, so the map can
@@ -1398,9 +1416,11 @@ public actor WeatherService {
     func fetchEntry(_ url: URL, ttl: TimeInterval, force: Bool = false, headers: [String: String] = [:],
                     maxStale: TimeInterval = .infinity, priority: FetchPriority = .background,
                     allowNetwork: Bool? = nil, joinOpenMeteoQueue: Bool = true,
-                    allowDailyLimitProbe: Bool = true) async throws -> Fetched {
+                    allowDailyLimitProbe: Bool = true, lane ownLane: String? = nil) async throws -> Fetched {
         let key = url.absoluteString
         let host = (url.host ?? "").lowercased()
+        // What a "slow down" applies to: the host, unless this request keeps its own.
+        let lane = ownLane ?? host
         let isQuotaHost = OpenMeteoQuota.exactHosts.contains(host)
         if isQuotaHost { await loadDailyLimitMarkerIfNeeded(host) }
 
@@ -1438,16 +1458,16 @@ public actor WeatherService {
         // Item 2: a first fetch (nothing cached to show) waits out a short back-off like Retry does,
         // instead of failing at once with a banner and a retry minutes later.
         var waits = force
-        if !force, let until = backoffUntil[host], until > now() {
+        if !force, let until = backoffUntil[lane], until > now() {
             if let stale = await cache.entry(key, maxAge: maxStale) {
                 return Fetched(data: stale.data, storedAt: stale.storedAt, isFallback: true, cause: .busy)
             }
-            guard priority == .interactive else { throw HTTPError.backingOff(host: host, until: until) }
+            guard priority == .interactive else { throw HTTPError.backingOff(host: lane, until: until) }
             waits = true
         }
         // A short window is waited out, then fetched once. A long one throws so the UI can schedule
         // "retrying at h:mm" without holding `loadingIDs` for the rest of Retry-After.
-        if waits { try await prepareForceFetch(host) }
+        if waits { try await prepareForceFetch(lane) }
         // Same URL already on the wire (not forced): share its answer, no second GET or queue slot.
         if !force, let shared = inFlightGets[key] {
             joinedGets += 1
@@ -1459,15 +1479,15 @@ public actor WeatherService {
             do {
                 // Re-read after the wait and after queueing behind another city. A sibling 429 may
                 // have pushed the deadline out; don't hit the network on a stale "clear" decision.
-                if let until = backoffUntil[host], until > now() {
-                    throw HTTPError.backingOff(host: host, until: until)
+                if let until = backoffUntil[lane], until > now() {
+                    throw HTTPError.backingOff(host: lane, until: until)
                 }
                 if isQuotaHost, isDailyLimited(host: host),
                    !allowDailyLimitProbe || host == OpenMeteoQuota.airQualityHost
                     || !mayProbeDailyLimit(host: host, force: force, allowNetwork: allowNetwork) {
                     throw HTTPError.dailyLimit(host: host)
                 }
-                let epoch = throttleEpoch[host, default: 0]
+                let epoch = throttleEpoch[lane, default: 0]
                 let wasLimited = isDailyLimited(host: host)
                 let data: Data
                 do {
@@ -1480,9 +1500,9 @@ public actor WeatherService {
                     try await Task.sleep(for: .seconds(transientRetryDelay))
                     data = try await client.get(url, headers: headers)
                 }
-                if throttleEpoch[host, default: 0] == epoch {
-                    backoffUntil[host] = nil
-                    backoffStrikes[host] = nil
+                if throttleEpoch[lane, default: 0] == epoch {
+                    backoffUntil[lane] = nil
+                    backoffStrikes[lane] = nil
                 }
                 if wasLimited, isQuotaHost { await clearDailyLimit(host: host) }
                 await cache.store(data, for: key)
@@ -1496,7 +1516,7 @@ public actor WeatherService {
                     }
                     throw error
                 }
-                if case HTTPError.throttled(_, _, let retryAfter) = error { noteThrottled(host, retryAfter: retryAfter) }
+                if case HTTPError.throttled(_, _, let retryAfter) = error { noteThrottled(lane, retryAfter: retryAfter) }
                 if let stale = await cache.entry(key, maxAge: maxStale) {
                     return Fetched(data: stale.data, storedAt: stale.storedAt, isFallback: true, cause: FallbackCause(error))
                 }
@@ -1514,7 +1534,7 @@ public actor WeatherService {
             } catch let error as HTTPError {
                 // The city ahead of us in line was throttled. Wait only if the new window still fits.
                 guard waits, case .backingOff = error else { throw error }
-                try await prepareForceFetch(host)
+                try await prepareForceFetch(lane)
                 return try await withOpenMeteoTurn(host, priority: turnPriority(), key: key, network)
             }
         }

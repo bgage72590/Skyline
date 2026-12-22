@@ -55,6 +55,8 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
     public var minutely: [MinutelyPrecipitation]
     /// "Tornado Warning" etc., most severe active alert (Moderate and up).
     public var alert: String?
+    /// When it ends. The widget draws two hours ahead, and an ended warning can't stay up. Missing in older snapshots.
+    public var alertEnds: Date? = nil
     public var storm: WinterStormTotal? = nil
     public var units: DisplayUnits
 
@@ -93,8 +95,9 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         }
         let horizon = now.addingTimeInterval(2.5 * 3600)
         minutely = report.minutely.filter { $0.time > now.addingTimeInterval(-900) && $0.time <= horizon }
-        alert = report.activeAlerts(at: now).filter { $0.severity >= .moderate && !$0.isCancellation }
-            .max(by: { $0.severity < $1.severity })?.event
+        let worst = report.activeAlerts(at: now).filter { $0.severity >= .moderate && !$0.isCancellation }.max(by: { $0.severity < $1.severity })
+        alert = worst?.event
+        alertEnds = worst?.endTime
         storm = report.winterStorm
         self.units = units
     }
@@ -107,6 +110,9 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         if let s = Nowcast.summary(minutely, now: now, temperature: temperature) { return s }
         return minutely.contains(where: { $0.time > now }) ? "No rain in the next 2 hours" : ""
     }
+
+    /// The warning, while it's still in effect.
+    public func alert(at now: Date) -> String? { alertEnds.map { $0 <= now } == true ? nil : alert }
 
     /// Hours from the one under way (it started less than an hour ago), like the app's
     /// `upcomingHours`, so the widget's first slot is the app's "Now".
@@ -140,9 +146,12 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
 
     /// Timeline entries: now, then every 15 min for 2 h, so "starting in about 20 min" counts down
     /// without waking the app.
-    public static func entryDates(from now: Date) -> [Date] {
+    /// One more the moment a warning ends.
+    public static func entryDates(from now: Date, alertEnds: Date? = nil) -> [Date] {
         let quarter = (now.timeIntervalSince1970 / 900).rounded(.down) * 900
-        return [now] + (1...8).map { Date(timeIntervalSince1970: quarter + Double($0) * 900) }
+        let dates = [now] + (1...8).map { Date(timeIntervalSince1970: quarter + Double($0) * 900) }
+        guard let alertEnds, let last = dates.last, alertEnds > now, alertEnds < last, !dates.contains(alertEnds) else { return dates }
+        return (dates + [alertEnds]).sorted()
     }
 
     public func encoded() throws -> Data {

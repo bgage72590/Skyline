@@ -115,22 +115,19 @@ final class RefreshPlannerTests: XCTestCase {
         XCTAssertEqual(Set(visible.background), Set(["old", "empty", "young"]))
     }
 
-    func testNotifyReuseWhileHidden() {
-        let cities = [city("notify"), city("other")]
-        let roles: [String: RefreshPlanner.Role] = ["notify": .freshCadence, "other": .freshCadence]
-        // At 20 min: notify reuses (not due); other uses 10-min forecast TTL (due).
-        let mid = RefreshPlanner.due(cities: cities, pairAges: ["notify": 1_200, "other": 1_200],
-                                     roles: roles, windowVisible: false, notifyIDs: ["notify"])
-        XCTAssertEqual(mid.fresh, ["other"])
-        // At 30 min: notify becomes due under notifyReuseHidden.
-        let due = RefreshPlanner.due(cities: [city("notify")], pairAges: ["notify": 1_800],
-                                     roles: ["notify": .freshCadence],
-                                     windowVisible: false, notifyIDs: ["notify"])
-        XCTAssertEqual(due.fresh, ["notify"])
-        let justUnder = RefreshPlanner.due(cities: [city("notify")], pairAges: ["notify": 1_799],
-                                           roles: ["notify": .freshCadence],
-                                           windowVisible: false, notifyIDs: ["notify"])
-        XCTAssertTrue(justUnder.fresh.isEmpty)
+    /// Many tornado and thunderstorm warnings last 30 to 60 minutes, so a hidden city that notifies is asked about on
+    /// every tick, however young its forecast. The service then reuses the forecast (`testDecision2N…` in Fix4Tests).
+    func testAHiddenCityThatNotifiesIsDueOnEveryTick() {
+        for age in [0.0, 300, 600, 1_200, 1_799] {
+            let due = RefreshPlanner.due(cities: [city("notify"), city("other")], pairAges: ["notify": age, "other": 300],
+                                         roles: ["notify": .freshCadence, "other": .freshCadence], windowVisible: false, notifyIDs: ["notify"])
+            XCTAssertEqual(due.fresh, ["notify"], "forecast \(Int(age / 60)) min old")
+            XCTAssertTrue(RefreshPlanner.stillDue(id: "notify", pairAge: age, role: .freshCadence, wantsIssuance: false,
+                                                  windowVisible: false, dailyLimited: false, isNotify: true))
+        }
+        // On screen it keeps the ordinary cadence.
+        XCTAssertTrue(RefreshPlanner.due(cities: [city("notify")], pairAges: ["notify": 300], roles: ["notify": .freshCadence],
+                                         windowVisible: true, notifyIDs: ["notify"]).fresh.isEmpty)
     }
 
     // MARK: Stagger / retain / dropdown / stillDue

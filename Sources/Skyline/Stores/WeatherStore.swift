@@ -183,6 +183,7 @@ final class WeatherStore {
     @ObservationIgnored let widgetPublisher = WidgetPublisher()
     @ObservationIgnored private var notificationState = NotificationState()
     @ObservationIgnored private var briefingTask: Task<Void, Never>?
+    @ObservationIgnored private var permissionObserver: NSObjectProtocol?
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let locationProvider = LocationProvider()
@@ -445,7 +446,8 @@ final class WeatherStore {
            let existing = reports[location.id], errors[location.id] == nil, !existing.isOfflineFallback,
            !SourceFallbackRoute.bypassesStoreGuard(degraded: existing.openMeteoDegraded == true,
                                                    hostBackoff: hostBackoff),
-           Date().timeIntervalSince(existing.fetchedAt) < staleAfter,
+           // A hidden city that notifies only asks for warnings, and those go out of date sooner.
+           Date().timeIntervalSince(existing.fetchedAt) < (!isMainWindowVisible && notifyIDsForPlanner().contains(location.id) ? WeatherService.TTL.alerts : staleAfter),
            existing.location.coordinate == location.coordinate {
             return
         }
@@ -543,7 +545,8 @@ final class WeatherStore {
                 await enqueueDueBackground()
             }
             scheduleHousekeeping()
-            if !report.isOfflineFallback { considerNotifications(report, for: location) }
+            // A saved forecast still comes with live warnings. `considerNotifications` leaves out the rest.
+            considerNotifications(report, for: location)
             await refreshAccuracy(for: location)
         } catch is CancellationError {
             // Deferred #5 note: a cancelled load must not leave "Updating…" up unless a retry is pending.
@@ -665,6 +668,7 @@ final class WeatherStore {
             var r = report
             r.alerts = report.activeAlerts(at: now)
             reports[id] = r
+            if id == menuBarLocation?.id { publishWidget() }
         }
     }
 
@@ -745,6 +749,7 @@ final class WeatherStore {
         locationProvider.refresh()
         if force {
             // ⌘R / toolbar: only selected ∪ menu-bar (CR M8). Never touch savedLocations / pins / notify.
+            radar.refresh()
             let targets = RefreshPlanner.manualRefreshTargets(
                 selected: selectedLocation, menuBar: menuBarLocation, saved: savedLocations)
             await refresh(locations: targets, force: true)
@@ -1382,6 +1387,8 @@ final class WeatherStore {
         if prefs != notificationPrefs { notificationPrefs = prefs }
         let ids = (defaults.array(forKey: Keys.notifyIDs) as? [String]).map(Set.init)
         if ids != notifyLocationIDs { notifyLocationIDs = ids }
+        // The switch came from another Mac. macOS asks for permission on each one.
+        if notificationPrefs.anyOn { Task { await checkNotificationPermission() } }
     }
 
     private func persistLocations() {
@@ -1413,6 +1420,18 @@ extension WeatherStore {
         if granted { for location in allLocations { if let r = reports[location.id] { considerNotifications(r, for: location) } } }
     }
 
+    /// Someone turned notifications on, maybe on another Mac, so if macOS has never asked on this one, ask now. If it
+    /// has, read the answer again: it can change in System Settings at any time.
+    func checkNotificationPermission() async {
+        guard notificationPrefs.anyOn else { return }
+        let status = await notifier.refreshAuthorization()
+        if status == .notDetermined { return await ensureNotificationPermission() }
+        let allowed = status.map { $0 == .authorized || $0 == .provisional }
+        guard notificationPermission != allowed else { return }
+        notificationPermission = allowed
+        if allowed == true { for location in allLocations { if let r = reports[location.id] { considerNotifications(r, for: location) } } }
+    }
+
     func setUpNotifications() {
         notifier.onOpen = { [weak self] locationID, alertID in
             guard let self else { return }
@@ -1430,18 +1449,13 @@ extension WeatherStore {
             }
         }
         scheduleBriefing()
-        // Only look at the permission if something is on; never prompt at launch.
+        permissionObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in await self?.checkNotificationPermission() }
+        }
+        // Only look at the permission if something is on.
         guard notificationPrefs.anyOn else { return }
         notifier.attach()
-        Task { [weak self] in
-            guard let self else { return }
-            let status = await self.notifier.refreshAuthorization()
-            let allowed = status.map { $0 == .authorized || $0 == .provisional }
-            if self.notificationPermission != allowed { self.notificationPermission = allowed }
-            if allowed == true {
-                for location in self.allLocations { if let r = self.reports[location.id] { self.considerNotifications(r, for: location) } }
-            }
-        }
+        Task { [weak self] in await self?.checkNotificationPermission() }
     }
 
     /// Runs the planner on a fresh report and posts the result. QA hook `-SkylineNotifyPreview YES`
@@ -1458,8 +1472,8 @@ extension WeatherStore {
         } else {
             guard prefs.anyOn, notifier.authorized == true else { return }
         }
-        // NWS-only has no OM nowcast: suppress rain-soon; alerts still fire (§4.4).
-        if report.forecastMode == .nwsOnly { prefs.rain = false }
+        // NWS-only has no OM nowcast, and a saved forecast's is old: suppress rain-soon; alerts still fire (§4.4).
+        if report.forecastMode == .nwsOnly || report.isOfflineFallback { prefs.rain = false }
         let tz = report.timeZone
         let name = location.name
         var planned: [PlannedNotification] = []
@@ -1467,7 +1481,7 @@ extension WeatherStore {
             planned = NotificationPlanner.plan(report, locationName: name, prefs: prefs, state: &state, now: Date(),
                                                timeLabel: { Self.notificationTime($0, tz) })
         }
-        if location.id == menuBarLocation?.id || preview,
+        if location.id == menuBarLocation?.id && !report.isOfflineFallback || preview,
            let b = NotificationPlanner.briefing(report, locationName: name, summary: briefingSummary(report), prefs: prefs,
                                                 state: &state, now: Date()) {
             planned.append(b)
@@ -1501,7 +1515,7 @@ extension WeatherStore {
         }
         parts.append(Briefing.headline(report, now: Date(), hourLabel: { Fmt.hour($0, tz) },
                                        delta: { Int(self.units.temperatureDelta($0).rounded()) }))
-        if let alert = report.activeAlerts().first { parts.append("\(alert.event) in effect.") }
+        if let alert = report.activeAlerts().first { parts.append(IntentText.alertPhrase(alert, now: Date(), timeZone: tz)) }
         return parts.joined(separator: " ")
     }
 

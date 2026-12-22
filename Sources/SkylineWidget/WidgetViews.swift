@@ -56,7 +56,7 @@ struct SkylineWidgetView: View {
 
     /// Alert, then the rain line, then the storm, then how old the data is. A stale snapshot replaces the storm.
     @ViewBuilder private func footer(_ s: WidgetSnapshot, showsStorm: Bool) -> some View {
-        if let alert = s.alert {
+        if let alert = s.alert(at: entry.date) {
             Label(alert, systemImage: "exclamationmark.triangle.fill").font(.caption2.weight(.bold)).foregroundStyle(.yellow).lineLimit(1)
         }
         let rain = s.rainLine(at: entry.date)

@@ -29,6 +29,29 @@ extension AskQuestion {
     /// What people carry from one home to another, as opposed to a plan they move to another day.
     static let household = #"(?:(?:the|a|an|my|our|some|all|this|that) ){0,2}(?:apartments?|houses?|homes|piano|couch|sofa|furniture|bed|mattress|dresser|desk|fridge|refrigerator|washer|dryer|boxes|stuff|hot tub)(?! (?:in|inside|indoors|back))"#
 
+    /// Asks to be told it's all right to do something: "can I", "is it ok to", "would it be smart to", "any harm in".
+    /// A yes to one of these is permission, so it has to be earned.
+    var asksLeave: Bool {
+        AskQuestion.matches(#"\b(?:can|could|may|should|shall|ought) (?:not )?(?!it\b|there\b)\w+|\b(?:is|are|am|be|being|was|were|will|would|it) (?:\w+ ){0,5}(?:ok|okay|k|safe|safely|fine|alright|all right|smart|wise|good|cool|worth|allowed)\b|^ (?:\w+ ){0,2}(?:ok|okay|safe|fine|cool|smart|alright|good|worth)\b|\b(?:mind if|any (?:reason|harm|issue|problem|risk)|get away with|no (?:harm|problem|big deal)|good (?:day|time|idea|night|weather) (?:to|for)|let (?:my|the|our|him|her|them)|do you think (?:i|we|he|she|they|my))\b"#, raw)
+    }
+
+    /// "Thinking of taking the dog to the park": a plan, with no question in it.
+    var isPlan: Bool {
+        !isYesNo && !AskQuestion.matches(#"\b(?:how|what|whats|when|which|where|why|who)\b(?! (?:long|far|late) (?:can|could|should|is it)| (?:about|if)\b)"#, raw) && AskQuestion.matches(#"\b(?:going to|gonna|plan(?:ning)?|thinking (?:of|about)|about to|want(?:s|ing)? to|heading|i will|we will|taking|letting|leaving|figured|figure|might|supposed to|have to|trying to)\b"#, raw)
+    }
+
+    /// "Will it be hot?", "can we expect snow?" A yes here is only about the sky.
+    var asksAboutWeather: Bool {
+        AskQuestion.matches(#"^ (?:\w+ ){0,2}(?:will|is|does|are|did|was|would|going to|do you think) (?:it|there|the (?:rain|snow|wind|sun|temp\w*|weather|storms?|heat|cold|high|low|roads?|humidity|air)|today|tomorrow|tonight|this \w+|\w+day)\b"#, raw)
+            && !AskQuestion.matches(#"\b(?:ok|okay|safe|safely|fine|alright|smart|wise|good|cool|worth|dumb|crazy|stupid|bad idea|dangerous|risky|too \w+)\b"#, raw)
+            || AskQuestion.matches(#"\b(?:can|should|could) (?:i|we|you) (?:expect|see|get|tell|say|know)\b"#, raw)
+    }
+
+    /// Asks about going without: "can I skip sunscreen?", "do we need hats?" turns round with "do we really have to?" but not this.
+    var asksToSkip: Bool {
+        AskQuestion.matches(#"\b(?:skip\w*|without|forget|ditch|leave (?:off|out|the)|go without|no|not (?:wear|use|put|bring|need|bother|have)|do not (?:wear|use|put|bring|need|have)|pass on|do away with|lose the|ignore)\b"#, raw)
+    }
+
     /// Yes would mean all is well: "will the power stay on?", "are my pipes going to be ok?", "is it safe?"
     var asksFine: Bool {
         !asksTrouble && has(#"\b(ok|okay|safe|safely|fine|alright|all right|surviv\w*|make it|holds? up|stay(s|ing)? (on|dry|put|up|open|clear|alive)|in the clear|passable)\b"#)

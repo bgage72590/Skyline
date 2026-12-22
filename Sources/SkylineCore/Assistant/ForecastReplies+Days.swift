@@ -147,8 +147,9 @@ extension ForecastReplies {
     private func notable() -> Reply {
         let p = q.period ?? AskQuestion.day(0, v)
         let active = v.report.activeAlerts(at: v.now).filter { ($0.endTime ?? .distantFuture) > p.start }.prefix(2).map(alertLine)
-        let s = story(p)
-        let isQuiet = s.isDry && !s.isWindy && active.isEmpty
+        let s = story(p), felt = s.hours.map { f($0.apparentTemperature ?? $0.temperature) }
+        let isExtreme = (felt.max() ?? 60) >= 95 || (felt.min() ?? 60) <= 0
+        let isQuiet = s.isDry && !s.isWindy && active.isEmpty && !isExtreme
         // A quiet day is worth a word about what follows it.
         let next = strongest(ahead).flatMap { strength($0) >= 1 && $0.start >= p.end ? "Looking further ahead, \(tell($0).lowercasedFirst)" : nil }
         return say(isQuiet ? .no : .yes, active.isEmpty ? nil : Self.list(Array(active)), isQuiet ? "Nothing unusual" : nil, dayLine(p), next)
@@ -707,6 +708,11 @@ extension ForecastReplies {
         let p = q.period ?? ahead
         let foggy = v.hours(p.start, p.end).filter { [45, 48].contains($0.weatherCode) || ($0.visibility ?? 99_999) < 1600 && !$0.condition.isPrecipitation }
         guard let run = runs(foggy).first, let from = run.first?.time, let to = run.last?.time else {
+            // Heavy snow hides a road as well as fog does.
+            let blind = v.hours(p.start, p.end).filter { ($0.visibility ?? 99_999) < 1600 && $0.condition.isPrecipitation }
+            if q.has(#"\b(visibility|see)\b"#), let first = blind.first, let last = blind.last {
+                return say(.yes, "\(first.condition.category == .snow ? "Snow" : "Heavy rain") cuts it \(first.time == last.time ? "around \(v.at(first.time))" : "from \(v.range(first.time, last.time))")")
+            }
             return say(.no, "There's no fog in the forecast \(q.period?.phrase ?? horizon)")
         }
         return say(.yes, "Fog is likely \(from == to ? "around \(v.at(from))" : "from \(v.range(from, to))")")

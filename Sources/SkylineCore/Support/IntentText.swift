@@ -13,9 +13,19 @@ public enum IntentText {
         parts.append(Briefing.headline(report, now: now, hourLabel: { f.string(from: $0) },
                                        delta: { Int(units.temperatureDelta($0).rounded()) }))
         if let a = report.activeAlerts(at: now).filter({ !$0.isCancellation }).max(by: { $0.severity < $1.severity }) {
-            parts.append("\(a.event) in effect.")
+            parts.append(alertPhrase(a, now: now, timeZone: tz))
         }
         return parts.joined(separator: " ") + staleNote(report, now: now)
+    }
+
+    /// "Flood Warning in effect.", or "Winter Storm Warning from Tuesday 7 PM." for one that hasn't started.
+    public static func alertPhrase(_ alert: WeatherAlert, now: Date, timeZone: TimeZone) -> String {
+        guard alert.startsLater(at: now), let start = alert.startTime else { return "\(alert.event) in effect." }
+        let f = DateFormatter(); f.timeZone = timeZone; f.locale = Locale(identifier: "en_US_POSIX")
+        var cal = Calendar(identifier: .gregorian); cal.timeZone = timeZone
+        f.calendar = cal
+        f.dateFormat = cal.isDate(start, inSameDayAs: now) ? "h a" : "EEEE h a"
+        return "\(alert.event) from \(f.string(from: start))."
     }
 
     /// " (as of 7:10 AM)" when the answer comes from old data (offline fallback, or over an hour old),
