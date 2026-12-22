@@ -1,99 +1,29 @@
+# Temporary, on this branch only: four ways to keep the window closed at login, side by side.
 name: Tests
 on:
-  pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
 concurrency:
-  group: tests-${{ github.ref }}
+  group: tests-variants-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  swift-test:
-    runs-on: macos-26
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          # The share gating test diffs against 096fa3bc. A depth-1 checkout does not have it.
-          fetch-depth: 0
-      - name: Select newest Xcode
-        run: |
-          XC=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
-          sudo xcode-select -s "$XC"
-          swift --version
-      - name: swift test
-        shell: bash
-        run: swift test 2>&1 | tee test.log
-      - name: Default variant
-        shell: bash
-        run: |
-          swift build 2>&1 | tee default-build.log
-          if grep -E ': warning:' default-build.log; then
-            echo "default variant build has warnings" >&2
-            exit 1
-          fi
-      - name: Share variant
-        shell: bash
-        run: |
-          swift build -Xswiftc -DSKYLINE_SHARE 2>&1 | tee share-build.log
-          if grep -E ': warning:' share-build.log; then
-            echo "share variant build has warnings" >&2
-            exit 1
-          fi
-      - name: QA variant
-        shell: bash
-        run: |
-          swift build -Xswiftc -DSKYLINE_QA_IDENTITY 2>&1 | tee qa-build.log
-          if grep -E ': warning:' qa-build.log; then
-            echo "QA variant build has warnings" >&2
-            exit 1
-          fi
-      - name: Release feed strings
-        shell: bash
-        run: |
-          check() {
-            local variant="$1" flag="$2" scratch="$3"
-            # The app executable links SkylineCore statically. A non-dynamic library product
-            # does not emit libSkylineCore.*, so strings runs on the Skyline binary.
-            local args=(-c release --product Skyline --scratch-path "$scratch")
-            if [[ -n "$flag" ]]; then
-              args+=(-Xswiftc "$flag")
-            fi
-            swift build "${args[@]}"
-            local bin_dir bin
-            bin_dir="$(swift build "${args[@]}" --show-bin-path)"
-            bin="$bin_dir/Skyline"
-            if [[ ! -f "$bin" ]]; then
-              echo "FAIL: missing release executable: $bin" >&2
-              echo "show-bin-path was: $bin_dir" >&2
-              ls -la "$bin_dir" >&2 || true
-              exit 1
-            fi
-            echo "strings binary ($variant): $bin"
-            scripts/check-feed-resolvers.sh --binary "$bin" --variant "$variant"
-          }
-          check default "" "$RUNNER_TEMP/rel-default"
-          check share -DSKYLINE_SHARE "$RUNNER_TEMP/rel-share"
-          check qa -DSKYLINE_QA_IDENTITY "$RUNNER_TEMP/rel-qa"
-      - name: Summary
-        if: always()
-        run: grep -E "Executed [0-9]+ tests" test.log | tail -1 >> "$GITHUB_STEP_SUMMARY" || true
-
-  # Temporary: the menu bar icon in the real app, after updating from the published build.
   icon:
     runs-on: xcode-27
     timeout-minutes: 30
     permissions: { contents: read }
+    strategy:
+      fail-fast: false
+      matrix: { variant: [untitled, extra, first, policy] }
+    name: ${{ matrix.variant }}
     steps:
       - uses: actions/checkout@v4
         with: { path: Skyline, fetch-depth: 0 }
       - name: Checks
         run: |
-          cp Skyline/ci-maccheck/icon.sh "$RUNNER_TEMP/icon.sh"; cd "$RUNNER_TEMP"
+          cp Skyline/ci-maccheck/icon2.sh "$RUNNER_TEMP/icon.sh"; cd "$RUNNER_TEMP"
           for f in vdisplay.m mactool.swift; do git -C "$GITHUB_WORKSPACE/Skyline" show c9a8bfd:ci-maccheck/$f > $f; done
           swiftc -O mactool.swift -o mactool 2>/dev/null
           clang -fobjc-arc vdisplay.m -framework CoreGraphics -framework Foundation -o vdisplay
           ./mactool display; sleep 2
           ./mactool scale | grep -q '@2.0' || { (./vdisplay > vdisplay.log 2>&1 &); sleep 5; }
           ./mactool scale
-          bash icon.sh; exit 0
+          bash icon.sh ${{ matrix.variant }}; exit 0
