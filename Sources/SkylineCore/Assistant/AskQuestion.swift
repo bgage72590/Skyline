@@ -79,7 +79,7 @@ struct AskQuestion: Sendable {
             || (Self.isFragment(text) && QuestionSketchParser.sketch(question, now: voice.now, timeZone: voice.timeZone).form == .yesNo)
     }
 
-    var asksWhen: Bool { has(#"\bwhen\b|\bwhat time\b|\bhow (soon|long (until|till|before))\b|\b(best|good|next) time\b"#) }
+    var asksWhen: Bool { has(#"\bwhen\b|\bwhat time\b|\bhow soon\b|\bhow (long|much time)\b.*\b(until|till|before)\b|\b(best|good|next) time\b"#) }
     var asksWhichDay: Bool { has(#"\b(what|which)( is| are| would be)?( a| the)?( \w+)? days?\b|\b(best|worst|nicest|better) (\w+ )?days?\b"#) }
 
     /// "Should we eat inside or outside?"
@@ -125,6 +125,9 @@ struct AskQuestion: Sendable {
         (#"\b(cloud (storage|computing|services?|drive|backups?|servers?|software|stocks?|account|sync)|icloud|(in|to|on|from) the cloud)\b"#, "computer"),
         (#"\bdry[ -]?clean(ing|ers?|ed)?\b"#, "errands"),
         (#"\bdry[ -]?(erase|wall|skin|cough|shampoo|ice|rub)\b"#, "thing"),
+        (#"\b(skin|hands?|lips|throat|eyes?|hair|mouth|nose|scalp|knuckles) (is|are|feels?|gets?|getting|has been|have been) (so |really |very |super |always |all |getting |this )*(dry|cracked|chapped)\b"#, "$1 hurts"),
+        // "Yes or no?" asks nothing new.
+        (#"\b(yes or no|or (not|no|nah|what|naw|so))(?= ($|today|tonight|tomorrow|this|on))"#, ""),
         (#"\bis (it|that) cool (if|with|that)\b"#, "is $1 okay $2"),
         (#"\bcool (movie|song|places?|things?|stuff|ideas?|gifts?|apps?|car|bar|spots?|restaurants?)\b"#, "fun $1"),
         (#"\bchill (out|with|some|my|wine|music|spot)\b"#, "relax $1"),
@@ -191,6 +194,13 @@ struct AskQuestion: Sendable {
         return Self.groups(pattern, text).flatMap { $0.last }.flatMap(Double.init)
     }
 
+    /// The same question about another stretch of time.
+    func about(_ other: AskPeriod) -> AskQuestion {
+        var out = self
+        out.period = other
+        return out
+    }
+
     /// "What about Thursday?" keeps the last question's topic. "And the wind?" keeps its time.
     func following(_ last: AskQuestion?) -> AskQuestion {
         guard let last, has(#"^ (?:(?:ok|okay|so|and|or|then|but) )*(?:what|how) about\b|^ (?:and|or|then)\b"#) else { return self }
@@ -208,6 +218,17 @@ struct AskQuestion: Sendable {
         return out
     }
 
+    /// A part of a longer question takes the time the rest of it named.
+    mutating func inherit(from whole: AskQuestion) {
+        voice.names.merge(whole.voice.names) { own, _ in own }
+        guard period == nil else { return }
+        period = whole.period
+        days = whole.days
+        reading.dayOffset = whole.reading.dayOffset
+        reading.name = whole.reading.name
+        reading.isPastForecast = whole.reading.isPastForecast
+    }
+
     // MARK: The time
 
     private static let weekdays = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
@@ -219,7 +240,7 @@ struct AskQuestion: Sendable {
     }
 
     /// Days after today for the one day a question names.
-    private static func namedDay(_ text: String, _ reading: QuestionTime.Reading, _ v: ForecastVoice) -> Int? {
+    static func namedDay(_ text: String, _ reading: QuestionTime.Reading, _ v: ForecastVoice) -> Int? {
         if let days = reading.dayOffset { return days }
         if let name = groups(#"\b(?:(next) )?(sun|mon|tues|wednes|thurs|fri|satur)day'?s?\b"#, text),
            let wanted = weekdays.firstIndex(of: name[2] + "day") {
@@ -285,6 +306,13 @@ struct AskQuestion: Sendable {
 
     private static func period(_ text: String, _ reading: QuestionTime.Reading, _ v: ForecastVoice) -> AskPeriod? {
         let weekday = v.calendar.component(.weekday, from: v.now) // 1 = Sunday
+        // "Between now and New Year's", "by Christmas", "before the 28th". Past the end of the forecast, the end is as far as it goes.
+        if reading.isDeadline, let day = reading.dayOffset, day > 0 {
+            let last = v.lastDay.map(v.offset) ?? day
+            if day > last { return days(0, last + 1, "through \(v.day(v.start(ofDay: last)))", v) }
+            let name = reading.name ?? v.day(v.start(ofDay: day))
+            return matches(#"\bbefore\b"#, text) ? days(0, day, "before \(name)", v) : days(0, day + 1, "through \(name)", v)
+        }
         let count = #"(\d+|a|one|two|three|four|five|six|seven|ten|few|several|(?:a )?couple(?: of)?)"#
 
         // "Before Friday", "after the weekend", "the day after Christmas".

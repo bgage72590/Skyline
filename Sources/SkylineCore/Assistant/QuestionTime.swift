@@ -17,6 +17,8 @@ public enum QuestionTime {
         public var holiday: String?
         /// The day named is past the last day of the forecast.
         public var isPastForecast = false
+        /// The day named is the end of the time asked about: "between now and New Year's".
+        public var isDeadline = false
         /// The question is about a time that is already over ("yesterday", "last night").
         public var isHistory = false
         /// "Now", "right now", "at the moment".
@@ -35,7 +37,8 @@ public enum QuestionTime {
             let days = offset(day)
             out.dayOffset = days
             out.name = name
-            if let lastDay, cal.startOfDay(for: day) > cal.startOfDay(for: lastDay) { out.isPastForecast = true }
+            out.isDeadline = match(#"\b(?:(?:between )?now (?:and|until|till|through|to)|before|until|till|by) (?:the )?$"#, String(text[..<range.lowerBound])) != nil
+            if let lastDay, !out.isDeadline, cal.startOfDay(for: day) > cal.startOfDay(for: lastDay) { out.isPastForecast = true }
             let word = days == 0 ? "today" : days == 1 ? "tomorrow" : ForecastClock.weekdayLong(day, timeZone)
             text.replaceSubrange(range, with: " \(word) ")
         }
@@ -72,7 +75,9 @@ public enum QuestionTime {
             let day = offset(then) == 0 ? "today" : "tomorrow"
             text.replaceSubrange(hit.range, with: " \(day) at \(clock(cal.component(.hour, from: then))) ")
         }
-        for (pattern, words) in periods {
+        // "Dinner at 7:30" has its own time.
+        let hasClock = match(#"\b\d{1,2}(?::\d{2})? ?(?:am|pm)\b|\b(?:at|around|by|for) \d{1,2}(?::\d{2})?\b(?! ?(?:people|of|degrees|°|%|inch|mph|miles?|days?|hours?|minutes?))"#, text) != nil
+        for (pattern, words) in periods where !hasClock || !pattern.contains("dinner") && !pattern.contains("lunch") {
             guard let hit = match(pattern, text) else { continue }
             let filled = words.replacingOccurrences(of: "$1", with: hit.groups.first ?? "")
             text.replaceSubrange(hit.range, with: " \(filled) ")
@@ -97,8 +102,8 @@ public enum QuestionTime {
         (#"\bafter school\b"#, "at 3 pm"),
         (#"\bafter work\b"#, "at 5 pm"),
         (#"\b(?:at |around |by )?noon\b"#, "at 12 pm"),
-        (#"\b(?:at |around |for |during |to )?(?:lunch|lunchtime|midday)\b"#, "at 12 pm"),
-        (#"\b(?:at |around |for |to |during )?(?:dinner|dinnertime|supper)\b(?: tonight)?"#, "at 6 pm"),
+        (#"\b(?:at |around |for |during |to )?(?:lunch|lunchtime|midday)\b"#, "lunch at 12 pm"),
+        (#"\b(?:at |around |for |to |during )?(?:dinner|dinnertime|supper)\b(?: tonight)?"#, "dinner at 6 pm"),
         (#"\b(?:at |around |by )?midnight\b"#, "tonight"),
         (#"\btomorrow night\b"#, "tomorrow evening"),
         (#"\b((?:sun|mon|tues|wednes|thurs|fri|satur)day) night\b"#, "$1 evening"),

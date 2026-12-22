@@ -2,10 +2,11 @@ import Foundation
 
 /// Questions with the same answer whatever the sky is doing. They run first, so no other rule can say "Yes, today
 /// looks good" to one of them. The advice is the agencies' own: NHTSA on parked cars, the National Weather Service
-/// on floods, lightning, tornadoes, and heat, the CPSC on carbon monoxide, and the USDA on food.
+/// on floods, lightning, tornadoes, and heat, the CPSC on carbon monoxide, the CDC on heat without air conditioning,
+/// the American Heart Association on shoveling, and the USDA on food.
 extension ForecastReplies {
     func safety() -> Reply? {
-        let rules: [() -> Reply?] = [parkedCar, floodwater, fumes, lightning, tornado, exposure]
+        let rules: [() -> Reply?] = [parkedCar, floodwater, fumes, lightning, tornado, shoveling, homeHeat, exposure]
         for rule in rules {
             if let reply = rule() { return reply }
         }
@@ -16,8 +17,8 @@ extension ForecastReplies {
 
     /// A flat no, whether the question was "can I?", "how long can I?", or "is it dangerous to?"
     private func never(_ lead: String = "", _ sentences: String?...) -> Reply {
-        let opening = !q.isYesNo ? "Don't\(lead)" : asksDanger ? "Yes" : "No\(lead)"
-        return Reply(text: ([opening] + sentences.compactMap { $0 }).map(Self.sentence).joined(separator: " "), yes: q.isYesNo ? asksDanger : nil)
+        let opening = q.isChoice ? nil : !q.isYesNo ? "Don't\(lead)" : asksDanger ? "Yes" : "No\(lead)"
+        return Reply(text: ([opening] + sentences).compactMap { $0 }.map(Self.sentence).joined(separator: " "), yes: q.isYesNo && !q.isChoice ? asksDanger : nil)
     }
 
     private func parkedCar() -> Reply? {
@@ -62,6 +63,14 @@ extension ForecastReplies {
     private func lightning() -> Reply? {
         // "In the storm" counts when the storm has thunder in it.
         let named = q.has(#"\b(thunder\w*|lightning)\b"#), storms = spells(in: q.period ?? ahead).first { $0.kind == .storms }
+        // "Just heard thunder, can the kids stay in the pool?" It's close enough already.
+        if q.has(#"\b(hear\w*|heard|saw|seen|seeing|there is|there was|getting)\b( \w+){0,3} (thunder\w*|lightning)\b|\b(thunder|lightning)\b( \w+){0,2} (outside|nearby|close|overhead|in the distance|right now|rumbling|started|starting)\b"#),
+           !q.has(#"\b(will|going to|when|supposed to|chance|expect\w*)\b( \w+){0,4} (thunder\w*|lightning)\b"#) {
+            let isGoingIn = q.has(#"\b(should|need|have|better|time to)\b.*\b(go|come|get|bring|take|call|move|head|clear|pull)\b.*\b(in|inside|indoors|out of|home)\b"#)
+            let act = "Go inside, and stay there until 30 minutes after the last thunder"
+            if isGoingIn { return Reply(text: "\(q.isYesNo ? "Yes. " : "")If you can hear thunder, lightning can reach you. \(act).", yes: q.isYesNo ? true : nil) }
+            return never("", "If you can hear thunder, lightning can reach you", act)
+        }
         guard named || storms != nil, q.has(#"\b(safe|ok|okay|can|could|should|dangerous|risky|bad)\b"#),
               q.has(#"\b(during|in|if|when|while|with|through|under)\b.*\b(thunder\w*|lightning|storms?|storming)\b"#),
               !q.has(#"\b(driv\w*|cancel\w*|postpone|reschedule|move|unplug\w*|close|inside|indoors|stay in|between|expect|see|watch|umbrella|cover|bring|leave|fly|flying|flight|power|lose|warning)\b"#) else { return nil }
@@ -76,6 +85,34 @@ extension ForecastReplies {
         let active = v.report.activeAlerts(at: v.now).first { $0.event.lowercased().contains("tornado") }.map(alertLine)
         return say(nil, active, "Go to a basement, or an inside room on the lowest floor, and stay away from windows",
                    active == nil ? "There's no tornado watch or warning for \(place) right now" : nil)
+    }
+
+    /// "Should my dad be out shoveling? He's 74."
+    private func shoveling() -> Reply? {
+        guard q.has(#"\bshovel\w*\b"#), q.has(#"\b(safe|dangerous|risky|ok|okay|heart|elderly|older|old|pregnant|dad|father|mom|mother|grand\w+|husband|wife|parents?|bad back|[6-9]\d)\b"#) else { return nil }
+        let p = q.period ?? ahead
+        let snow = v.spells(p.start, p.end).filter { $0.isFrozen && $0.chance >= ForecastVoice.possible }.max { $0.snowCM < $1.snowCM }
+        return say(nil, snow.map { all in v.says(whole(all), chance: all.chance) + (v.amount(all).map { ", with \($0)" } ?? "") } ?? "There's no snow in the forecast \(q.period?.phrase ?? horizon)",
+                   "Shoveling is hard on the heart, so anyone with heart trouble, high blood pressure, or little regular exercise should leave it to someone else")
+    }
+
+    /// "Grandma has no AC, will she be ok?", "our furnace is out, how cold will it get?"
+    private func homeHeat() -> Reply? {
+        let ac = #"(ac|a/c|air ?condition\w*|power)"#, heat = #"(heat|heating|heater|furnace|boiler|power)"#, out = #"( (is|are|has been|just|went|has|still))* (out|off|broken?|broke|down|died|dead|not working|quit)\b"#
+        func lost(_ thing: String) -> Bool { q.has(#"\b(no|without|lost|((does|do|did) not|doesn't|don't|didn't) have)( \w+)? "# + thing + #"\b"#) || q.has(#"\b"# + thing + out) }
+        guard q.has(#"\b(ok|okay|safe|fine|dangerous|risky|worr(y|ied)|survive|bad|too (hot|cold))\b"#), lost(ac) || lost(heat), !q.has(#"\b(lose|will (the|my|our) (power|electricity)|outages?)\b"#) else { return nil }
+        let p = span
+        let feels = v.hours(p.start, p.end).map { ($0, $0.apparentTemperature ?? $0.temperature) }
+        guard let hottest = feels.max(by: { $0.1 < $1.1 }), let coldest = feels.min(by: { $0.1 < $1.1 }) else { return nil }
+        if lost(ac), f(hottest.1) >= 90 {
+            return say(q.isChoice ? nil : asksDanger ? .yes : .no, "It could be dangerous. It feels like \(v.temp(hottest.1)) around \(v.at(hottest.0.time))",
+                       "A fan won't prevent heat illness in that, so spend the hottest hours somewhere with air conditioning, like a library or a cooling center")
+        }
+        if lost(heat), coldest.0.temperature <= 4.5 {
+            return say(nil, "It drops to \(v.temp(coldest.0.temperature)) around \(v.at(coldest.0.time)), so have a warm place to go",
+                       "Never heat a home with an oven, a grill, or a generator indoors. They give off carbon monoxide")
+        }
+        return nil
     }
 
     /// "Is it safe to be out in this heat?" The weather service asks for extreme caution from a heat index of 90°F

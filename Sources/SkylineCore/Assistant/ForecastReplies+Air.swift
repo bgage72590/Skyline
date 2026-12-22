@@ -76,6 +76,7 @@ extension ForecastReplies {
     func humidity() -> Reply? {
         guard q.has(#"\b(humid\w*|muggy|sticky|dew ?points?|moisture|damp\w*)\b"#) else { return nil }
         if q.has(#"\bdamp\w*\b"#), let wet = spells(in: span).first(where: \.isLikely) { return say(.yes, v.says(shown(wet, q.period), chance: wet.chance)) }
+        if q.asksWhen || q.has(Self.endWords), let change = airChange() { return change }
         let now = v.report.current
         let hours = q.period.map { v.hours($0.start, $0.end) } ?? []
         let dews = hours.compactMap(\.dewPoint), damp = hours.compactMap(\.humidity)
@@ -92,6 +93,22 @@ extension ForecastReplies {
         let low = Int((damp.min() ?? 0).rounded()), high = Int((damp.max() ?? 0).rounded())
         let range = damp.isEmpty ? nil : low == high ? "The humidity is about \(low)%" : "The humidity runs from \(low) to \(high)%"
         return say(verdict, "The dew point \(dews.min().map { dew - $0 < 1 } ?? true ? "is about" : "peaks at") \(v.temp(dew)) \(q.period?.phrase ?? "")\(comfort)", range)
+    }
+
+    /// "When will this humidity let up?", "when does it get muggy?" A dew point under 60°F is comfortable, and one over 65°F is muggy.
+    private func airChange() -> Reply? {
+        let hours = v.hours(q.period?.start ?? v.now, ahead.end).filter { $0.dewPoint != nil }
+        guard let now = v.report.current.dewPoint ?? hours.first?.dewPoint, hours.count > 6 else { return nil }
+        func dew(_ hour: HourlyForecast) -> Double { f(hour.dewPoint ?? now) }
+        if f(now) < 60 {
+            let muggy = hours.first { dew($0) >= 65 }
+            return say(nil, muggy.map { "It turns muggy around \(v.at($0.time)), when the dew point reaches \(v.temp($0.dewPoint ?? now))" } ?? "It doesn't get humid \(horizon)", "The dew point is \(v.temp(now)) right now")
+        }
+        // Six comfortable hours in a row, so one dry hour at dawn doesn't count.
+        let relief = hours.indices.first { i in i + 6 <= hours.count && hours[i..<(i + 6)].allSatisfy { dew($0) < 60 } }.map { hours[$0] }
+        if let relief { return say(nil, "Around \(v.at(relief.time)), when the dew point drops to \(v.temp(relief.dewPoint ?? now))", "It's \(v.temp(now)) right now, which feels \(MenuSummary.comfort(dewPointC: now)?.lowercased() ?? "humid")") }
+        let driest = hours.min { dew($0) < dew($1) }
+        return say(nil, "It doesn't really let up \(horizon)", driest.map { "The lowest the dew point gets is \(v.temp($0.dewPoint ?? now)), around \(v.at($0.time))" })
     }
 
     // MARK: Pressure
