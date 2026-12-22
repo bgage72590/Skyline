@@ -9,6 +9,7 @@ extension AskQuestion {
     var asksTrouble: Bool {
         has(#"\b(problems?|issues?|trouble|worr(y|ied|ying)|concern(ed|s)?|nervous|dangerous|risky|unsafe|hazardous|sketchy|treacherous|mistake|regret\w*|crazy|stupid|dumb|insane|miserable|awful|horrible|terrible|brutal|rough|bad|nightmare|sucks?|soaked|drenched|muddy|soggy|stuck|stranded)\b"#)
             || has(#"\b(ruin|spoil|affect|impact|delay|cancel|postpone|reschedul|interfer|interrupt|disrupt)\w*\b|\b(get in the way|mess(es|ed)? (up|with)|call(ed)? (it )?off|rain(ed)? (out|on)|push(ed)? (it )?back|slow (me|us|it|things|traffic|down)|hold (me|us) up)\b"#)
+            || has(#"\bmake (me|us|him|her|them|my \w+|the \w+) (sick|ill|faint|pass out)\b|\bget (sick|heat ?stroke|sunburn\w*|burned)\b"#)
             || has(#"\btoo (hot|cold|warm|cool|chilly|freezing|wet|dry|damp|soggy|muddy|windy|gusty|breezy|humid|muggy|sticky|dark|bright|sunny|cloudy|foggy|hazy|smoky|rainy|snowy|stormy|icy|slick|slippery|late|early|soon|much|strong|high|low|deep|rough|bad|dangerous|risky)\b|\b(get|gets|getting|be) (wet|rained on|blown (away|around|over))\b"#)
             || has(#"\b(should|do|does|need|have|better|smarter|wise|wiser) .*\b(skip|avoid|wait|hold off|move|switch|stay (home|in|inside|indoors)|(go|come|eat|sit|dine|be|do it|have it|hold it|bring (it|them|everything|everyone)|take (it|them)) (inside|indoors))\b"#)
     }
@@ -47,6 +48,12 @@ extension AskQuestion {
         let day = Self.namedDay(text, reading, voice)
         return parts.filter(\.isAsk).map { part in
             var ask = AskQuestion(part.text, voice.snapshot)
+            // "We pour Monday morning. Does it stay above 40 that night?"
+            if let day, ask.has(#"\bthat (same )?(night|evening|afternoon|morning|day)\b"#) {
+                let name = day == 0 ? "today" : day == 1 ? "tomorrow" : ForecastClock.weekdayLong(voice.start(ofDay: day), voice.timeZone)
+                ask = AskQuestion(part.text.replacingOccurrences(of: #"(?i)\bthat (?:same )?(night|evening|afternoon|morning)\b"#, with: "\(name) $1", options: .regularExpression)
+                    .replacingOccurrences(of: #"(?i)\bthat (?:same )?day\b"#, with: name, options: .regularExpression).replacingOccurrences(of: "today night", with: "tonight"), voice.snapshot)
+            }
             // "My flight is Thursday. Will it be windy at 6?" is about 6 on Thursday.
             if let day, ask.period.map({ $0.shape != .days }) ?? false, Self.namedDay(ask.text, ask.reading, voice) == nil {
                 let name = day == 0 ? "today" : day == 1 ? "tomorrow" : ForecastClock.weekdayLong(voice.start(ofDay: day), voice.timeZone)

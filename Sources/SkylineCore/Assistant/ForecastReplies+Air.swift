@@ -15,15 +15,32 @@ extension ForecastReplies {
         }
     }
 
+    /// Later in the day the sun is stronger.
+    private func uvPeak(_ hours: [HourlyForecast], over index: Double) -> String? {
+        guard let peak = hours.max(by: { ($0.uvIndex ?? 0) < ($1.uvIndex ?? 0) }), let top = peak.uvIndex, top >= index else { return nil }
+        let strong = hours.filter { ($0.uvIndex ?? 0) >= 2.5 }
+        return "It reaches \(Int(top.rounded())) (\(Self.uvWord(top))) around \(v.at(peak.time))" + (strong.count > 1 ? ", and it's 3 or more from \(v.range(strong[0].time, strong[strong.count - 1].time))" : "")
+    }
+
     func sunStrength() -> Reply? {
-        guard q.has(#"\b(uv|ultraviolet|sunscreen|sunblock|sunburn\w*|spf|get burn(ed|t)|sensitive to (the )?sun\w*|sun[- ]?sensitiv\w*|photosensitiv\w*|out of the sun|avoid the sun|sun exposure|burn easily|fair skin(ned)?|too much sun)\b"#) else { return nil }
-        let p = q.period ?? (q.asksWhen ? ahead : AskQuestion.day(0, v))
+        guard q.has(#"\b(uv|ultraviolet|sunscreen|sunblock|sunburn\w*|spf|get burn(ed|t)|sensitive to (the )?sun\w*|sun[- ]?sensitiv\w*|photosensitiv\w*|out of the sun|avoid the sun|sun exposure|burn easily|fair skin(ned)?|too much sun)\b|\bhow long\b.*\b(in|out in) the sun\b"#) else { return nil }
+        var p = q.period ?? (q.asksWhen ? ahead : AskQuestion.day(0, v))
+        // After dark the next sun is tomorrow's.
+        let isDark = !v.report.current.isDay && !q.asksWhen && v.offset(p.start) == 0 && p.shape != .days && !v.hours(p.start, p.end).contains { $0.isDay && v.offset($0.time) == 0 }
+        if isDark, !v.hours(v.start(ofDay: 1), v.start(ofDay: 2)).isEmpty { p = AskQuestion.day(v.hour(v.now) < 5 ? 0 : 1, v) }
         let hours = v.hours(p.start, p.end).filter { $0.uvIndex != nil }
         func index(_ hour: HourlyForecast) -> Double { hour.uvIndex ?? 0 }
-        let isNow = q.period?.shape == .now || (q.period == nil && !q.asksWhen && !q.isYesNo && v.report.current.isDay)
+        // "What SPF do I need?" The dermatologists' own answer: 30 or higher, every two hours.
+        if q.has(#"\bspf\b|\b(how often|reapply\w*|re-apply)\b|\bhow long\b.*\bin the sun\b"#), let peak = hours.max(by: { index($0) < index($1) }), index(peak) >= 2.5 {
+            let isLong = q.has(#"\bhow long\b"#)
+            return say(nil, isLong ? "Not long without sunscreen" : "SPF 30 or higher, put on again about every 2 hours and after a swim or a sweat",
+                       "The UV index reaches \(Int(index(peak).rounded())) \(p.phrase) (\(Self.uvWord(index(peak))))\(index(peak) >= 7.5 ? ", and bare skin burns quickly in that" : "")",
+                       isLong ? "With SPF 30 or higher, put it on again about every 2 hours, and take shade between 10 AM and 4 PM" : nil)
+        }
+        let isNow = !isDark && (q.period?.shape == .now || (q.period == nil && !q.asksWhen && !q.isYesNo && v.report.current.isDay))
         let strong = runs(hours.filter { index($0) >= 2.5 }).first
         let lasts = strong.flatMap { run in run.last.map { last in run[0].time <= v.now.addingTimeInterval(3600) ? "It stays at 3 or more until \(v.at(last.time))" : "It's 3 or more from \(v.range(run[0].time, last.time))" } }
-        if isNow, let now = v.report.current.uvIndex { return say(nil, "The UV index is \(Int(now.rounded())) right now (\(Self.uvWord(now)))", now >= 2.5 ? lasts : nil) }
+        if isNow, let now = v.report.current.uvIndex { return say(nil, "The UV index is \(Int(now.rounded())) right now (\(Self.uvWord(now)))", now >= 2.5 ? lasts : uvPeak(hours, over: now + 1.5)) }
         guard let peak = hours.max(by: { index($0) < index($1) }) else {
             guard let day = v.dailies(p.start, p.end).filter({ $0.uvIndexMax != nil }).max(by: { ($0.uvIndexMax ?? 0) < ($1.uvIndexMax ?? 0) }), let top = day.uvIndexMax else {
                 return say(nil, "I can't say, because UV isn't in this forecast")

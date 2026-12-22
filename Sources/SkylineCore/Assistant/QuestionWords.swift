@@ -7,6 +7,11 @@ enum QuestionWords {
         var text = " " + question.replacingOccurrences(of: "[’‘`´]", with: "'", options: .regularExpression) + " "
         for (from, to) in signs { text = replace(from, in: text, with: to) }
         text = eachWord(in: text) { words[$0] ?? contraction($0) ?? nearest($0) }
+        for (digit, word) in numbers.enumerated() {
+            // "Until nine tonight", "at six". But "at one point" and "around five inches" aren't times.
+            text = replace("\\b(at|until|by|before|after|around|from|between) \(word)\\b(?! (?:point|of|time|another|more|or two|and a half|hundred)\\b)\(units)", in: text, with: "$1 \(digit + 1)")
+            text = replace("(?<=\\b(?:from|between) \\d{1,2}) (and|to|until) \(word)\\b\(units)", in: text, with: " $1 \(digit + 1)")
+        }
         for (from, to) in days + clocks { text = replace(from, in: text, with: to) }
         text = quarterTo(text)
         if matches(#"\b(today|tonight|tomorrow|\w+day|mornings?|afternoons?|evenings?|nights?|eve|christmas|weekend|[ap]m|shift|working|works?|party|game|event|open|hours)\b"#, text) {
@@ -64,7 +69,7 @@ enum QuestionWords {
         "gonna": "going to", "gona": "going to", "gunna": "going to", "wanna": "want to", "gotta": "have to", "hafta": "have to", "lemme": "let me", "gimme": "give me",
         "abt": "about", "tho": "though", "thru": "through", "til": "until", "till": "until", "approx": "about", "prob": "probably", "probs": "probably", "def": "definitely",
         "pls": "please", "plz": "please", "thx": "", "ty": "", "lol": "", "lmao": "", "haha": "", "omg": "", "ugh": "", "smh": "", "tbh": "", "imo": "", "btw": "", "fyi": "", "idk": "",
-        "2moro": "tomorrow", "2morrow": "tomorrow", "2mrw": "tomorrow", "tmr": "tomorrow", "tmw": "tomorrow", "tmo": "tomorrow", "tomo": "tomorrow", "tmrrw": "tomorrow", "2day": "today",
+        "2moro": "tomorrow", "2morrow": "tomorrow", "2mrw": "tomorrow", "tmrw": "tomorrow", "tmr": "tomorrow", "tmw": "tomorrow", "tmo": "tomorrow", "tomo": "tomorrow", "tmrrw": "tomorrow", "2day": "today",
         "2nite": "tonight", "2night": "tonight", "tn": "tonight", "tnite": "tonight", "nite": "night", "rn": "right now",
         "wknd": "weekend", "wkend": "weekend", "wk": "week", "hr": "hour", "hrs": "hours", "mins": "minutes", "deg": "degrees", "degs": "degrees", "temps": "temperatures",
         "its": "it is", "im": "i am", "ive": "i have", "itll": "it will", "thats": "that is", "theres": "there is", "whats": "what is", "whens": "when is", "wheres": "where is", "hows": "how is",
@@ -72,7 +77,7 @@ enum QuestionWords {
         "isnt": "is not", "arent": "are not", "wasnt": "was not", "wont": "will not", "cant": "can not", "dont": "do not", "doesnt": "does not", "didnt": "did not", "shouldnt": "should not",
         "wouldnt": "would not", "couldnt": "could not", "havent": "have not", "hasnt": "has not", "aint": "is not", "won't": "will not", "can't": "can not", "ain't": "is not",
         "shoud": "should", "shuold": "should", "shold": "should", "woud": "would", "wil": "will", "wll": "will", "tomatos": "tomatoes", "sprikle": "sprinkle", "windey": "windy", "snoe": "snow",
-        "weathr": "weather", "whether's": "weather is", "tempature": "temperature", "temprature": "temperature", "frezing": "freezing", "freazing": "freezing", "thunderstrom": "thunderstorm", "thunderstroms": "thunderstorms"
+        "strom": "storm", "stroms": "storms", "humidty": "humidity", "umberella": "umbrella", "umbrela": "umbrella", "weathr": "weather", "whether's": "weather is", "tempature": "temperature", "temprature": "temperature", "frezing": "freezing", "freazing": "freezing", "thunderstrom": "thunderstorm", "thunderstroms": "thunderstorms"
     ]
 
     /// "It's" and "doesn't", opened up.
@@ -142,6 +147,7 @@ enum QuestionWords {
 
     // MARK: Clock times
 
+    private static let numbers = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"]
     private static let units = #"(?!\s?(?:°|%|-|/|:|\d|(?:degrees?|percent|inch|inches|in\b|feet|foot|ft|miles?|mi|mph|km|cm|mm|k|days?|hours?|hrs?|weeks?|months?|years?|yrs?|minutes?|mins?|people|kids|guests|times|blocks|bucks|dollars|st|nd|rd|th|floors?|flights?|stars?|point|x)\b))"#
     private static let clock = #"(1[0-2]|0?[1-9])((?::[0-5]\d)?)\s?((?:[ap]m\b)?)"#
 
@@ -165,7 +171,7 @@ enum QuestionWords {
     private static let spans: [(String, String)] = [
         (#"(?<!\bfrom )(?<!\bbetween )(?<![\d.:/-])\b"# + clock + #"\s?(?:-|to|until)\s?"# + clock + units, "from $1$2 $3 to $4$5 $6"),
         (#"\bbetween "# + clock + #"\s?-\s?"# + clock + units, "from $1$2 $3 to $4$5 $6"),
-        (#"\b(?:at|around|about|like) "# + clock + #" (?:and|or)(?: then)?(?: again)?(?: at| around| about| like)? "# + clock + units, "from $1$2 $3 to $4$5 $6")
+        (#"\b(?:at|around|about|like) "# + clock + #" (?:and|(?<!m )or)(?: then)?(?: again)?(?: at| around| about| like)? "# + clock + units, "from $1$2 $3 to $4$5 $6")
     ]
 
     /// "Quarter to 8" is 7:45.

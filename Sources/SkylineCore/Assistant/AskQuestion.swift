@@ -233,7 +233,7 @@ struct AskQuestion: Sendable {
 
     private static let weekdays = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
 
-    private static func groups(_ pattern: String, _ text: String) -> [String]? {
+    static func groups(_ pattern: String, _ text: String) -> [String]? {
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let hit = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
         return (0..<hit.numberOfRanges).map { i in Range(hit.range(at: i), in: text).map { String(text[$0]) } ?? "" }
@@ -254,14 +254,15 @@ struct AskQuestion: Sendable {
 
     /// Every day the question names, in order, without repeats.
     private static func days(_ text: String, _ reading: QuestionTime.Reading, _ v: ForecastVoice) -> [Int] {
-        guard let regex = try? NSRegularExpression(pattern: #"\b(today|tonight|tomorrow|(?:sun|mon|tues|wednes|thurs|fri|satur)day)\b"#) else { return [] }
+        guard let regex = try? NSRegularExpression(pattern: #"\b(next )?(today|tonight|tomorrow|(?:sun|mon|tues|wednes|thurs|fri|satur)day)\b"#) else { return [] }
         let weekday = v.calendar.component(.weekday, from: v.now)
         var found: [Int] = []
         for hit in regex.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
-            guard let range = Range(hit.range, in: text) else { continue }
+            guard let range = Range(hit.range(at: 2), in: text) else { continue }
             let word = String(text[range])
             let named = weekdays.firstIndex(of: word).map { ($0 + 1 - weekday + 7) % 7 }
-            var offset = named ?? (word == "tomorrow" ? 1 : 0)
+            // "Next Tuesday", asked on a Tuesday, is a week away.
+            var offset = named == 0 && hit.range(at: 1).location != NSNotFound ? 7 : named ?? (word == "tomorrow" ? 1 : 0)
             // A date a week or more out was rewritten to its weekday.
             if let far = reading.dayOffset, far >= 7, far % 7 == offset % 7 { offset = far }
             if !found.contains(offset) { found.append(offset) }
@@ -468,15 +469,28 @@ struct AskQuestion: Sendable {
         let isLate = matches(#"\b(tonight|evening|night|afternoon|dinner)\b"#, text)
         // "My train to work is at 7."
         let isEarly = matches(#"\bmorning\b"#, text) || (!isLate && matches(#"\b(to (work|school|class|the office|the gym|mass|church)|school bus|bus stop|breakfast|wake up|alarm|sunrise)\b"#, text) && !matches(#"\b(after|from|home|leaving|leave)\b"#, text))
-        /// With no am or pm, 1 to 7 is the afternoon unless the question says morning.
+        let isNight = matches(#"\b(tonight|night|midnight)\b"#, text)
+        // "The crew starts at 7 tomorrow", "I leave at 6:15 tomorrow". But a game or a party starts at 7 in the evening.
+        let startsDay = matches(#"\b(crews?|shift|job ?site|starts? work|class|school|leav(e|ing)|head(ing)? out|hit(ting)? the road|get(ting)? up|set(ting)? off|race|marathon|half|5k|10k|tee (time|off))\b"#, text)
+            && !matches(#"\b(leav(e|ing) (work|school|the office|the gym)|gets? off|ends?|party|concert|game|movie|show|dinner|drinks|date|recital|gala|wedding)\b"#, text)
+        /// "At 6" and "between 4 and 8", with no am or pm: what the question says, or the next time it comes round while people are up.
+        func waking(_ from: Int, _ until: Int) -> (from: Int, to: Int) {
+            let to = until < from ? until + 12 : until, late = (from: from + 12, to: to + 12)
+            if from == 12 { return isNight && until == 12 ? (24, 24) : (12, to) }
+            if isEarly { return (from, to) }
+            // "Walking home at 1 tonight".
+            if isNight, from <= 4 { return (from + 24, to + 24) }
+            if isLate { return to + 12 <= 28 ? late : (from, to) }
+            if let day, day > 0 { return from < (startsDay ? 4 : 8) ? late : (from, to) }
+            for option in [(from: from, to: to), late] where option.from >= 6 && option.from < 24 && v.time(day: 0, hour: option.from) > v.now.addingTimeInterval(-600) { return option }
+            return from >= 6 ? (from, to) : late
+        }
         func hour(_ raw: String, _ meridiem: String) -> Int? {
             guard let n = Int(raw), (0...24).contains(n) else { return nil }
-            if n > 12 { return n % 24 }
+            if n > 12 || n == 0 { return n % 24 }
             if meridiem.hasPrefix("a") { return n % 12 }
             if meridiem.hasPrefix("p") { return n % 12 + 12 }
-            if n == 12 { return isLate && matches(#"\bnight\b"#, text) ? 24 : 12 }
-            if isEarly { return n }
-            return isLate || n <= 7 ? n + 12 : n
+            return waking(n, n).from
         }
         func place(_ hour: Int) -> Int {
             if let day { return day }
@@ -488,11 +502,20 @@ struct AskQuestion: Sendable {
         let clock = #"(\d{1,2})(?::\d{2})? ?(am|pm)?"#
         let range = groups(#"\b(?:between|from) "# + clock + #" ?(?:and|to|until|till|til|-|–) ?"# + clock + #"\b"#, text)
             ?? groups(#"\b"# + clock + #" ?(?:-|–|to|until|till) ?(\d{1,2})(?::\d{2})? ?(am|pm)\b"#, text)
-        if let range, let until = hour(range[3], range[4]) {
-            // "4 to midnight".
-            let to = until == 0 ? 24 : until
-            var from = hour(range[1], !range[2].isEmpty ? range[2] : to == 24 ? "pm" : range[4]) ?? to
-            if from > to { from = hour(range[1], "am") ?? from }
+        if let range, var from = Int(range[1]), var to = Int(range[3]), (0...24).contains(from), (0...24).contains(to) {
+            if range[2].isEmpty, range[4].isEmpty {
+                if (1...12).contains(from), (1...12).contains(to) { (from, to) = waking(from, to) }
+            } else if !range[2].isEmpty, range[4].isEmpty {
+                // "10 am to 2", "8 pm to 11".
+                from = hour(range[1], range[2]) ?? from
+                while to <= from { to += 12 }
+            } else {
+                // "4 to midnight", "10 to 2 pm".
+                let until = hour(range[3], range[4]) ?? to
+                to = until == 0 ? 24 : until
+                from = hour(range[1], !range[2].isEmpty ? range[2] : to == 24 ? "pm" : range[4]) ?? to
+                if from > to { from = hour(range[1], "am") ?? from }
+            }
             if from < to {
                 let offset = place(to)
                 let start = v.time(day: offset, hour: from), end = v.time(day: offset, hour: to)
@@ -502,7 +525,9 @@ struct AskQuestion: Sendable {
         let units = #"(?! ?(?:°|%|degrees?|percent|inch|inches|feet|ft|miles?|mph|km|days?|hours?|hrs?|minutes?|mins?|people|kids|st\b|nd\b|rd\b|th\b|/|\d))"#
         guard let hit = groups(#"\b(?:(at|by|around|about|before|after|until|till|til|past|for|from) )?(\d{1,2})(?::\d{2})? ?(am|pm|o'?clock)\b"#, text)
                 ?? groups(#"\b(at|by|around|before|after|until|till|til|past) (\d{1,2})(?::\d{2})?\b"# + units, text)?.appending("") else { return nil }
-        guard let at = hour(hit[2], hit[3]) else { return nil }
+        guard var at = hour(hit[2], hit[3]) else { return nil }
+        // Midnight ends the day it's named with.
+        if at == 0 { at = 24 }
         let offset = place(at), moment = v.time(day: offset, hour: at)
         switch hit[1] {
         case "after", "past", "from":

@@ -49,16 +49,23 @@ struct ForecastVoice: Sendable {
     static let dryHoursToEnd = 2
 
     let snapshot: ForecastGroundingSnapshot
+    /// The report with this hour set to what is happening now, and the next two hours to the 15-minute forecast.
+    let report: WeatherReport
     let calendar: Calendar
+    /// What the 15-minute forecast says is coming. Nil without one.
+    let soon: Soon?
     /// Days to call by another name, by days after today: "Christmas Day" for a question about Christmas.
     var names: [Int: String] = [:]
 
     init(_ snapshot: ForecastGroundingSnapshot) {
         self.snapshot = snapshot
         calendar = ForecastGrounding.calendar(snapshot.report.timeZone)
+        soon = Self.soon(snapshot.report, snapshot.now)
+        var report = snapshot.report
+        report.hourly = Self.settled(snapshot.report, soon, snapshot.now)
+        self.report = report
     }
 
-    var report: WeatherReport { snapshot.report }
     var units: DisplayUnits { snapshot.units }
     var now: Date { snapshot.now }
     var timeZone: TimeZone { report.timeZone }
@@ -160,6 +167,67 @@ struct ForecastVoice: Sendable {
     /// Whether an amount is worth printing: a hundredth of an inch, or a tenth of a millimetre.
     func isMeasurable(_ mm: Double) -> Bool { units.precipitation == .inches ? mm / 25.4 >= 0.01 : mm >= 0.1 }
 
+    // MARK: Now and the next two hours
+
+    enum Soon: Equatable, Sendable {
+        case stops(Date), lasts, starts(Date), dry
+    }
+
+    /// The rest of the app trusts the 15-minute forecast over the hourly one for the next two hours. An answer that didn't
+    /// could say "no" under a headline that says rain starts in half an hour.
+    private static func soon(_ report: WeatherReport, _ now: Date) -> Soon? {
+        // A 15-minute forecast that starts later says nothing about now.
+        guard let first = Nowcast.quarters(report.minutely, now: now).first, first.time <= now.addingTimeInterval(16 * 60) else { return nil }
+        if Nowcast.isWet(first) { return Nowcast.rainEnd(report.minutely, now: now).map(Soon.stops) ?? .lasts }
+        if let start = Nowcast.rainStart(report.minutely, now: now) { return .starts(start) }
+        return RainTiming.nowcastCoversTwoHours(report.minutely, now: now) ? .dry : nil
+    }
+
+    private static func settled(_ report: WeatherReport, _ soon: Soon?, _ now: Date) -> [HourlyForecast] {
+        let current = report.current, isWetNow = current.condition.isPrecipitation
+        let quarters = Nowcast.quarters(report.minutely, now: now)
+        return report.hourly.map { hour in
+            var hour = hour
+            let began = hour.time.addingTimeInterval(-3600)
+            // A column is named for the hour that ends at it, so the last one to pass stands for now.
+            if hour.time <= now, hour.time > now.addingTimeInterval(-3600) {
+                hour.temperature = current.temperature; hour.apparentTemperature = current.apparentTemperature
+                hour.humidity = current.humidity; hour.dewPoint = current.dewPoint ?? hour.dewPoint
+                hour.windSpeed = current.windSpeed; hour.windGust = current.windGust ?? hour.windGust; hour.windDirection = current.windDirection ?? hour.windDirection
+                hour.visibility = current.visibility ?? hour.visibility; hour.uvIndex = current.uvIndex ?? hour.uvIndex
+                hour.weatherCode = current.weatherCode; hour.isDay = current.isDay
+                hour.precipitationProbability = isWetNow ? 100 : nil; hour.precipitation = 0; hour.snowfall = 0
+                return hour
+            }
+            // It's falling, so the chance for the hour under way is settled.
+            if isWetNow, hour.time > now, began <= now, RainTiming.isWet(hour) { hour.precipitationProbability = 100 }
+            guard let soon, hour.time > now, began < now.addingTimeInterval(2 * 3600) else { return hour }
+            let falls = quarters.filter { $0.time > began && $0.time <= hour.time }
+            let isWet = switch soon {
+            case .dry: false
+            case .lasts: true
+            case .stops(let end): began < end || falls.contains(where: Nowcast.isWet)
+            case .starts(let start): hour.time > start && (falls.isEmpty || falls.contains(where: Nowcast.isWet))
+            }
+            if isWet {
+                hour.precipitationProbability = 100
+                hour.precipitation = max(hour.precipitation ?? 0, falls.map(\.precipitation).reduce(0, +))
+                if !hour.condition.isPrecipitation { hour.weatherCode = hour.temperature <= 0 ? 71 : 61 }
+            } else if RainTiming.isWet(hour) {
+                hour.precipitationProbability = nil; hour.precipitation = 0; hour.snowfall = 0
+                if hour.condition.isPrecipitation { hour.weatherCode = 3 }
+            }
+            return hour
+        }
+    }
+
+    /// The hourly forecast's own chance, for a question that asks for the number.
+    func chance(_ from: Date, _ end: Date) -> Int? {
+        let first = max(from, now)
+        let hours = snapshot.report.hourly.filter { $0.time >= first && $0.time < max(end, first.addingTimeInterval(3600)) }
+        return hours.compactMap(\.precipitationProbability).max().map { Int($0.rounded()) }
+    }
+
     // MARK: Hours and spells
 
     /// Hours from the one under way up to, not including, `end`.
@@ -249,7 +317,38 @@ struct ForecastVoice: Sendable {
         return "about \(rain(spell.rainMM))"
     }
 
-    func isUnderway(_ spell: WetSpell) -> Bool { spell.start <= now.addingTimeInterval(1800) && spell.end >= now.addingTimeInterval(-1800) }
+    /// Falling now. The hour under way is named for its end, so at 10:10 it is the 11 o'clock one.
+    func isUnderway(_ spell: WetSpell) -> Bool {
+        report.current.condition.isPrecipitation && spell.start <= now.addingTimeInterval(3600) && spell.end > now.addingTimeInterval(-3600)
+    }
+
+    /// Falling now, with nothing in the next hour's forecast.
+    func isEnding(_ spell: WetSpell) -> Bool { isUnderway(spell) && spell.end <= now }
+
+    /// "It's raining".
+    func fallingNow(_ spell: WetSpell) -> String {
+        switch spell.kind {
+        case .snow: "It's snowing"
+        case .storms: "It's storming"
+        case .drizzle: "It's drizzling"
+        case .mix: "Rain and snow are falling"
+        case .ice: "It's icy rain"
+        case .rain, .showers: "It's raining"
+        }
+    }
+
+    /// "in about 20 minutes".
+    func minutes(to date: Date) -> String { "in about \(Nowcast.minutes(until: date, now: now)) minutes" }
+
+    /// What the next minutes hold for a spell, when the 15-minute forecast can say.
+    private func soonest(_ spell: WetSpell) -> String? {
+        switch soon {
+        case .stops(let end)? where isUnderway(spell): return "\(fallingNow(spell)) now, and it should stop \(minutes(to: end))"
+        case .starts(let start)? where !isUnderway(spell) && start <= spell.start && start > spell.start.addingTimeInterval(-4501):
+            return "\(spell.noun.prefix(1).uppercased() + spell.noun.dropFirst()) should start \(minutes(to: start))\(spell.end > spell.start ? " and last until \(at(spell.end))" : "")"
+        default: return isEnding(spell) ? "\(fallingNow(spell)) now, but it should end soon" : nil
+        }
+    }
 
     /// "from 4 PM tomorrow to 2 PM Thursday", "around 3 PM today", "until 2 PM today", "Monday".
     func when(_ spell: WetSpell) -> String {
@@ -257,6 +356,7 @@ struct ForecastVoice: Sendable {
             return "all day \(day(spell.start))"
         }
         if spell.isWholeDay { return day(spell.start) }
+        if isEnding(spell) { return "for a little longer" }
         if spell.isOngoing || isUnderway(spell) { return "until \(at(spell.end))" }
         return spell.start == spell.end ? "around \(at(spell.start))" : "from \(range(spell.start, spell.end))"
     }
@@ -266,6 +366,7 @@ struct ForecastVoice: Sendable {
         let chance = chance ?? spell.chance
         let noun = spell.noun.prefix(1).uppercased() + spell.noun.dropFirst()
         let be = spell.isPlural ? "are" : "is"
+        if let line = soonest(spell) { return line }
         if chance >= 90 { return "\(noun) \(be) expected \(when(spell))" }
         if chance >= Self.likely { return "\(noun) \(be) likely \(when(spell)) (\(chance)%)" }
         return "There's \(percent(chance)) chance of \(spell.noun) \(when(spell))"
@@ -289,11 +390,20 @@ struct ForecastVoice: Sendable {
         return Wind(steady: steady, gust: max(steady, peak?.windGust ?? days.compactMap(\.windGustMax).max() ?? steady), gustAt: peak?.time)
     }
 
-    /// The hours when gusts top `kmh`.
+    /// The stretches when gusts top `kmh`. A lull of an hour or two doesn't end one.
+    func windySpells(_ from: Date, _ end: Date, over kmh: Double) -> [(from: Date, to: Date, gust: Double)] {
+        var found: [(from: Date, to: Date, gust: Double)] = []
+        for hour in hours(from, end) {
+            let gust = max(hour.windGust ?? 0, hour.windSpeed ?? 0)
+            guard gust >= kmh else { continue }
+            if let last = found.last, hour.time.timeIntervalSince(last.to) <= 3 * 3600 { found[found.count - 1] = (last.from, hour.time, max(last.gust, gust)) } else { found.append((hour.time, hour.time, gust)) }
+        }
+        return found
+    }
+
+    /// The windiest of them.
     func gusty(_ from: Date, _ end: Date, over kmh: Double) -> (Date, Date)? {
-        let strong = hours(from, end).filter { max($0.windGust ?? 0, $0.windSpeed ?? 0) >= kmh }
-        guard let first = strong.first, let last = strong.last else { return nil }
-        return (first.time, last.time)
+        windySpells(from, end, over: kmh).max { $0.gust < $1.gust }.map { ($0.from, $0.to) }
     }
 
     /// "gusts up to 48 mph", or the steady wind when the forecast has no stronger gusts.
@@ -326,6 +436,11 @@ struct ForecastVoice: Sendable {
         case 45, 48: "foggy"
         default: "cloudy"
         }
+    }
+
+    /// "Light rain", "thunderstorms": what is falling, to follow "with".
+    static func fallingWord(_ condition: WeatherCondition) -> String {
+        condition.category == .thunderstorm ? "thunderstorms" : condition.description.lowercased()
     }
 
     /// Everything worth saying about a stretch of time, from the hours or, past the hourly forecast, the day.

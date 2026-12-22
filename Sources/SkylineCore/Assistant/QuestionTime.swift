@@ -138,7 +138,7 @@ public enum QuestionTime {
     /// Parts of the day in the parser's words.
     private static let periods: [(String, String)] = [
         (#"\b(?:at |around |by )?noon\b"#, "at 12 pm"),
-        (#"\b(?:at |around |by )?midnight\b"#, "tonight"),
+        (#"\bmidnight (mass|service|snack|run|showing)\b"#, "late night $1"), (#"\b(?:at |around |by )?midnight\b"#, "at 12 am"),
         (#"\btomorrow night\b"#, "tomorrow evening"),
         (#"\b((?:sun|mon|tues|wednes|thurs|fri|satur)day) night\b"#, "$1 evening"),
         (#"\btoday evening\b"#, "tonight")

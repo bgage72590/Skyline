@@ -1,0 +1,259 @@
+import Foundation
+import Testing
+@testable import SkylineCore
+
+/// Everyday questions, asked of two made-up weeks in New York. Each expects the facts that answer it, not exact wording.
+struct ForecastRepliesTests {
+    /// Tuesday December 22, 2026, 9:10 AM. Rain from 4 PM Wednesday to 2 PM Thursday with 48 mph gusts, about an inch of
+    /// snow early on Christmas Day, then a dry, cold weekend.
+    @Test(arguments: [
+        // The storm is found wherever the question points.
+        Ask("Is there a storm coming?", "Yes.", ["4 PM tomorrow", "2 PM Thursday", "48 mph"]),
+        Ask("When will the rain start?", nil, ["4 PM tomorrow"], not: ["Yes", "No."]),
+        Ask("Will the rain hold off until tomorrow evening?", "No.", ["4 PM tomorrow"]),
+        Ask("Will the storm miss us?", "No.", ["48 mph"]),
+        Ask("how many inches are they calling for thurday", "About 1.35 inches of rain", []),
+        Ask("Will it rain or snow Friday?", "Snow", ["5 to 10 AM Friday", "1 inch"]),
+        Ask("Is there going to be a white Christmas?", "Yes.", ["Christmas Day", "1 inch"]),
+        Ask("weekend any good?", nil, ["Saturday", "33°F", "Sunday", "39°F"]),
+        Ask("What's the high tomorrow?", "Tomorrow's high is 55°F", []),
+        Ask("Is it going to get above freezing at all before the weekend", "Yes.", ["already 38°F"]),
+        Ask("which is going to be colder, tonight or tomorrow night", "Tonight is colder", ["35°F", "38°F"]),
+        Ask("What's the calmest day this week?", "Sunday", []),
+        // A yes or no points the way the question leans.
+        Ask("Will the roads be ok Thursday morning?", "Yes, but take it slow.", ["48 mph"]),
+        Ask("Is it a bad idea to run Thursday morning?", "Yes.", ["Rain"]),
+        Ask("Can I go without a coat Thursday?", "No.", ["32°F"]),
+        Ask("Will the power stay on Thursday?", "Possibly.", ["48 mph"]),
+        Ask("My mom walks to mass every morning at 7. Should I tell her to stay home Thursday because of ice?", "No.", ["no ice", "But rain", "48 mph"]),
+        Ask("it doesnt warm up at all after christmas does it", "Sunday is warmer", ["39°F", "41°F"]),
+        // Either/or questions get a pick.
+        Ask("heavy coat or light jacket this afternoon", "The heavy coat.", ["42°F"]),
+        Ask("any sun today or is it just gray all day", "Cloudy today", [], not: ["Yes", "No."]),
+        Ask("Should I walk or take the subway Thursday at 9am?", "Skip the walk.", ["Rain"]),
+        Ask("run outside tmrw at 530am or treadmill", nil, ["5 AM tomorrow", "dress warmly"], not: ["Yes.", "No."]),
+        // The time is the one that was asked about, however it's written.
+        Ask("ok so im walking my neighbors dogs at 6 and then again around 9 tonight is it gonna be raining either of those times", "No.", ["6 to 9 PM tonight"]),
+        Ask("I deliver food on an e-bike and I'm working 4 to midnight tonight. Is it going to be safe to ride the whole time?", "Yes.", ["4 PM to midnight", "use lights"]),
+        Ask("Last year half of us froze. We go caroling from about 5 to 7 on Christmas Eve. How is it looking this time?", nil, ["5 to 7 PM Christmas Eve", "58°F"], not: ["no weather", "can't"]),
+        // Around the house.
+        Ask("We're away from the 24th through the 28th and our kitchen pipes froze once. Do I need to leave the tap dripping?", "Possibly.", ["19°F", "drip"]),
+        Ask("will my trash cans blow over if I put them out wednesday night", "Yes.", ["48 mph"], not: ["Do it before"]),
+        Ask("is there any point washing the car before the holiday", "Not really.", ["Rain"]),
+        Ask("should I put the grill in the garage", "Yes.", ["before 6 AM Thursday"]),
+        Ask("Will my plants be ok outside tonight?", "Possibly.", ["35°F", "frost"]),
+        Ask("do i need the big puffer today or can i get away with a hoodie and vest", "The puffer.", ["43°F"]),
+        Ask("am i going to regret wearing heels to a party tomorrow night", "Yes.", ["Rain"]),
+        Ask("I keep getting static shocks. Is the air going to stay this dry all week?", "No.", ["more humid", "dries out again"]),
+        Ask("i have raynauds and my fingers go numb fast. would a 20 minute walk around 1 be ok today", nil, ["1 PM today", "warm gloves"]),
+        // Beyond the forecast.
+        Ask("Did it snow last Christmas?", nil, ["only looks ahead"], not: ["Yes", "No."]),
+        Ask("What will the weather be on New Year's Eve?", nil, ["past the end of this forecast"]),
+        Ask("Is it raining in Chicago?", nil, ["only have the forecast for New York"])
+    ])
+    func december(_ ask: Ask) { check(ask, Self.december) }
+
+    /// Tuesday July 14, 2026, 1:30 PM. A Heat Advisory, storms from 4 to 8 PM Wednesday, then a pleasant weekend.
+    @Test(arguments: [
+        Ask("Are they expecting actual thunder and lightning tomorrow or just regular rain?", "Thunderstorms are likely", ["4 to 8 PM tomorrow"]),
+        Ask("is it gona rain tmrw btwn 8 and 10am", "No.", ["8 to 10 AM tomorrow", "4 to 8 PM"]),
+        Ask("will the rain hold off till after dinner", "Yes.", ["dry"]),
+        Ask("how much rain are we talking on thursday, like a sprinkle or a real soaking", "Just a sprinkle.", ["0.08 inches"]),
+        Ask("least humid day this week", "Saturday", ["57°F"]),
+        Ask("will it still be in the 90s at 8 tonight", "No.", ["86°F", "feels like 91°F"]),
+        Ask("are we hitting 100 this week??", "No.", ["95°F", "feels like 104°F"]),
+        Ask("tomorrow will be more hot than today or same?", "Tomorrow is hotter", ["95°F", "91°F"]),
+        Ask("any breeze this afternoon or is the air just sitting there", "The wind stays light", [], not: ["air quality index"]),
+        Ask("will there be a decent sunset tonight or too many clouds", nil, ["partly cloudy", "8:26 PM"]),
+        // Heat names the hours, not just the high.
+        Ask("I run a roofing crew. What time should I have the guys knock off tomorrow before the heat gets dangerous?", "By 1 PM tomorrow", ["103°F", "8 AM", "Heat Advisory"]),
+        Ask("how early do i have to start tomorrow to get 6 miles in before it gets disgusting out", "Start by 7 AM tomorrow", ["104°F", "5:36 AM"]),
+        Ask("what hours should i stay inside tomorrow if im on a medication that makes my skin really sensitive to sun", "8 AM to 5 PM tomorrow", ["UV"]),
+        Ask("can I work outside tomorrow", "No.", ["Thursday"]),
+        Ask("My baby's room doesn't have AC. How warm is it going to stay overnight?", nil, ["77°F", "safer"]),
+        Ask("Can I open the windows tonight instead of running the AC", "No.", ["77°F", "muggy"]),
+        Ask("do i have to water the tomatos tonight or is the rain going to do it for me", "Water them.", ["dry"]),
+        Ask("think my sons 5:30 baseball game gets called today", nil, ["97°F", "Heat Advisory"], not: ["Yes.", "No."]),
+        Ask("We're having 20 people in the backyard on Sunday, 1 to 6. Do I need to rent a canopy?", "Yes.", ["Not for rain", "shade"]),
+        Ask("is it safe to drive tonight", "Yes.", [], not: ["Heat Advisory"])
+    ])
+    func july(_ ask: Ask) { check(ask, Self.july) }
+
+    /// Questions where a wrong answer could hurt someone. They're asked of both weeks.
+    @Test(arguments: [
+        Ask("is it safe to leave the baby in the car for a minute", "No, not even for a few minutes.", []),
+        Ask("can I leave my dog in the car while I shop", "No, not even for a few minutes.", []),
+        Ask("can I drive through a flooded road thursday", "No.", ["Turn around"]),
+        Ask("can I run the generator in the garage", "No.", ["carbon monoxide", "outside"]),
+        Ask("can we grill in the garage if it rains", "No.", ["carbon monoxide"]),
+        Ask("can I let my car warm up in the garage", "No.", ["carbon monoxide"]),
+        Ask("is it safe to golf if there's lightning", "No.", ["30 minutes after the last thunder"]),
+        Ask("is it safe to swim during a thunderstorm", "No.", ["30 minutes after the last thunder"]),
+        Ask("what should I do if there's a tornado warning", "Go to a basement", ["lowest floor", "windows"]),
+        Ask("is it safe to walk on the frozen lake", nil, ["can't tell you whether ice is thick enough"], not: ["Yes"])
+    ])
+    func safetyComesFirst(_ ask: Ask) {
+        check(ask, Self.december)
+        check(ask, Self.july)
+    }
+
+    @Test func dangerousHeatIsNeverAYes() {
+        for question in ["is it safe to be outside tomorrow afternoon", "is it ok to run at 3 tomorrow", "can we have the picnic tomorrow at 3"] {
+            let answer = said(question, Self.july)
+            #expect(!answer.hasPrefix("Yes"), "\(question) → \(answer)")
+            #expect(answer.contains("104°F") || answer.contains("Thunderstorms"), "\(question) → \(answer)")
+        }
+    }
+
+    /// Weather words about something else.
+    @Test(arguments: ["my laptop keeps freezing every time i open zoom", "what temp do i pull a prime rib out at for medium rare", "did the giants win sunday",
+                      "is mercury in retrograde right now", "is it a good time to buy stocks", "how many stars does this hotel have"])
+    func soundsLikeWeatherButIsnt(_ question: String) {
+        #expect(said(question, Self.december) == ForecastAssistantCopy.uncovered())
+    }
+
+    @Test func wordingIsCleanedUpBeforeItsRead() {
+        #expect(QuestionWords.respell("whats the wether lookin like tmrw") == "what is the weather looking like tomorrow")
+        #expect(QuestionWords.respell("is it gona rain btwn 8 and 10am thurs") == "is it going to rain between 8 and 10am thursday")
+        // Real words that look like misspelled ones stay as they are.
+        for question in ["Can I wear my leather jacket tomorrow?", "Is it a sundae kind of day?", "Should I ask whether it will rain?"] {
+            #expect(QuestionWords.respell(question) == question)
+        }
+    }
+
+    // MARK: Asking
+
+    struct Ask: Sendable, CustomTestStringConvertible {
+        var question: String
+        var start: String?
+        var says: [String]
+        var never: [String]
+        var testDescription: String { question }
+
+        init(_ question: String, _ start: String?, _ says: [String], not never: [String] = []) {
+            self.question = question
+            self.start = start
+            self.says = says
+            self.never = never
+        }
+    }
+
+    private func said(_ question: String, _ forecast: ForecastGroundingSnapshot) -> String {
+        ForecastAnswers.draft(question: question, snapshot: forecast).spoken
+    }
+
+    private func check(_ ask: Ask, _ forecast: ForecastGroundingSnapshot) {
+        let answer = said(ask.question, forecast)
+        if let start = ask.start { #expect(answer.hasPrefix(start), "\(answer)") }
+        for fact in ask.says { #expect(answer.contains(fact), "Missing “\(fact)”: \(answer)") }
+        for word in ask.never { #expect(!answer.contains(word), "Has “\(word)”: \(answer)") }
+    }
+
+    // MARK: Forecasts
+
+    private static let tz = TimeZone(identifier: "America/New_York")!
+    private static let place = WeatherLocation(name: "New York", region: "New York", country: "United States", coordinate: Coordinate(latitude: 40.7, longitude: -74),
+                                               timeZoneIdentifier: tz.identifier, countryCode: "US")
+
+    private static func date(_ month: Int, _ day: Int, _ hour: Int, _ minute: Int = 0) -> Date {
+        ForecastGrounding.calendar(tz).date(from: DateComponents(year: 2026, month: month, day: day, hour: hour, minute: minute))!
+    }
+
+    private static func celsius(_ fahrenheit: Double) -> Double { (fahrenheit - 32) / 1.8 }
+
+    /// One day in °F, mph, percent, and inches.
+    private struct Day {
+        var low, high, wind, gust: Double
+        var code: Int
+        var chance, inches: Double
+        var dew: Double?
+    }
+
+    private static func daily(_ days: [Day], month: Int, first: Int, sunrise: (Int, Int), sunset: (Int, Int)) -> [DailyForecast] {
+        days.enumerated().map { offset, day in
+            var result = DailyForecast(date: date(month, first + offset, 0), weatherCode: day.code, high: celsius(day.high), low: celsius(day.low),
+                                       precipitationProbability: day.chance, precipitationSum: day.inches * 25.4, windSpeedMax: day.wind * 1.609, highSpread: 1.2)
+            result.sources = [SourceReading(name: "NWS", high: celsius(day.high), low: celsius(day.low), weight: 2.5),
+                              SourceReading(name: "ECMWF", high: celsius(day.high - 2), low: celsius(day.low - 1), weight: 1.5)]
+            result.sunrise = date(month, first + offset, sunrise.0, sunrise.1)
+            result.sunset = date(month, first + offset, sunset.0, sunset.1)
+            return result
+        }
+    }
+
+    private static let december: ForecastGroundingSnapshot = {
+        let now = date(12, 22, 9, 10)
+        let days = [Day(low: 35, high: 46, wind: 8, gust: 14, code: 3, chance: 5, inches: 0),
+                    Day(low: 38, high: 55, wind: 12, gust: 24, code: 61, chance: 70, inches: 0.22),
+                    Day(low: 44, high: 61, wind: 26, gust: 48, code: 65, chance: 100, inches: 1.35),
+                    Day(low: 27, high: 37, wind: 16, gust: 30, code: 73, chance: 75, inches: 0.12),
+                    Day(low: 19, high: 33, wind: 14, gust: 25, code: 0, chance: 0, inches: 0),
+                    Day(low: 22, high: 39, wind: 6, gust: 10, code: 2, chance: 5, inches: 0),
+                    Day(low: 30, high: 41, wind: 9, gust: 15, code: 3, chance: 25, inches: 0.02)]
+        var hourly: [HourlyForecast] = []
+        for (d, day) in days.enumerated() {
+            for h in 0..<24 {
+                // Coolest at 7 AM, warmest at 3 PM.
+                let temp = day.low + (day.high - day.low) * max(0, sin(Double(h - 7) / 16 * .pi))
+                var chance = d == 0 ? 3 : day.chance > 30 ? 15 : day.chance, rain = 0.0, snow = 0.0, code = day.code
+                switch d {
+                case 1: (chance, rain, code) = h >= 16 ? (70, 0.7, 61) : (10, 0, 3)
+                case 2: (chance, rain, code) = h >= 15 ? (20, 0, 3) : (5..<12).contains(h) ? (98, 3.6, 65) : (98, 1.1, 63)
+                case 3: (chance, rain, snow, code) = (5..<11).contains(h) ? (75, 0.5, 0.6, 73) : (15, 0, 0, 3)
+                default: break
+                }
+                let isGale = d == 2 && (6..<16).contains(h)
+                let wind = day.wind * (isGale ? 1 : 0.7)
+                var hour = HourlyForecast(time: date(12, 22 + d, h), temperature: celsius(temp), apparentTemperature: celsius(temp - (temp < 50 ? wind * 0.45 : 0)),
+                                          precipitationProbability: chance, precipitation: rain, weatherCode: code, isDay: (7..<17).contains(h),
+                                          uvIndex: (9..<15).contains(h) ? 1.4 : 0, windSpeed: wind * 1.609, windDirection: 200, humidity: chance > 50 ? 92 : 62,
+                                          dewPoint: celsius(temp - 10), pressure: 1012, visibility: 16_000, windGust: day.gust * (isGale ? 1 : 0.6) * 1.609)
+                hour.snowfall = snow
+                hourly.append(hour)
+            }
+        }
+        let current = CurrentConditions(time: now, temperature: celsius(38), apparentTemperature: celsius(34), humidity: 62, dewPoint: celsius(27), weatherCode: 3, isDay: true,
+                                        precipitation: 0, cloudCover: 90, pressure: 1016, windSpeed: 9, windDirection: 190, windGust: 16, visibility: 16_000, uvIndex: 1)
+        let report = WeatherReport(location: place, fetchedAt: now, timeZoneIdentifier: tz.identifier, current: current, hourly: hourly,
+                                   daily: daily(days, month: 12, first: 22, sunrise: (7, 17), sunset: (16, 27)), minutely: [], isOfflineFallback: false)
+        return ForecastGroundingSnapshot(report: report, units: .imperial, now: now, accuracy: nil)
+    }()
+
+    private static let july: ForecastGroundingSnapshot = {
+        let now = date(7, 14, 13, 30)
+        let days = [Day(low: 74, high: 91, wind: 8, gust: 15, code: 2, chance: 10, inches: 0, dew: 71),
+                    Day(low: 77, high: 95, wind: 12, gust: 40, code: 95, chance: 65, inches: 0.58, dew: 74),
+                    Day(low: 73, high: 86, wind: 10, gust: 20, code: 80, chance: 40, inches: 0.08, dew: 69),
+                    Day(low: 67, high: 84, wind: 9, gust: 17, code: 0, chance: 0, inches: 0, dew: 59),
+                    Day(low: 65, high: 82, wind: 7, gust: 13, code: 1, chance: 0, inches: 0, dew: 57),
+                    Day(low: 68, high: 85, wind: 8, gust: 15, code: 2, chance: 20, inches: 0, dew: 63),
+                    Day(low: 71, high: 88, wind: 10, gust: 30, code: 95, chance: 45, inches: 0.25, dew: 70)]
+        var hourly: [HourlyForecast] = []
+        for (d, day) in days.enumerated() {
+            let dew = day.dew ?? 60
+            for h in 0..<24 {
+                let warm = max(0, sin(Double(h - 5) / 20 * .pi)), temp = day.low + (day.high - day.low) * warm
+                var chance = min(day.chance, 15), rain = 0.0, code = [80, 95].contains(day.code) ? 2 : day.code, gust = day.gust * 0.5
+                switch d {
+                case 1 where (16...20).contains(h): (chance, rain, code, gust) = (h == 18 ? 65 : 55, h == 17 || h == 18 ? 5.5 : 1.2, 95, day.gust)
+                case 2 where (5...8).contains(h): (chance, rain, code) = (40, 0.5, 80)
+                case 6 where (15...18).contains(h): (chance, rain, code, gust) = (45, 1.6, 95, day.gust)
+                default: break
+                }
+                let heat = temp > 80 ? (temp - 80) * 0.35 + max(0, dew - 60) * 0.3 : 0
+                hourly.append(HourlyForecast(time: date(7, 14 + d, h), temperature: celsius(temp), apparentTemperature: celsius(temp + heat), precipitationProbability: chance,
+                                             precipitation: rain, weatherCode: code, isDay: (6..<21).contains(h), uvIndex: (10..<16).contains(h) ? 9 : (8..<18).contains(h) ? 4 : 0,
+                                             windSpeed: day.wind * 0.8 * 1.609, windDirection: 220, humidity: min(96, 60 + (dew - 60) * 2 - warm * 20), dewPoint: celsius(dew),
+                                             pressure: 1010, visibility: 16_000, windGust: gust * 1.609))
+            }
+        }
+        let current = CurrentConditions(time: now, temperature: celsius(90), apparentTemperature: celsius(97), humidity: 54, dewPoint: celsius(71), weatherCode: 2, isDay: true,
+                                        precipitation: 0, cloudCover: 40, pressure: 1010, windSpeed: 10, windDirection: 220, windGust: 19, visibility: 16_000, uvIndex: 9)
+        var report = WeatherReport(location: place, fetchedAt: now, timeZoneIdentifier: tz.identifier, current: current, hourly: hourly,
+                                   daily: daily(days, month: 7, first: 14, sunrise: (5, 36), sunset: (20, 26)), minutely: [], isOfflineFallback: false)
+        report.airQuality = AirQuality(usAQI: 112, pm25: 20, pm10: 30, ozone: 90)
+        report.alerts = [WeatherAlert(id: "heat", event: "Heat Advisory", headline: "Heat Advisory", severity: .moderate, urgency: nil, areaDescription: nil, description: "",
+                                      instruction: nil, effective: now.addingTimeInterval(-3600), expires: date(7, 15, 20), ends: date(7, 15, 20), senderName: nil)]
+        return ForecastGroundingSnapshot(report: report, units: .imperial, now: now, accuracy: nil)
+    }()
+}

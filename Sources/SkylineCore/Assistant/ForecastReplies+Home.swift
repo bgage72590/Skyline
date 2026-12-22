@@ -32,12 +32,12 @@ extension ForecastReplies {
         // "Will my plants be ok outside?" hopes for no.
         if q.asksFine, !q.has(#"\b(should|need|have to|cover\w*|protect\w*)\b"#) {
             if low.hour.temperature <= 0 { return say(.no, "It drops to \(low.text), so cover them or bring them in before then") }
-            return f(low.hour.temperature) <= 36.5 ? say(.maybe, "It drops to \(low.text), and frost can form at 36°F or below, so cover them if they're tender")
+            return f(low.hour.temperature) <= 36.5 ? say(.maybe, "It drops to \(low.text), and frost can form at \(mark(36)) or below, so cover them if they're tender")
                 : say(.yes, "The coldest it gets is \(low.text)")
         }
         if low.hour.temperature <= 0 { return say(.yes, "It drops to \(low.text), so \(act) before then") }
         // Frost settles on leaves while the air at head height is still a few degrees above freezing.
-        if f(low.hour.temperature) <= 36.5 { return say(.maybe, "It drops to \(low.text), and frost can form at 36°F or below, so \(act) if they're tender") }
+        if f(low.hour.temperature) <= 36.5 { return say(.maybe, "It drops to \(low.text), and frost can form at \(mark(36)) or below, so \(act) if they're tender") }
         return say(.no, isInside ? "They can stay outside" : "They don't need a cover", "The coldest it gets is \(low.text)")
     }
 
@@ -141,8 +141,8 @@ extension ForecastReplies {
             return low.hour.temperature <= 0 ? warns(.yes, "It drops to \(low.text), cold enough to freeze water left in an outside line")
                 : warns(.no, "It stays above freezing \(q.period?.phrase ?? horizon)", "The coldest it gets is \(low.text)")
         }
-        if f(low.hour.temperature) <= 20 { return warns(.maybe, "It drops to \(low.text)", "Pipes are at risk near 20°F, so let a faucet drip and keep heat near any on outside walls") }
-        if low.hour.temperature <= 0 { return warns(.unlikely, "The coldest it gets is \(low.text)", "Pipes usually freeze at about 20°F or below") }
+        if f(low.hour.temperature) <= 20 { return warns(.maybe, "It drops to \(low.text)", "Pipes are at risk near \(mark(20)), so let a faucet drip and keep heat near any on outside walls") }
+        if low.hour.temperature <= 0 { return warns(.unlikely, "The coldest it gets is \(low.text)", "Pipes usually freeze at about \(mark(20)) or below") }
         return warns(.no, "It stays above freezing \(q.period?.phrase ?? horizon)", "The coldest it gets is \(low.text)")
     }
 
@@ -217,18 +217,21 @@ extension ForecastReplies {
               q.has(#"\b(bring|take|put|roll|set|leave|tie|move|secure|blow\w*|fly away|knock\w*|tip\w*|safe)\b"#) else { return nil }
         // "Can I take the trash out tonight?" hopes for calm air. "Should I bring the chairs in?" expects a gale.
         let isPuttingOut = q.has(#"\b(take|put|roll|set|leave|bring)\b.*\b(out|outside|outdoors|curb)\b"#) && !q.has(#"\b(blow\w*|fly away|knock\w*|tip\w*|should i (bring|tie|secure))\b"#)
-        let p = isPuttingOut ? span : stretch
+        var p = isPuttingOut ? span : stretch
+        // Cans that go out at night have to stand until the morning pickup.
+        if p.isNight, q.has(#"\b(trash|garbage|recycling|bins?|cans?|curb)\b"#) { p.end = max(p.end, v.time(day: v.offset(p.start) + 1, hour: 10)) }
         guard let wind = v.wind(p.start, p.end) else { return nil }
+        let calm = wind.gust < 32 ? "The wind stays light" : "The wind shouldn't be strong enough to blow things around"
         if isPuttingOut {
             let wet = spells(in: p).first.map { v.says(shown($0, p), chance: $0.chance) }
             if wind.gust >= 56 { return say(.no, "Gusts reach \(v.speed(wind.gust))\(wind.gustAt.map { " around \(v.at($0))" } ?? ""), enough to blow things around", wet) }
-            return say(.yes, "The wind stays light \(p.phrase), \(lightly(wind))", wet)
+            return say(.yes, "\(calm) \(p.phrase), \(lightly(wind))", wet)
         }
         guard wind.gust >= 56, let strong = v.gusty(p.start, p.end, over: 56) else {
-            return warns(.no, "The wind stays light \(q.period?.phrase ?? horizon), \(lightly(wind))", spells(in: p).first.map { v.says(whole($0), chance: $0.chance) })
+            return warns(.no, "\(calm) \(q.period?.phrase ?? horizon), \(lightly(wind))", spells(in: p).first.map { v.says(whole($0), chance: $0.chance) })
         }
         let when = strong.0 == strong.1 ? "around \(v.at(strong.0))" : "from \(v.range(strong.0, strong.1))"
-        let isAct = q.has(#"\b(should|need|have to|bring|take|put|tie|move|secure)\b"#)
+        let isAct = q.has(#"\b(should|need|have to|bring|take|put|tie|move|secure)\b"#) && !q.has(#"\b(blow\w*|fly away|knock\w*|tip\w*)\b"#)
         return warns(.yes, isAct && strong.0 > v.now.addingTimeInterval(3600) ? "Do it before \(v.at(strong.0))" : nil, "Gusts reach \(v.speed(wind.gust)), strongest \(when)")
     }
 }
