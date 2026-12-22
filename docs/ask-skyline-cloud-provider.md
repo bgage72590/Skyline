@@ -5,8 +5,8 @@ Ask Skyline writes its own answers from the forecast. Apple's on-device `SystemL
 ## How a question is answered
 
 1. `AskQuestion` turns the typed question into plain words and the time it is about ("rain sat 5ish" is rain, Saturday around 5 PM).
-2. `ForecastReplies` answers from the blended forecast. Its rules are tried in order, with safety questions first. `ForecastVoice` finds the rain, wind, and sky they talk about.
-3. A few topics still go to the older rules in `ForecastAnswerForms` and `ForecastTopics`. `ForecastAnswers.isOlderTopic` lists them.
+2. `ForecastReplies` answers from the blended forecast. Its rules are tried in order. The few topics that a word or two settles come first (`settledByWords()`: a definition, pollen, salted roads, how sure the forecast is), then safety questions, then everything else. `ForecastVoice` finds the rain, wind, and sky they talk about.
+3. With no forecast to answer from, `withoutForecast()` says what's missing.
 4. Only a question none of those settle goes to the model. The model gets the question and fills in `AskReading`: whether it is a plan, how much warmth it needs, and whether wind, clouds, or the dark matter. `ForecastReplies` then writes the answer from that.
 
 The model never sees the forecast and never writes a word of the answer, so it has no numbers to get wrong. If it fails, or takes longer than 8 seconds, Skyline's own answer is shown.

@@ -203,7 +203,7 @@ public struct QuestionSketch: Sendable, Equatable {
     public var startHour: Int
     public var hours: Int
     public var dayCount: Int
-    /// Which kind of answer the question wants. The model phrases it; it does not pick a different one.
+    /// Which kind of answer the question wants.
     public var focus: QuestionFocus
     /// A finer reading inside that kind: "sunny", "clear", "cloudy", "when", "snow", "ice", "sunrise", "weekend", "nicest".
     public var detail: String
@@ -221,13 +221,9 @@ public struct QuestionSketch: Sendable, Equatable {
         self.detail = detail
         self.form = form
     }
-
-    public var arguments: ForecastToolArguments {
-        ForecastToolArguments(dayOffset: dayOffset, startHour: startHour, hours: hours, dayCount: dayCount, focus: detail)
-    }
 }
 
-/// Turns a question into which tool to call and the window to pass. It does not read the forecast.
+/// Turns a question into what it's about and the hours or days to look at. It does not read the forecast.
 public enum QuestionSketchParser {
     public static func sketch(_ question: String, now: Date, timeZone: TimeZone) -> QuestionSketch {
         let tokens = tokenSet(question)
@@ -883,16 +879,6 @@ public enum QuestionSketchParser {
         "suncreen": "sunscreen", "sunscream": "sunscreen",
         "temprature": "temperature", "tempature": "temperature", "humidty": "humidity"
     ]
-}
-
-enum ForecastAnswerGuard {
-    static func numberValues(in text: String) -> [Double] {
-        guard let regex = try? NSRegularExpression(pattern: #"-?\d+(?:\.\d+)?"#) else { return [] }
-        let ns = text as NSString
-        return regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).compactMap {
-            Double(ns.substring(with: $0.range))
-        }
-    }
 }
 
 public struct ForecastAssistantTurn: Sendable, Equatable {

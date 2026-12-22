@@ -30,6 +30,131 @@ extension ForecastReplies {
         return nil
     }
 
+    // MARK: Settled by a word or two
+
+    /// What a word means, why it's windy, how sure the forecast is, pollen, a snowblower, salted roads, and weekdays against
+    /// the weekend. `QuestionSketchParser` knows these by their words, so they're answered before any other rule looks.
+    func settledByWords() -> Reply? {
+        let asked = QuestionSketchParser.sketch(q.original, now: v.now, timeZone: v.timeZone)
+        switch asked.focus {
+        // What a chance means, and why it feels hotter than it says, have real answers.
+        case .explanation where explain() == nil: return meaning()
+        case .confidence where !q.has(#"\b(rain\w*|snow\w*|storm\w*|wind\w*)\b"#) && !(q.period == nil && q.has(#"\b(accura\w*|reliab\w*|trust\w*)\b"#)): return howSure()
+        case .conditions where asked.detail == "pollen": return say(nil, "Pollen isn't in this forecast, so I can't say how allergies will be")
+        case .outdoor where asked.detail == "snowblower": return snowblower()
+        case .outdoor where asked.detail == "roads" && q.has(#"\b(salted|plow\w*)\b"#): return plowed()
+        case .comparison where q.has(#"\bweekdays?\b"#): return weekendAgainstWeekdays()
+        default: return nil
+        }
+    }
+
+    /// The hours and days the parser picks for a question, straight from the forecast. Dates and holidays are plain weekdays by now.
+    private var picked: (sketch: QuestionSketch, hours: [HourlyForecast], days: [DailyForecast]) {
+        let s = QuestionSketchParser.sketch(q.reading.question, now: v.now, timeZone: v.timeZone), report = v.snapshot.report
+        let isDays = s.dayCount > 1 || s.hours >= 24, end = s.dayOffset + s.dayCount
+        let from = isDays ? v.start(ofDay: s.dayOffset) : v.time(day: s.dayOffset, hour: s.startHour)
+        let to = isDays ? v.start(ofDay: end) : from.addingTimeInterval(Double(s.hours) * 3600)
+        return (s, report.hourly.filter { $0.time >= from && $0.time < to }, report.daily.filter { (s.dayOffset..<end).contains(v.offset($0.date)) })
+    }
+
+    /// Those hours, without any that ended more than half an hour ago.
+    private var stillAhead: [HourlyForecast] {
+        let (s, hours, _) = picked
+        return s.dayOffset > 0 ? hours : hours.filter { $0.time >= v.now.addingTimeInterval(-1800) }
+    }
+
+    /// "What is a dew point?", "why is it so windy?" A definition, or what the forecast shows, because it never gives a cause.
+    func meaning() -> Reply {
+        let now = v.snapshot.report.current
+        if q.has(#"\b(dew|dewpoint)\b"#) {
+            return say(nil, "The dew point is the temperature the air has to cool to before dew forms", now.dewPoint.map { "Right now it's about \(v.temp($0))\(MenuSummary.comfort(dewPointC: $0).map { ", which is \($0.lowercased())" } ?? "")" })
+        }
+        if q.has(#"\bchill\b"#) { return say(nil, "Wind chill is how much colder it feels when the wind pulls heat away", "Right now it feels like about \(v.temp(now.apparentTemperature))") }
+        if q.has(#"\b(uv|ultraviolet)\b"#) {
+            return say(nil, "The UV index measures ultraviolet light, and how quickly it can burn skin", now.uvIndex.map { "Right now it's about \(Int($0.rounded())) (\(UVScale.category($0).lowercased()))" })
+        }
+        if q.has(#"\bpollen\b"#) { return say(nil, "Pollen isn't in this forecast, so I can't say what the count means here") }
+        if q.has(#"\b(wind|windy|gusts?)\b"#) { return say(nil, "The forecast doesn't say why it's windy", windThen()) }
+        if q.has(#"\b(rain|raining)\b"#) {
+            guard let wet = stillAhead.first(where: { ($0.precipitationProbability ?? 0) >= Double(ForecastVoice.possible) || ($0.precipitation ?? 0) >= ForecastRainRules.amountMillimetres }) else {
+                return say(nil, "The forecast doesn't say why", "No rain shows up in that part of the forecast")
+            }
+            return say(nil, "The forecast doesn't say why it's raining", "Rain is likely near \(ForecastClock.hour(wet.time, v.timeZone)), with about \(v.percent(Int((wet.precipitationProbability ?? 0).rounded()))) chance")
+        }
+        if q.has(#"\b(humid|humidity|muggy)\b"#) {
+            return say(nil, "The forecast doesn't say why it's humid", now.dewPoint.map { "The dew point is about \(v.temp($0)) right now, which is \(MenuSummary.comfort(dewPointC: $0)?.lowercased() ?? "as it is")" })
+        }
+        return say(nil, "The forecast doesn't say why", "I can describe what it shows, not the cause")
+    }
+
+    /// 20 mph.
+    static let strongWind = 32.18688
+
+    /// "Wind Tuesday 2 PM–7 PM is 10 to 20 mph. Gusts 30 mph", or when it's strong over a week.
+    private func windThen() -> String {
+        let (s, hours, _) = picked
+        func day(_ date: Date) -> String { ForecastClock.weekdayLong(date, v.timeZone) }
+        func clock(_ date: Date) -> String { ForecastClock.hour(date, v.timeZone) }
+        if s.dayCount > 1 {
+            let windy = hours.filter { ($0.windSpeed ?? 0) >= Self.strongWind && (s.dayOffset > 0 || $0.time > v.now.addingTimeInterval(-3600)) }
+            func part(_ date: Date) -> String { "\(v.offset(date) == 0 ? "this" : v.offset(date) == 1 ? "tomorrow" : day(date)) \(v.part(date))" }
+            guard let first = windy.first?.time, let last = windy.last?.time, let peak = windy.compactMap(\.windSpeed).max() else { return "No wind at or above \(v.speed(Self.strongWind)) shows up in this forecast" }
+            return "Wind reaches \(v.speed(peak)) \(first == last ? part(first) : "from \(part(first)) to \(part(last))")"
+        }
+        let speeds = hours.compactMap(\.windSpeed)
+        guard let low = speeds.min(), let high = speeds.max(), let first = hours.first?.time, let last = hours.last?.time else { return "Wind isn't in this forecast" }
+        let name = s.hours >= 24 ? (v.offset(first) == 0 ? "today" : v.offset(first) == 1 ? "tomorrow" : day(first))
+            : "\(day(first)) \(clock(first))" + (first == last ? "" : "–\(v.offset(first) == v.offset(last) ? "" : "\(day(last)) ")\(clock(last))")
+        let range = [low, high].map { "\(Int(v.units.speed($0).rounded()))" }, gust = hours.compactMap(\.windGust).max() ?? 0
+        return "Wind \(name) is \(range[0] == range[1] ? range[0] : range.joined(separator: " to ")) \(v.units.speedUnit)\(gust > high + 0.5 ? ". Gusts \(v.speed(gust))" : "")"
+    }
+
+    /// "How sure are you about Saturday?" How far apart the models are on that day's temperatures, or on its rain.
+    private func howSure() -> Reply {
+        let offset = picked.sketch.dayOffset
+        guard let day = v.snapshot.report.daily.first(where: { v.offset($0.date) == offset }) else { return say(nil, "I don't have a confidence reading for that day") }
+        let insight = ForecastInsight.confidence(day: day, hourly: v.snapshot.report.hourly, timeZone: v.timeZone, now: v.now, hourLabel: { ForecastClock.hour($0, v.timeZone) },
+                                                 delta: { Int(v.units.temperatureDelta($0).rounded()) }, modelSeries: v.report.modelSeries)
+        let lead = switch insight.level {
+        case .low: "Not very sure"
+        case .medium: "Somewhat sure"
+        case .high: "Fairly sure"
+        case nil: "I can't say how sure to be"
+        }
+        return say(nil, "\(lead) about \(offset == 0 ? "today" : offset == 1 ? "tomorrow" : ForecastClock.weekdayLong(day.date, v.timeZone))", insight.reason.map { reason in
+            switch reason {
+            case ForecastConfidence.onlyOneForecast: "There's only one forecast for that day"
+            case ForecastConfidence.notEnoughOfTodayLeft: "There isn't enough of the day left to judge"
+            default: "The \(reason.lowercasedFirst.replacingOccurrences(of: #"\d+°"#, with: "about $0", options: .regularExpression))"
+            }
+        })
+    }
+
+    /// Buying one is about the winter, and the forecast is only about the week.
+    private func snowblower() -> Reply {
+        let (hours, days) = (stillAhead, picked.days), scope = "but this forecast can't tell you about the whole winter"
+        guard !hours.isEmpty || !days.isEmpty else { return say(nil, "I don't have a snow forecast, so I can't say whether you'd want a snowblower") }
+        let snowy = hours.filter(Self.isSnowy), total = snowy.compactMap(\.snowfall).reduce(0, +)
+        guard let start = snowy.first?.time ?? days.first(where: Self.isSnowy)?.date else { return Reply(text: "No. No snow this week, \(scope).", yes: false) }
+        return Reply(text: "Yes. \(total >= 0.1 ? "About \(v.units.snowString(total)) of snow" : "Snow") is coming \(ForecastClock.weekdayLong(start, v.timeZone)), \(scope).", yes: true)
+    }
+
+    /// "Are the roads salted?" The forecast can't know, but it knows whether they need it.
+    func plowed() -> Reply {
+        let (hours, days) = (stillAhead, picked.days), lead = "I can't say whether the roads are salted"
+        func name(_ date: Date) -> String { ForecastClock.weekdayLong(date, v.timeZone) }
+        let icy = hours.first { $0.temperature <= 0 && ($0.condition.category == .snow || ($0.precipitation ?? 0) >= 0.2) }?.time
+        let snowy = hours.first(where: Self.isSnowy)?.time ?? days.first(where: Self.isSnowy)?.date
+        let trouble = icy.map { "Ice shows up \(name($0))" } ?? snowy.map { "Snow is coming \(name($0))" }
+        // The coldest hour, unless a day card goes lower.
+        let day = days.min { $0.low < $1.low }, hour = hours.map(\.temperature).min().flatMap { $0 <= day?.low ?? $0 ? $0 : nil }
+        guard let cold = hour.map(v.temp) ?? day.map({ "\(v.temp($0.low)) on \(name($0.date))" }) else { return say(nil, lead, "This forecast doesn't include those hours") }
+        return say(nil, lead, trouble ?? "No ice shows up, and the coldest temperature is about \(cold)", trouble == nil ? nil : "The coldest temperature is about \(cold)")
+    }
+
+    private static func isSnowy(_ hour: HourlyForecast) -> Bool { hour.condition.category == .snow || (hour.snowfall ?? 0) >= 0.1 }
+    private static func isSnowy(_ day: DailyForecast) -> Bool { day.condition.category == .snow || (day.snowfallSum ?? 0) >= 0.1 }
+
     // MARK: What the forecast can't say
 
     func limits() -> Reply? {

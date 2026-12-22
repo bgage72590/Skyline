@@ -107,6 +107,30 @@ extension ForecastReplies {
         }
     }
 
+    // MARK: The weekend against the weekdays
+
+    /// "Is the weekend wetter than the weekdays?" The highest chance of rain on each side, from the day cards.
+    func weekendAgainstWeekdays() -> Reply? {
+        guard q.has(#"\bweekend\b"#) else {
+            // "Is Monday better than the other weekdays?" But two named days, or today against tomorrow, have rules of their own.
+            return q.days.count < 2 && !q.has(#"\b(today|tomorrow|yesterday|warmer|colder|hotter|cooler)\b"#) ? say(nil, "I can't compare those from this forecast") : nil
+        }
+        func chance(_ day: DailyForecast) -> Double { day.precipitationProbability ?? 0 }
+        func wettest(_ offsets: Range<Int>, where isIn: (Int) -> Bool = { _ in true }) -> DailyForecast? {
+            v.report.daily.filter { offsets.contains(v.offset($0.date)) && isIn(v.calendar.component(.weekday, from: $0.date)) && $0.precipitationProbability != nil }.max { chance($0) < chance($1) }
+        }
+        let weekend = QuestionSketchParser.weekendSpan(now: v.now, timeZone: v.timeZone)
+        // Sunday is 1 and Saturday is 7.
+        guard let best = wettest(weekend.offset..<weekend.offset + weekend.count), let worst = wettest(0..<7, where: { (2...6).contains($0) }) else {
+            return say(nil, "I can't compare the weekend and the weekdays from this forecast")
+        }
+        let off = chance(best), on = chance(worst), isWetter = off > on + 1
+        let fact = isWetter ? "The weekend is wetter than the weekdays. The weekend's rain chance reaches about \(Int(off.rounded()))%, and the weekdays peak at about \(Int(on.rounded()))%"
+            : "The weekdays are wetter than the weekend. \(ForecastClock.weekdayLong(worst.date, v.timeZone))'s rain chance is about \(Int(on.rounded()))%, and the weekend's highest is about \(Int(off.rounded()))%"
+        guard q.has(#"\bwetter\b"#) else { return say(nil, fact) }
+        return Reply(text: "\(isWetter ? "Yes" : "No"). \(fact).", yes: isWetter)
+    }
+
     // MARK: Counting and finding days
 
     /// "How many more days over 90?", "does it get above 40 any afternoon this week?", "will we see any sun at all?"
