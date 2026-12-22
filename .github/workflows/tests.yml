@@ -11,15 +11,18 @@ on:
       model_probe:
         type: boolean
         default: false
+      icon_test:
+        type: boolean
+        default: false
       reuse_run:
         type: string
         default: ""
 concurrency:
-  group: tests-${{ github.ref }}-${{ (inputs.mac_check || inputs.model_probe) && github.sha || 'tests' }}
+  group: tests-${{ github.ref }}-${{ (inputs.mac_check || inputs.model_probe || inputs.icon_test) && github.sha || 'tests' }}
   cancel-in-progress: true
 jobs:
   swift-test:
-    if: ${{ !inputs.mac_check && !inputs.model_probe }}
+    if: ${{ !inputs.mac_check && !inputs.model_probe && !inputs.icon_test }}
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -129,6 +132,18 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { path: dl, merge-multiple: true, run-id: "${{ inputs.reuse_run || github.run_id }}", github-token: "${{ github.token }}" }
       - run: for f in dl/*.tgz; do tar xzf "$f"; done; ls apps; ci/ci-maccheck/${{ matrix.cmd }}
+  icon-test:
+    if: ${{ inputs.icon_test }}
+    strategy:
+      fail-fast: false
+      matrix: { os: [xcode-27, macos-26] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ci }
+      - run: ci/ci-maccheck/icontest.sh
   model-probe:
     if: ${{ inputs.model_probe }}
     strategy:
