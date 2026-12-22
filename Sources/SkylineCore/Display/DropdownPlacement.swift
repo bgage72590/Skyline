@@ -119,6 +119,44 @@ public struct DropdownPresentation: Equatable, Sendable {
     }
 }
 
+/// On macOS 27 the menu bar belongs to another process. While the dropdown is open, a click on the
+/// icon begins no session, ends no session, and never calls the button's action: all Skyline can see is
+/// a global mouse event. This decides when such a click closes the dropdown.
+public struct DropdownIconPress: Equatable, Sendable {
+    private var shownAt: Double?
+    private var pressed = false
+
+    public init() {}
+
+    /// The status item reaches the top edge of the screen, and a pointer pushed against that edge
+    /// reports exactly `maxY`, so the edges count as the icon.
+    public static func isOnIcon(x: Double, y: Double, status: DropdownBox) -> Bool {
+        x >= status.minX && x <= status.maxX && y >= status.minY && y <= status.maxY
+    }
+
+    public mutating func shown(at uptime: Double) {
+        shownAt = uptime
+        pressed = false
+    }
+
+    public mutating func hidden() {
+        shownAt = nil
+        pressed = false
+    }
+
+    /// `began` is the event's own time. The click that opened the dropdown began before it was shown, so
+    /// it never counts, even when its event arrives late.
+    public mutating func mouseDown(at began: Double, onIcon: Bool) {
+        pressed = onIcon && shownAt.map { began > $0 } == true
+    }
+
+    /// True when this release finishes a click on the icon that should close the dropdown.
+    public mutating func mouseUp(onIcon: Bool) -> Bool {
+        defer { pressed = false }
+        return pressed && onIcon
+    }
+}
+
 /// `cancel()` on an expanded-interface session delivers `sessionEnded`. That callback is the
 /// session we just cancelled, not the user closing the panel a second time. Counting our own
 /// cancels keeps a hotkey-open that had to clear a stuck session from immediately hiding again,

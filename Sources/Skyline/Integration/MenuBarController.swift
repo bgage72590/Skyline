@@ -34,9 +34,10 @@ enum MenuBarActions {
         for command in commands {
             switch command {
             case .show:
-                if !GlobalHotkey.showPanel() { state.open = false }
+                if !GlobalHotkey.showPanel() { state.open = false } else if !visible { MenuBarController.shared.dropdownShown() }
             case .hide:
                 GlobalHotkey.hidePanel()
+                MenuBarController.shared.dropdownHidden()
             case .cancelSession:
                 // Count the cancel before invoking it: a synchronous did-end must be ignored,
                 // or it hides a panel this same call is about to show.
@@ -66,6 +67,8 @@ final class MenuBarController: NSObject {
     /// Bumped when a session begins, and again on the next turn. A button action from that same
     /// click then loses the race and does not close the panel it just opened.
     private var clickGeneration = 0
+    private var iconPress = DropdownIconPress()
+    private var iconMonitor: Any?
 
     @MainActor
     func install() {
@@ -110,11 +113,44 @@ final class MenuBarController: NSObject {
             _ = item.perform(setter, with: self)
             usesExpandedSession = true
         }
-        // On macOS 27 the session delegate opens the panel. The button action is still set:
-        // a click while the session is already expanded is delivered here, not as a new session,
-        // and has to close the panel. The opening click's action is dropped (clickGeneration).
+        // On macOS 27 the session delegate opens the panel, and `dropdownShown` watches for the click
+        // that closes it. The action is still set for keyboard navigation (Return), and in case a later
+        // macOS delivers the closing click here. The opening click's action is dropped (clickGeneration).
         button.target = self
         button.action = #selector(statusClicked)
+    }
+
+    /// macOS 27 tells Skyline nothing when the icon is clicked with the dropdown open (`DropdownIconPress`),
+    /// so watch for that click while it is open. Mouse events need no permission.
+    @MainActor
+    func dropdownShown() {
+        guard usesExpandedSession, iconMonitor == nil else { return }
+        iconPress.shown(at: ProcessInfo.processInfo.systemUptime)
+        iconMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
+            // A global event has no window, so its location is already in screen coordinates.
+            let isDown = event.type == .leftMouseDown, began = event.timestamp, point = event.locationInWindow
+            MainActor.assumeIsolated { self?.iconMouse(isDown: isDown, began: began, point: point) }
+        }
+    }
+
+    @MainActor
+    func dropdownHidden() {
+        if let iconMonitor { NSEvent.removeMonitor(iconMonitor) }
+        iconMonitor = nil
+        iconPress.hidden()
+    }
+
+    @MainActor
+    private func iconMouse(isDown: Bool, began: TimeInterval, point: NSPoint) {
+        guard let frame = item?.button?.window?.frame else { return }
+        let onIcon = DropdownIconPress.isOnIcon(
+            x: point.x, y: point.y,
+            status: DropdownBox(x: frame.origin.x, y: frame.origin.y, width: frame.width, height: frame.height))
+        if isDown {
+            iconPress.mouseDown(at: began, onIcon: onIcon)
+        } else if iconPress.mouseUp(onIcon: onIcon), GlobalHotkey.isPanelOpen {
+            MenuBarActions.perform(.userClose)
+        }
     }
 
     private func currentSession() -> NSObject? {

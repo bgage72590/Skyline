@@ -164,4 +164,40 @@ final class DropdownPlacementTests: XCTestCase {
         XCTAssertEqual(gate.receiveSystemEnd(), .ignore)
         XCTAssertEqual(gate.receiveSystemEnd(), .deliver)
     }
+
+    func testSecondClickOnTheIconClosesAndTheOpeningClickDoesNot() {
+        // The opening click: pressed at 10.00, the panel appears at 10.05, released at 10.12.
+        var press = DropdownIconPress()
+        press.shown(at: 10.05)
+        XCTAssertFalse(press.mouseUp(onIcon: true), "releasing the click that opened it")
+        // The same click again, but its press is delivered after the panel appeared.
+        press.shown(at: 10.05)
+        press.mouseDown(at: 10.00, onIcon: true)
+        XCTAssertFalse(press.mouseUp(onIcon: true), "a late event is still the opening click")
+
+        press.mouseDown(at: 11.5, onIcon: true)
+        XCTAssertTrue(press.mouseUp(onIcon: true), "the second click closes")
+        XCTAssertFalse(press.mouseUp(onIcon: true), "one release closes once")
+    }
+
+    func testOnlyAWholeClickOnTheIconCloses() {
+        var press = DropdownIconPress()
+        press.shown(at: 1)
+        press.mouseDown(at: 2, onIcon: true)
+        XCTAssertFalse(press.mouseUp(onIcon: false), "dragged off the icon")
+        press.mouseDown(at: 3, onIcon: false)
+        XCTAssertFalse(press.mouseUp(onIcon: true), "pressed somewhere else")
+        press.mouseDown(at: 4, onIcon: true)
+        press.hidden()
+        XCTAssertFalse(press.mouseUp(onIcon: true), "already closed another way")
+        press.mouseDown(at: 5, onIcon: true)
+        XCTAssertFalse(press.mouseUp(onIcon: true), "nothing is open")
+    }
+
+    func testIconIncludesTheTopEdgeOfTheScreen() {
+        XCTAssertTrue(DropdownIconPress.isOnIcon(x: 820, y: 900, status: status), "pointer pushed against the top")
+        XCTAssertTrue(DropdownIconPress.isOnIcon(x: 800, y: 876, status: status))
+        XCTAssertFalse(DropdownIconPress.isOnIcon(x: 799, y: 890, status: status))
+        XCTAssertFalse(DropdownIconPress.isOnIcon(x: 820, y: 875, status: status))
+    }
 }
