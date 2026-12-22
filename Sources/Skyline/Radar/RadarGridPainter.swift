@@ -24,21 +24,28 @@ struct RadarGridPicture: @unchecked Sendable {
     }
 }
 
-/// Which paint is still wanted. The map bumps it for every new paint; a queued paint that is no
-/// longer the latest returns without doing any work.
-final class RadarPaintTicket: @unchecked Sendable {
+/// Which queued paint of a frame is still the one to run. A new paint of that frame, or dropping the
+/// generation, makes the previous one report false before it starts.
+final class RadarPaintEpoch: @unchecked Sendable {
     private let lock = NSLock()
-    private var latest = 0
+    private var epoch = 0
+    private var live: [RadarFrameToken: Int] = [:]
 
-    func next() -> Int {
+    func begin(_ token: RadarFrameToken) -> Int {
         lock.lock(); defer { lock.unlock() }
-        latest += 1
-        return latest
+        epoch += 1
+        live[token] = epoch
+        return epoch
     }
 
-    func isCurrent(_ ticket: Int) -> Bool {
+    func isLive(_ token: RadarFrameToken, _ stamp: Int) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        return ticket == latest
+        return live[token] == stamp
+    }
+
+    func invalidateAll() {
+        lock.lock(); defer { lock.unlock() }
+        live.removeAll()
     }
 }
 
@@ -51,18 +58,19 @@ struct RadarGridJob: Sendable {
     var source: RadarPictureSource { sweep != nil ? .level2 : .mrms }
     var site: String { sweep?.site ?? "USCOMP" }
 
-    private static let queue = DispatchQueue(label: "skyline.radar.grid", qos: .userInitiated, attributes: .concurrent)
+    /// One paint at a time. The renderer already spreads its rows across every core; two paints at
+    /// once only fight for those cores.
+    private static let queue = DispatchQueue(label: "skyline.radar.grid", qos: .userInitiated)
 
-    /// Paints off the main thread and off Swift's cooperative pool (the renderer spreads its rows
-    /// over every core itself). Nil when `ticket` was superseded before the paint started, or when
-    /// the frame has nothing to paint.
-    func paint(_ request: RadarRenderRequest, ticket: Int, of tickets: RadarPaintTicket) async -> RadarGridPicture? {
+    /// Paints off the main thread and off Swift's cooperative pool. Nil when `wanted` is false before
+    /// the paint starts, or when the frame has nothing to paint.
+    func paint(_ request: RadarRenderRequest, wanted: @escaping @Sendable () -> Bool) async -> RadarGridPicture? {
         let precip = await Self.precipField(template)
-        guard tickets.isCurrent(ticket) else { return nil }
+        guard wanted() else { return nil }
         let job = self
         return await withCheckedContinuation { done in
             Self.queue.async {
-                guard tickets.isCurrent(ticket) else { done.resume(returning: nil); return }
+                guard wanted() else { done.resume(returning: nil); return }
                 done.resume(returning: job.render(request, precip: precip).flatMap(RadarGridPicture.init))
             }
         }

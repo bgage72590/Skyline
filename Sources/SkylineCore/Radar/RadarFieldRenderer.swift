@@ -67,11 +67,16 @@ public struct RadarRenderRequest: Sendable, Equatable {
     /// Bitmap pixels per view point. Raw keeps the screen's backing scale so gate edges stay crisp.
     /// Smooth uses it too while the data is finer than a point (zoomed out, where it shows more
     /// detail), and 1 once a gate or cell is bigger than a point: the interpolated picture is smooth
-    /// there, and a quarter of the pixels keeps a playing loop cheap.
-    public static func pixelsPerPoint(dataMeters: Double, pointMeters: Double, backingScale: Double, smooth: Bool) -> Double {
+    /// there, and a quarter of the pixels keeps a still, zoomed-in frame cheap.
+    ///
+    /// `playing` is the moving loop (playback or a scrub). It uses at most one pixel per point. The
+    /// frame on screen is painted again at the still-frame scale when the loop stops, so a paused map
+    /// does not stay soft.
+    public static func pixelsPerPoint(dataMeters: Double, pointMeters: Double, backingScale: Double, smooth: Bool,
+                                      playing: Bool = false) -> Double {
         let scale = backingScale.isFinite ? min(3, max(1, backingScale)) : 2
-        guard smooth else { return scale }
-        return pointMeters > dataMeters ? scale : 1
+        let rest = smooth ? (pointMeters > dataMeters ? scale : 1) : scale
+        return playing ? min(rest, 1) : rest
     }
 
     /// Ground metres per map point at a latitude (MapKit's `MKMetersPerMapPointAtLatitude`).
