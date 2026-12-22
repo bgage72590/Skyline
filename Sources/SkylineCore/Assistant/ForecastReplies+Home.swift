@@ -58,8 +58,11 @@ extension ForecastReplies {
         let p = q.period ?? AskPeriod(shape: .days, start: v.now, end: v.start(ofDay: 3), name: "the next two days")
         let rain = spells(in: p).filter { !$0.isFrozen }
         let days = v.dailies(p.start, p.end)
-        // What already fell today counts too.
-        let total = max(rain.map(\.rainMM).reduce(0, +), days.compactMap(\.precipitationSum).reduce(0, +))
+        // What already fell today counts too. Snow on another day doesn't.
+        let left = v.hours(v.now, v.start(ofDay: 1)).compactMap(\.precipitation).reduce(0, +)
+        let fallen = p.start <= v.now ? max(0, (days.first?.precipitationSum ?? 0) - left) : 0
+        let ahead = rain.map(\.rainMM).reduce(0, +)
+        let total = p.shape == .day && p.start > v.now ? max(ahead, days.first?.precipitationSum ?? 0) : ahead + (fallen >= 1 ? fallen : 0)
         if let first = rain.first(where: { $0.isLikely }) ?? rain.first, total >= 4 {
             return say(first.isLikely ? .no : .maybe, v.says(shown(first, p), chance: first.chance), "The total is about \(v.rain(total))\(first.isLikely ? "" : " if it falls")")
         }

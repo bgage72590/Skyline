@@ -149,7 +149,12 @@ extension ForecastReplies {
             || q.has(#"\b(nice|warm|cold|hot|how) (out|outside|is it)\b"#) { return nil }
         // A dog left out all day needs warmer weather than a dog on a walk.
         if a.name == "walking the dog", q.has(#"\b(stay|leave|left|sleep|keep|live)\b.*\b(out|outside|outdoors)\b"#) {
-            let p = q.period ?? AskQuestion.day(0, v)
+            var p = q.period ?? AskQuestion.day(0, v)
+            // "All day" and "while I'm at work" end by evening.
+            if p.shape == .day, q.has(#"\b(all day|during the day|(at|to) work|daytime)\b"#), !q.has(#"\bnight\b"#) {
+                let day = v.offset(p.start), end = v.time(day: day, hour: 20)
+                if end > v.now { p = AskPeriod(shape: p.shape, start: max(v.now, v.time(day: day, hour: 7)), end: end, name: p.name) }
+            }
             let hours = v.hours(p.start, p.end)
             guard let coldest = hours.map(feels).min(), let warmest = hours.map(feels).max() else { return nil }
             let isBad = f(coldest) < 40 || f(warmest) > 85 || !spells(in: p).filter(\.isLikely).isEmpty
@@ -455,20 +460,20 @@ extension ForecastReplies {
             return Option(offset: offset, run: light, works: false, cost: 40 + misfit(a, light) + blocked * 3)
         }
         let first = options[0], second = options[1]
-        let best = first.cost <= second.cost ? first : second, rest = first.cost <= second.cost ? second : first
-        let name = v.day(v.start(ofDay: best.offset)), other = v.day(v.start(ofDay: rest.offset))
+        let winner = first.cost <= second.cost ? first : second, loser = first.cost <= second.cost ? second : first
+        let name = v.day(v.start(ofDay: winner.offset)), other = v.day(v.start(ofDay: loser.offset))
         let isMove = q.has(#"\b(move|switch|change|postpone|push|reschedule|wait|delay|cancel)\b"#)
-        let isClose = best.works == rest.works && abs(best.cost - rest.cost) < 2.5
+        let isClose = winner.works == loser.works && abs(winner.cost - loser.cost) < 2.5
         let lead = isMove ? nil : isClose ? "They look about the same, with a slight edge to \(name)" : "\(name) looks better than \(other)"
-        let day = AskQuestion.day(rest.offset, v)
+        let day = AskQuestion.day(loser.offset, v)
         let wet = spells(in: day).first.map { v.says(shown($0, day), chance: $0.chance) }
         let gust = v.wind(day.start, day.end)?.gust ?? 0
         let windy = gust / 1.609 > a.gust ? "Gusts reach \(v.speed(gust)) \(day.phrase)" : nil
-        let against = wet == nil && windy == nil ? rest.run.isEmpty ? nil : "\(other) is \(conditions(rest.run))" : nil
-        let verdict: Verdict? = isMove ? (best.offset == second.offset ? .yes : .no) : nil
-        let words = say(nil, lead, best.run.isEmpty ? dayLine(AskQuestion.day(best.offset, v)) : "\(name) is \(conditions(best.run))",
-                        best.works ? caution(a, best.run) : a.need.isEmpty ? nil : "Still, \(a.need)", wet, windy, against,
-                        wet == nil && best.works ? around(a, best.run, AskQuestion.day(best.offset, v)) : nil)
+        let against = wet == nil && windy == nil ? loser.run.isEmpty ? nil : "\(other) is \(conditions(loser.run))" : nil
+        let verdict: Verdict? = isMove ? (winner.offset == second.offset ? .yes : .no) : nil
+        let words = say(nil, lead, winner.run.isEmpty ? dayLine(AskQuestion.day(winner.offset, v)) : "\(name) is \(conditions(winner.run))",
+                        winner.works ? caution(a, winner.run) : a.need.isEmpty ? nil : "Still, \(a.need)", wet, windy, against,
+                        wet == nil && winner.works ? around(a, winner.run, AskQuestion.day(winner.offset, v)) : nil)
         return verdict.map { Reply(text: "\($0 == .yes ? "Yes" : "No"). \(words.text)", yes: $0 == .yes) } ?? words
     }
 

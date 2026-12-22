@@ -459,8 +459,10 @@ struct ForecastReplies {
         guard let run = runs.first(where: { $0.count >= 3 }), let from = run.first?.time, let to = run.last?.time else {
             return say(.no, "It stays wet \(p.phrase)", v.says(whole(spell), chance: spell.chance))
         }
-        let closes = to >= p.end.addingTimeInterval(-3700)
-        return say(.yes, closes ? "It's dry after \(v.at(from.addingTimeInterval(-3600)))" : "It's dry from \(v.range(from, to))",
+        // The same clock times the wet stretches use: dry from the hour one ends to the hour the next begins.
+        let closes = to >= p.end.addingTimeInterval(-3700), opens = q.period != nil && from.timeIntervalSince(max(p.start, v.now)) < 3600
+        let ends = from.addingTimeInterval(-3600), begins = to.addingTimeInterval(3600)
+        return say(.yes, opens ? "It's dry until \(v.at(begins))" : closes ? "It's dry after \(v.at(ends))" : "It's dry from \(v.range(ends, begins))",
                    v.says(whole(spell), chance: spell.chance))
     }
 
