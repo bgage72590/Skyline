@@ -16,15 +16,16 @@ P
   codesign -f -s - $a 2>&1 | tail -1
 done
 xcrun vtool -show-build icontest-26 | grep -E "sdk|minos"; xcrun vtool -show-build icontest-27 | grep -E "sdk|minos"
-for run in "26 asis" "27 asis" "26 leave" "27 leave" "26 guard" "27 guard"; do
+for run in "26 watch" "27 watch" "27 asis"; do
   set -- $run; log=$PWD/log-$1-$2.txt; : > "$log"
   open -n IconTest$1.app --stdout "$log" --args $2; sleep 3.2
   p=$(pgrep -f "IconTest$1.app/Contents/MacOS/icontest" | head -1); x=$(grep -o 'ICON [0-9]*' "$log" | awk '{print $2}')
   step() { echo "   ---- $1" >> "$log"; }
   c() { step "$1"; "$TOOL" click "$2" "$3" >/dev/null; sleep 1.3; }
   c "click icon: should open" "$x" 15; c "click icon again: should close" "$x" 15; c "click icon: should open" "$x" 15
-  c "click main window: should close" 400 500; c "click icon: should open" "$x" 15; c "click icon again: should close" "$x" 15
+  c "click main window: should close" 400 500
   step "hotkey: should open"; kill -USR1 "$p"; sleep 1; c "click icon: should close" "$x" 15; c "click icon: should open" "$x" 15
+  c "click icon at the very top edge: should close" "$x" 0; c "click icon: should open" "$x" 15
   kill "$p"; echo "######## sdk $1 mode $2"; cat "$log"; sleep 0.6
 done
 echo "ICONTEST DONE"

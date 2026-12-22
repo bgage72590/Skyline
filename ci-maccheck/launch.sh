@@ -46,6 +46,11 @@ if [ -n "$icon" ]; then
   "$TOOL" click "$icon" 15; sleep 1.6; echo "CLICK $V icon -> $(panel)"
   "$TOOL" click "$icon" 15; sleep 1.4; echo "CLICK $V same icon again (should close) -> $(panel)"
   "$TOOL" click "$icon" 15; sleep 1.6; echo "CLICK $V and once more (should open) -> $(panel)"
+  "$TOOL" click "$icon" 0; sleep 1.6; echo "CLICK $V at the very top edge of the screen (should close) -> $(panel)"
+  for i in 1 2 3; do
+    "$TOOL" click "$icon" 15; sleep 1.2; echo "CLICK $V repeat $i open -> $(panel)"
+    "$TOOL" click "$icon" 15; sleep 1.2; echo "CLICK $V repeat $i close -> $(panel)"
+  done
   echo "ALIVE $V responsive=$(perl -e 'alarm 6; exec @ARGV' osascript -e "tell application id \"$ID\" to get name" 2>&1 | cut -c1-80)"
   [ -s "$O/$V-clicked.jpg" ] && { echo "BEGIN64 $V-clicked"; base64 -i "$O/$V-clicked.jpg" | fold -w 4000; echo; echo "END64 $V-clicked"; }
 fi

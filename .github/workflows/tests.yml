@@ -103,7 +103,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: b225, ref: 882de0f }
           - { name: combined, ref: "${{ github.sha }}" }
     steps:
       - uses: actions/checkout@v4
@@ -123,7 +122,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: launch-b225, cmd: "launch.sh b225" }
           - { name: launch-combined, cmd: "launch.sh combined" }
     name: ${{ matrix.name }}
     steps:

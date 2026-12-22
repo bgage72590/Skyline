@@ -45,7 +45,16 @@ final class Panel: NSPanel { override var canBecomeKey: Bool { true } }
             c.addObserver(forName: name, object: nil, queue: .main) { _ in note(label) }
         }
         NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { e in note("local \(e.type == .leftMouseDown ? "down" : "up") in \(e.window?.className ?? "nil")"); return e }
-        NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { e in note("global \(e.type == .leftMouseDown ? "down" : "up")") }
+        NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] e in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let on = self.item.button?.window?.frame.insetBy(dx: -1, dy: -1).contains(e.locationInWindow) ?? false
+                note("global \(e.type == .leftMouseDown ? "down" : "up") at \(e.locationInWindow) onIcon=\(on) age=\(String(format: "%.3f", ProcessInfo.processInfo.systemUptime - e.timestamp))")
+                guard mode == "watch" else { return }
+                if e.type == .leftMouseDown { self.pressed = on && self.shownAt.map { e.timestamp > $0 } == true }
+                else { let hit = self.pressed && on && self.panel.isVisible; self.pressed = false; if hit { note("  second click"); self.perform("userClose") } }
+            }
+        }
         Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.panel.isVisible != self.lastVisible else { return }
@@ -60,6 +69,8 @@ final class Panel: NSPanel { override var canBecomeKey: Bool { true } }
         } }
     }
     var source: DispatchSourceSignal?
+    var shownAt: Double?
+    var pressed = false
 
     func onIcon() -> Bool { item.button?.window?.frame.contains(NSEvent.mouseLocation) ?? false }
     func resigned() {
@@ -75,6 +86,7 @@ final class Panel: NSPanel { override var canBecomeKey: Bool { true } }
     func show() {
         let f = item.button?.window?.frame ?? .zero
         panel.setFrame(NSRect(x: f.midX - 172, y: f.minY - 404, width: 344, height: 400), display: true)
+        if !panel.isVisible { shownAt = ProcessInfo.processInfo.systemUptime }
         panel.orderFrontRegardless(); panel.makeKey(); note("  show")
     }
     func perform(_ event: String) {
