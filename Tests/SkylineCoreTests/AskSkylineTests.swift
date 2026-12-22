@@ -138,62 +138,48 @@ final class AskSkylineTests: XCTestCase {
         XCTAssertTrue(offline.text.hasPrefix("Saved forecast (offline)."), offline.text)
     }
 
-    func testContextCarriesNoForecastNumbers() {
-        let snapshot = fixture()
-        let context = ForecastContextBuilder.make(question: AskSkylinePresets.questions[0], snapshot: snapshot)
-        XCTAssertTrue(context.prompt.contains("Call rainTiming with dayOffset 0, startHour 15, hours 2."))
-        XCTAssertTrue(context.prompt.contains("Question: Will it rain during my walk at 3?"))
-        XCTAssertTrue(context.prompt.contains("Place: Quartz"))
-        XCTAssertTrue(context.instructions.contains("INSUFFICIENT"))
-        XCTAssertFalse(context.prompt.contains("106"))
-        XCTAssertFalse(context.prompt.contains("41.3"))
-        XCTAssertFalse(context.instructions.contains("106"))
-        XCTAssertFalse(context.instructions.contains("80%"))
-        XCTAssertLessThanOrEqual(context.characterCount, ForecastToolCatalog.preambleCharacterBudget)
-        for tool in ForecastToolName.allCases {
-            XCTAssertLessThan(ForecastToolCatalog.description(for: tool).count, 140)
-        }
-
-        let huge = String(repeating: "a", count: 300) + "ZZZZUNIQUE"
-        let clipped = ForecastContextBuilder.make(question: huge, snapshot: snapshot)
-        XCTAssertFalse(clipped.prompt.contains("ZZZZUNIQUE"))
-        XCTAssertLessThanOrEqual(clipped.characterCount, ForecastToolCatalog.preambleCharacterBudget)
-
-        var alerted = snapshot.report
-        alerted.alerts = [WeatherAlert(
+    /// The model reads the question and nothing else: no place, no numbers, no alert text.
+    func testTheModelSeesOnlyTheQuestion() async {
+        var report = fixture().report
+        report.alerts = [WeatherAlert(
             id: "a", event: "Tornado Warning", headline: "UNIQUEHEADLINE", severity: .extreme,
             urgency: nil, areaDescription: nil, description: "UNIQUEALERTNUM99", instruction: nil,
             effective: now, expires: now.addingTimeInterval(3600), ends: nil, senderName: nil
         )]
-        let withAlert = ForecastContextBuilder.make(
-            question: "Hello",
-            snapshot: ForecastGroundingSnapshot(report: alerted, units: snapshot.units, now: now)
-        )
-        XCTAssertTrue(withAlert.prompt.contains("Tornado Warning"))
-        XCTAssertFalse(withAlert.prompt.contains("UNIQUEALERTNUM99"))
-        XCTAssertFalse(withAlert.prompt.contains("UNIQUEHEADLINE"))
+        let snapshot = ForecastGroundingSnapshot(report: report, units: .imperial, now: now)
+        let model = ScriptedAssistant(reading: AskReading(subject: .plan, isOutdoors: true))
+        _ = await ForecastAssistantSession.ask(
+            question: " Can the roofers work tomorrow? ", snapshot: snapshot, providers: [model], preference: .automatic)
+        XCTAssertEqual(model.prompt, "Question: Can the roofers work tomorrow?")
+        XCTAssertNil(AskReading.instructions.rangeOfCharacter(from: .decimalDigits))
+
+        let huge = String(repeating: "a", count: 300) + "ZZZZUNIQUE"
+        XCTAssertFalse(AskReading.prompt(huge).contains("ZZZZUNIQUE"))
+        XCTAssertLessThanOrEqual(AskReading.prompt(huge).count, 310)
     }
 
-    func testAnswerGuardRejectsNumbersTheToolDidNotState() {
-        XCTAssertTrue(ForecastAnswerGuard.measuresAreInToolText(answer: "Rain is 80% at 3 PM.", toolText: "rain 80% at 3 PM"))
-        XCTAssertFalse(ForecastAnswerGuard.measuresAreInToolText(answer: "Rain is 80% at 4 PM.", toolText: "rain 80% at 3 PM"))
-        XCTAssertFalse(ForecastAnswerGuard.measuresAreInToolText(answer: "Rain is 8%.", toolText: "rain 80%"))
-        XCTAssertFalse(ForecastAnswerGuard.measuresAreInToolText(answer: "It is 99°F.", toolText: "64°F"))
-        XCTAssertTrue(ForecastAnswerGuard.measuresAreInToolText(answer: "It is 64°F.", toolText: "64°F"))
-        XCTAssertTrue(ForecastAnswerGuard.measuresAreInToolText(answer: "Bring a jacket.", toolText: "anything"))
-        XCTAssertTrue(ForecastAnswerGuard.measuresAreInToolText(answer: "Wind 10 mph.", toolText: "wind 10 mph"))
-        XCTAssertFalse(ForecastAnswerGuard.measuresAreInToolText(answer: "Wind 40 mph.", toolText: "wind 10 mph"))
-        XCTAssertTrue(ForecastAnswerGuard.measuresAreInToolText(answer: "About 0.08\" of rain.", toolText: "0.08\""))
-        XCTAssertFalse(ForecastAnswerGuard.measuresAreInToolText(answer: "About 1.00\" of rain.", toolText: "0.08\""))
-        // Formatting and rounding must not throw away a sentence that restates the tool's number.
-        XCTAssertTrue(ForecastAnswerGuard.measuresAreInToolText(answer: "It's 55°F tonight.", toolText: "55°F"))
-        XCTAssertTrue(ForecastAnswerGuard.measuresAreInToolText(answer: "It's 55.0°F tonight.", toolText: "55°F"))
-        XCTAssertTrue(ForecastAnswerGuard.measuresAreInToolText(answer: "It's 55 degrees.", toolText: "55°F"))
-        XCTAssertTrue(ForecastAnswerGuard.measuresAreInToolText(answer: "It's 55°F tonight.", toolText: "55.4°F"))
-        XCTAssertFalse(ForecastAnswerGuard.measuresAreInToolText(answer: "It's 56°F tonight.", toolText: "55.4°F"))
-        XCTAssertTrue(ForecastAnswerGuard.measuresAreInToolText(answer: "About 0.1\" of rain.", toolText: "0.08\""))
-        XCTAssertFalse(ForecastAnswerGuard.measuresAreInToolText(answer: "About 0\" of rain.", toolText: "0.08\""))
-        XCTAssertFalse(ForecastAnswerGuard.measuresAreInToolText(answer: "It is 12 degrees.", toolText: "55°F"))
+    /// However the model reads a question, every number in the answer is the forecast's own.
+    func testNoReadingCanPutANumberInTheAnswerThatTheForecastDoesNotHave() {
+        let snapshot = fixture()
+        let hours = snapshot.report.hourly, days = snapshot.report.daily, units = snapshot.units
+        let temps = hours.flatMap { [$0.temperature, $0.apparentTemperature ?? $0.temperature] } + days.flatMap { [$0.high, $0.low] }
+            + [snapshot.report.current.temperature, snapshot.report.current.apparentTemperature]
+        let coldest = temps.map(units.temperature).min()!.rounded(), hottest = temps.map(units.temperature).max()!.rounded()
+        let chances = Set((hours.compactMap(\.precipitationProbability) + days.compactMap(\.precipitationProbability)).map { Int($0.rounded()) })
+        func numbers(_ pattern: String, _ text: String) -> [Double] {
+            let regex = try! NSRegularExpression(pattern: pattern)
+            return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
+                Range($0.range(at: 1), in: text).flatMap { Double(text[$0]) }
+            }
+        }
+        for reading in AskReading.all {
+            for question in ["Can the roofers work tomorrow?", "when should I flush the radiator", "is this a good week for my telescope?"] {
+                let text = ForecastReplies(AskQuestion(question, snapshot)).answer(reading).text
+                XCTAssertFalse(text.isEmpty, question)
+                for value in numbers(#"(-?\d+)°F"#, text) { XCTAssertTrue((coldest...hottest).contains(value), "\(text) \(reading)") }
+                for value in numbers(#"(\d+)%"#, text) { XCTAssertTrue(chances.contains(Int(value)), "\(text) \(reading)") }
+            }
+        }
     }
 
     func testLowTonightUsesTheOvernightLowNotTheJacketLine() {
@@ -214,62 +200,34 @@ final class AskSkylineTests: XCTestCase {
         XCTAssertFalse(draft.spoken.contains("Under"))
         XCTAssertTrue(draft.canAnswer)
 
-        let echoed = "Coolest feels-like 55°F at 10 PM. Under 60°: yes. Max wind 8 mph. At or above 20 mph: no."
-        let replaced = ForecastAnswerComposer.resolve(modelText: echoed, draft: draft)
-        XCTAssertEqual(replaced.text, draft.spoken)
-
-        let phrased = "The low tonight is around 43°F and bottoms out near 6 AM."
-        let kept = ForecastAnswerComposer.resolve(modelText: phrased, draft: draft)
-        XCTAssertEqual(kept.text, phrased)
-        XCTAssertTrue(kept.grounded)
-
-        let invented = "Tonight's low is around 12°F, bottoming out near 6 AM."
-        let dropped = ForecastAnswerComposer.resolve(modelText: invented, draft: draft)
-        XCTAssertEqual(dropped.text, draft.spoken)
-        XCTAssertEqual(ForecastAnswerComposer.resolve(modelText: "  ", draft: draft).text, draft.spoken)
-
         var empty = fixture()
         empty.report.hourly = []
         let missing = ForecastAnswers.draft(question: "whats the low tonight?", snapshot: empty)
         XCTAssertEqual(missing.spoken, "I don't have tonight's low in this forecast.")
         XCTAssertFalse(missing.canAnswer)
-        XCTAssertEqual(ForecastAnswerComposer.resolve(modelText: "It will drop to 10°F.", draft: missing).text, missing.spoken)
-
-        let context = ForecastContextBuilder.make(question: "whats the low tonight?", snapshot: snapshot)
-        XCTAssertTrue(context.prompt.contains("Call overnightLow with dayOffset 0."))
-        XCTAssertFalse(context.prompt.contains("43"))
-        XCTAssertFalse(context.instructions.contains("Quote them"))
     }
 
-    func testPresetFallbacksAreNaturalSentences() {
+    func testPresetAnswersAreNaturalSentences() {
         let snapshot = fixture()
         let rain = ForecastAnswers.draft(question: AskSkylinePresets.questions[0], snapshot: snapshot)
-        XCTAssertEqual(rain.spoken, "Yes. Rain is likely near 3 PM, with about an 80% chance.")
+        XCTAssertEqual(rain.spoken, "Yes. Rain is likely around 3 PM today (80%).")
         XCTAssertFalse(rain.spoken.contains("Rain:"))
 
         let jacket = ForecastAnswers.draft(question: AskSkylinePresets.questions[1], snapshot: snapshot)
-        XCTAssertEqual(jacket.spoken, "Yes. It feels like about 45°F at its coolest near 6 PM, with wind around 6 mph.")
+        XCTAssertEqual(jacket.spoken, "Yes. It feels like 45°F tonight.")
         XCTAssertFalse(jacket.spoken.contains("Under"))
         XCTAssertFalse(jacket.spoken.contains(": yes"))
-        let checklist = "Coolest feels-like 45°F at 6 PM. Under 60°: yes. Max wind 6 mph. At or above 20 mph: no."
-        XCTAssertEqual(ForecastAnswerComposer.resolve(modelText: checklist, draft: jacket).text, jacket.spoken)
-        let jacketPhrase = "Yes. A jacket is a good idea, since it feels like about 45°F near 6 PM."
-        XCTAssertEqual(ForecastAnswerComposer.resolve(modelText: jacketPhrase, draft: jacket).text, jacketPhrase)
 
         let yard = ForecastAnswers.draft(question: AskSkylinePresets.questions[2], snapshot: snapshot)
         XCTAssertEqual(
             yard.spoken,
-            "Wednesday looks like the best day for yard work, with a high around 72°F, wind near 6 mph, and about a 5% chance of rain."
+            "Tomorrow looks like the best day for yard work: dry, partly cloudy, a high of 72°F, light wind. Sunday and Monday would also work. Rain is likely around 3 PM today (80%)."
         )
         XCTAssertFalse(yard.spoken.contains("Best outdoor day:"))
 
         let saturday = ForecastAnswers.draft(question: AskSkylinePresets.questions[3], snapshot: fixture(accuracy: accuracy()))
         XCTAssertEqual(saturday.spoken, "Not very sure about Saturday. The models differ by about 11° on the high.")
         XCTAssertFalse(saturday.spoken.contains("Low confidence:"))
-        let quoted = "Low confidence: models differ by 11° on the high."
-        XCTAssertEqual(ForecastAnswerComposer.resolve(modelText: quoted, draft: saturday).text, saturday.spoken)
-        let surePhrase = "I'm not very sure about Saturday, because the models differ by about 11° on the high."
-        XCTAssertEqual(ForecastAnswerComposer.resolve(modelText: surePhrase, draft: saturday).text, surePhrase)
     }
 
     func testProviderSelectionAndAvailability() {
@@ -315,41 +273,81 @@ final class AskSkylineTests: XCTestCase {
         XCTAssertEqual(ForecastAssistantPreferenceStore.read(defaults), .automatic)
     }
 
+    /// The question is one no rule knows, so the model has to say what weather it takes.
+    private static let unusual = "Can the roofers work tomorrow?"
+
+    private func spoken(_ outcome: ForecastAssistantOutcome) -> String? {
+        guard case .answered(let turn, _) = outcome else { return nil }
+        return turn.text
+    }
+
     func testSessionUsesTheMockAndSkipsAnUnavailableProvider() async {
         let snapshot = fixture()
-        let dead = ScriptedAssistant(kind: .onDevice, state: .unavailable(.modelNotReady), reply: "should not run")
+        let dead = ScriptedAssistant(state: .unavailable(.modelNotReady), reading: AskReading(subject: .plan, isOutdoors: true))
         let skipped = await ForecastAssistantSession.ask(
-            question: "Will it rain during my walk at 3?", snapshot: snapshot,
-            providers: [dead], preference: .automatic)
+            question: Self.unusual, snapshot: snapshot, providers: [dead], preference: .automatic)
         XCTAssertEqual(skipped, .unavailable(.modelNotReady))
         XCTAssertEqual(dead.calls, 0)
 
-        let live = ScriptedAssistant(kind: .onDevice, state: .available, reply: "No rain at 3 PM.")
-        let cloud = ScriptedAssistant(kind: .cloud, state: .available, reply: "from the cloud")
+        let live = ScriptedAssistant(reading: AskReading(subject: .plan, isOutdoors: true, needsCalm: true, light: .day))
+        let cloud = ScriptedAssistant(kind: .cloud, reading: AskReading(subject: .other))
         let answered = await ForecastAssistantSession.ask(
-            question: "Will it rain during my walk at 3?", snapshot: snapshot,
-            providers: [live, cloud], preference: .automatic)
+            question: Self.unusual, snapshot: snapshot, providers: [live, cloud], preference: .automatic)
         guard case .answered(let turn, let provider) = answered else {
             return XCTFail("expected an answer, got \(answered)")
         }
         XCTAssertEqual(provider, .onDevice)
-        XCTAssertEqual(turn.text, "No rain at 3 PM.")
-        XCTAssertEqual(turn.snapshots, ["No rain at 3 PM."])
         XCTAssertEqual(live.calls, 1)
         XCTAssertEqual(cloud.calls, 0)
-        XCTAssertTrue(live.prompt.contains("Call rainTiming with dayOffset 0, startHour 15, hours 2."))
-        XCTAssertFalse(live.prompt.contains("106"))
-        XCTAssertFalse(live.prompt.contains("41.3"))
+        XCTAssertTrue(turn.text.hasPrefix("Yes. Tomorrow looks good: dry"), turn.text)
 
         let clouded = await ForecastAssistantSession.ask(
-            question: "Will it rain during my walk at 3?", snapshot: snapshot,
-            providers: [live, cloud], preference: .cloud)
+            question: Self.unusual, snapshot: snapshot, providers: [live, cloud], preference: .cloud)
         guard case .answered(_, let chosen) = clouded else { return XCTFail("expected cloud") }
         XCTAssertEqual(chosen, .cloud)
 
         let blank = await ForecastAssistantSession.ask(
             question: "   ", snapshot: snapshot, providers: [live], preference: .automatic)
         XCTAssertEqual(blank, .empty)
+    }
+
+    func testAQuestionTheForecastSettlesNeverReachesTheModel() async {
+        let snapshot = fixture()
+        let model = ScriptedAssistant(reading: AskReading(subject: .other))
+        for question in AskSkylinePresets.questions + ["What's the weather tomorrow?", "when is sunset?", "how windy is it?"] {
+            let outcome = await ForecastAssistantSession.ask(
+                question: question, snapshot: snapshot, providers: [model], preference: .automatic)
+            XCTAssertEqual(spoken(outcome), ForecastAnswers.draft(question: question, snapshot: snapshot).spoken, question)
+        }
+        XCTAssertEqual(model.calls, 0)
+    }
+
+    /// The model can refuse, time out, or be busy. The person still gets that day's forecast.
+    func testAModelThatFailsLeavesTheForecastForThatDay() async {
+        let broken = ScriptedAssistant(reading: nil)
+        let outcome = await ForecastAssistantSession.ask(
+            question: Self.unusual, snapshot: fixture(), providers: [broken], preference: .automatic)
+        XCTAssertEqual(broken.calls, 1)
+        let text = spoken(outcome) ?? ""
+        XCTAssertTrue(text.contains("72°F"), text)
+        XCTAssertFalse(text.hasPrefix("Yes"), text)
+        XCTAssertFalse(text.hasPrefix("No"), text)
+    }
+
+    func testAFollowUpKeepsTheTopicOrTheDay() async {
+        let snapshot = fixture()
+        let model = ScriptedAssistant(reading: AskReading(subject: .other))
+        func ask(_ question: String, after earlier: [String]) async -> String {
+            spoken(await ForecastAssistantSession.ask(
+                question: question, earlier: earlier, snapshot: snapshot, providers: [model], preference: .automatic)) ?? ""
+        }
+        let rain = await ask("What about tomorrow?", after: ["Will it rain today?"])
+        XCTAssertEqual(rain, ForecastAnswers.draft(question: "Will it rain tomorrow?", snapshot: snapshot).spoken)
+        let wind = await ask("And the wind?", after: ["What's the weather tomorrow?"])
+        XCTAssertEqual(wind, ForecastAnswers.draft(question: "And the wind tomorrow?", snapshot: snapshot).spoken)
+        let fresh = await ask("Will it rain today?", after: ["How windy is it tomorrow?"])
+        XCTAssertEqual(fresh, ForecastAnswers.draft(question: "Will it rain today?", snapshot: snapshot).spoken)
+        XCTAssertEqual(model.calls, 0)
     }
 
     func testSunnyAgainAnswersFromTheSkyNotTheTemperature() {
@@ -370,12 +368,9 @@ final class AskSkylineTests: XCTestCase {
         XCTAssertFalse(result.text.contains("58"))
         XCTAssertFalse(result.text.contains("61"))
 
-        let context = ForecastContextBuilder.make(question: question, snapshot: snapshot)
-        XCTAssertTrue(context.prompt.contains("Call sky "))
-        XCTAssertTrue(context.prompt.contains("Focus sunny."))
-        XCTAssertFalse(context.prompt.contains("hourlyWindow"))
-        XCTAssertFalse(context.prompt.contains("58°"))
-        XCTAssertFalse(context.prompt.contains("61°"))
+        let spoken = ForecastAnswers.draft(question: question, snapshot: snapshot).spoken
+        XCTAssertTrue(spoken.contains("Thursday"), spoken)
+        XCTAssertFalse(spoken.contains("°"), spoken)
     }
 
     func testSkyQuestionsDoNotFallBackToAnUnrelatedFact() {
@@ -560,7 +555,7 @@ final class AskSkylineTests: XCTestCase {
         XCTAssertTrue(direct.text.contains("sun and clouds"))
         XCTAssertTrue(direct.text.contains("weekend"))
 
-        let trap = ScriptedAssistant(kind: .onDevice, state: .available, reply: "Temperatures Tue 2 PM–7 PM run from about 58°F to 61°F.")
+        let trap = ScriptedAssistant(reading: AskReading(subject: .weather))
         let outcome = await ForecastAssistantSession.ask(
             question: question, snapshot: fixture(), providers: [trap], preference: .automatic)
         guard case .answered(let turn, _) = outcome else { return XCTFail("expected a decline, got \(outcome)") }
@@ -795,31 +790,49 @@ final class AskSkylineTests: XCTestCase {
     }
 }
 
+/// Stands in for the on-device model: it reads every question the same way, or fails when `reading` is nil.
 private final class ScriptedAssistant: ForecastAssistantProvider, @unchecked Sendable {
+    struct Busy: Error {}
+
     let kind: ForecastAssistantKind
     let state: ForecastAssistantAvailability
-    let reply: String
+    let reading: AskReading?
     private let lock = NSLock()
     private var _calls = 0
     private var _prompt = ""
 
-    var calls: Int { lock.lock(); defer { lock.unlock() }; return _calls }
-    var prompt: String { lock.lock(); defer { lock.unlock() }; return _prompt }
+    var calls: Int { lock.withLock { _calls } }
+    var prompt: String { lock.withLock { _prompt } }
 
-    init(kind: ForecastAssistantKind, state: ForecastAssistantAvailability, reply: String) {
+    init(kind: ForecastAssistantKind = .onDevice, state: ForecastAssistantAvailability = .available, reading: AskReading?) {
         self.kind = kind
         self.state = state
-        self.reply = reply
+        self.reading = reading
     }
 
     func availability() -> ForecastAssistantAvailability { state }
 
-    func answer(_ question: ForecastQuestion, onSnapshot: @escaping @Sendable (String) -> Void) async -> ForecastAssistantTurn {
-        lock.lock()
-        _calls += 1
-        _prompt = question.context.prompt
-        lock.unlock()
-        onSnapshot(reply)
-        return ForecastAssistantTurn(text: reply, grounded: true, snapshots: [reply])
+    func read(_ question: String) async throws -> AskReading {
+        lock.withLock { _calls += 1; _prompt = question }
+        guard let reading else { throw Busy() }
+        return reading
+    }
+}
+
+private extension AskReading {
+    /// Every way the model can fill in the form.
+    static var all: [AskReading] {
+        var out: [AskReading] = []
+        for subject in Subject.allCases {
+            for warmth in Warmth.allCases {
+                for light in Light.allCases {
+                    for bits in 0..<8 {
+                        out.append(AskReading(subject: subject, isOutdoors: bits & 1 > 0, needsCalm: bits & 2 > 0,
+                                              needsClearSky: bits & 4 > 0, warmth: warmth, light: light))
+                    }
+                }
+            }
+        }
+        return out
     }
 }

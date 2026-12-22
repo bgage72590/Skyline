@@ -1,8 +1,9 @@
 import Foundation
 
-// Ask Skyline's seam. The app picks a provider; the provider may only phrase tool results from
-// `ForecastGrounding`. A cloud provider is not implemented. `ForecastAssistantRouter` already
-// knows the preference order so one can be registered later without a new call path.
+// Ask Skyline's seam. Skyline answers from its own forecast. A question its rules don't know goes to a provider,
+// which reads what the person has in mind (`AskReading`) and never writes the answer. A cloud provider is not
+// implemented. `ForecastAssistantRouter` already knows the preference order so one can be registered later without
+// a new call path.
 
 public enum ForecastAssistantKind: String, Sendable, Equatable {
     case onDevice
@@ -60,13 +61,6 @@ public enum OnDeviceModelState: Sendable, Equatable {
     case unknown
 }
 
-public enum ForecastModelFailure: Sendable, Equatable {
-    case contextTooLarge
-    case refused
-    case unavailable
-    case other
-}
-
 public enum ForecastAssistantCopy {
     public static func explanation(_ reason: ForecastAssistantUnavailableReason) -> String {
         switch reason {
@@ -85,26 +79,9 @@ public enum ForecastAssistantCopy {
         }
     }
 
-    public static func ungrounded(location: String) -> String {
-        "I can only answer from Skyline's forecast for \(location), and I didn't get a usable reading."
-    }
-
-    public static func failure(_ kind: ForecastModelFailure) -> String {
-        switch kind {
-        case .contextTooLarge:
-            "That question is too long for the on-device model. Try a shorter one."
-        case .refused:
-            "Skyline couldn't answer that."
-        case .unavailable:
-            "The on-device model isn't available right now."
-        case .other:
-            "Skyline couldn't answer just now. Try again in a moment."
-        }
-    }
-
-    /// A question the forecast tools do not cover. No temperature or other unrelated fact.
+    /// A question the forecast does not cover. No temperature or other unrelated fact.
     public static func uncovered() -> String {
-        "I can't answer that from this forecast. I can answer rain, jackets, sun and clouds, wind, snow and ice, humidity, sunrise and sunset, UV, the nicest day, and the weekend."
+        "I can't answer that from the forecast. Try asking about rain or snow, sun and clouds, what to wear, the best day for something, or the weekend."
     }
 }
 
@@ -400,7 +377,7 @@ public enum QuestionSketchParser {
         if isExplanation(tokens) { return .explanation }
         if isComparison(tokens) { return .comparison }
         if practicalKind(tokens) != nil { return .outdoor }
-        let confidence: Set<String> = ["sure", "confidence", "confident", "certain", "certainty", "accurate", "accuracy", "disagree", "disagreement", "agree", "agrees", "agreeing", "agreement"]
+        let confidence: Set<String> = ["sure", "confidence", "confident", "certain", "certainty", "accurate", "accuracy", "reliable", "trust", "disagree", "disagreement", "agree", "agrees", "agreeing", "agreement"]
         if !confidence.isDisjoint(with: tokens) { return .confidence }
         if isDaylight(tokens) { return .daylight }
         let uv: Set<String> = ["uv", "ultraviolet", "sunburn", "sunscreen", "sunblock"]
@@ -673,6 +650,8 @@ public enum QuestionSketchParser {
         return untilMonday == 0 ? 7 : untilMonday
     }
 
+    static func isUnanswerable(_ question: String) -> Bool { isUnanswerable(tokenSet(question)) }
+
     /// Operations the forecast cannot see. A household decision that rain, temperature, or snow can settle is not one of these.
     private static func isUnanswerable(_ tokens: Set<String>) -> Bool {
         if tokens.contains("airport") { return true }
@@ -884,8 +863,11 @@ public enum QuestionSketchParser {
     }
 
     static func tokenSet(_ text: String) -> Set<String> {
-        Set(text.lowercased().split { !$0.isLetter }.map { aliases[String($0)] ?? String($0) })
+        Set(text.lowercased().split { !$0.isLetter }.map { spelling(String($0)) })
     }
+
+    /// The word the question meant, when it is one of the common misspellings.
+    static func spelling(_ word: String) -> String { aliases[word] ?? word }
 
     /// Common misspellings of the words the parser branches on. The rest of the question is left alone.
     private static let aliases: [String: String] = [
@@ -903,101 +885,7 @@ public enum QuestionSketchParser {
     ]
 }
 
-public struct ForecastPromptContext: Sendable, Equatable {
-    public var instructions: String
-    public var prompt: String
-    public var sketch: QuestionSketch
-
-    public var characterCount: Int { instructions.count + prompt.count }
-
-    public init(instructions: String, prompt: String, sketch: QuestionSketch) {
-        self.instructions = instructions
-        self.prompt = prompt
-        self.sketch = sketch
-    }
-}
-
-/// The text the model sees before it calls a tool. Forecast numbers are not included.
-public enum ForecastContextBuilder {
-    public static func make(question: String, snapshot: ForecastGroundingSnapshot) -> ForecastPromptContext {
-        let sketch = QuestionSketchParser.sketch(question, now: snapshot.now, timeZone: snapshot.report.timeZone)
-        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
-        let limited = String(trimmed.prefix(ForecastToolCatalog.maxQuestionCharacters))
-        return ForecastPromptContext(
-            instructions: instructions(),
-            prompt: prompt(question: limited, sketch: sketch, snapshot: snapshot),
-            sketch: sketch
-        )
-    }
-
-    public static func instructions() -> String {
-        var lines = [
-            "You answer one question about one place's forecast.",
-            "You have no weather knowledge. Use only the tool result, then answer in one or two friendly sentences.",
-            "The first sentence answers the question that was asked.",
-            "Use only numbers and times that appear in the tool result. If it says INSUFFICIENT, say the forecast does not cover the question.",
-            "Do not add a temperature, rain chance, wind speed, or time the tool result did not state.",
-            "Write the way you would tell a friend. Do not answer with a checklist, labels, or yes/no fragments.",
-            "Match the question. A when question names a day or time. A yes or no question starts with yes or no. A which question names the choice.",
-            "If the tool result says the question is not covered, say that. Do not substitute a different fact."
-        ]
-        for tool in ForecastToolName.allCases {
-            lines.append("\(tool.rawValue): \(ForecastToolCatalog.description(for: tool))")
-        }
-        return lines.joined(separator: "\n")
-    }
-
-    static func prompt(question: String, sketch: QuestionSketch, snapshot: ForecastGroundingSnapshot) -> String {
-        let tz = snapshot.report.timeZone
-        let units = snapshot.units
-        var lines = [
-            "Place: \(snapshot.report.location.name)",
-            "Zone: \(tz.identifier)",
-            "Now: \(ForecastClock.weekday(snapshot.now, tz)) \(ForecastClock.hour(snapshot.now, tz))",
-            "Units: \(units.temperature.label), \(units.speed.label), \(units.precipitation.label)"
-        ]
-        if snapshot.report.isOfflineFallback { lines.append("Data: offline saved copy.") }
-        let alerts = snapshot.report.activeAlerts(at: snapshot.now).prefix(3).map(\.event)
-        if !alerts.isEmpty { lines.append("Active alerts: \(alerts.joined(separator: ", ")).") }
-        lines.append(callLine(sketch))
-        lines.append("Question: \(question)")
-        return lines.joined(separator: "\n")
-    }
-
-    static func callLine(_ sketch: QuestionSketch) -> String {
-        let detail = sketch.detail.isEmpty ? "" : " Focus \(sketch.detail)."
-        switch sketch.tool {
-        case .hourlyWindow, .rainTiming:
-            return "Call \(sketch.tool.rawValue) with dayOffset \(sketch.dayOffset), startHour \(sketch.startHour), hours \(sketch.hours)."
-        case .dailySummary:
-            return "Call dailySummary with dayOffset \(sketch.dayOffset), dayCount \(sketch.dayCount).\(detail)"
-        case .confidence:
-            return "Call confidence with dayOffset \(sketch.dayOffset)."
-        case .overnightLow:
-            return "Call overnightLow with dayOffset \(sketch.dayOffset)."
-        case .sky, .wind, .snowIce, .humidity, .uv:
-            return "Call \(sketch.tool.rawValue) with dayOffset \(sketch.dayOffset), startHour \(sketch.startHour), hours \(sketch.hours), dayCount \(sketch.dayCount).\(detail)"
-        case .daylight:
-            return "Call daylight with dayOffset \(sketch.dayOffset).\(detail)"
-        case .unsupported:
-            return "Do not call a tool."
-        }
-    }
-}
-
-/// Rejects an answer that states a number the tool text does not contain.
-/// `55`, `55.0`, and `55°F` are the same reading. A whole number also matches a tool value that
-/// rounds to it when they are within half a unit, so a phrasing of `55.4` as `55` still stands.
-/// Values under 1 only match closely, so `0.08` is not a license to say `0`.
-public enum ForecastAnswerGuard {
-    public static func measuresAreInToolText(answer: String, toolText: String) -> Bool {
-        let allowed = numberValues(in: toolText)
-        for stated in numberValues(in: answer) {
-            if !allowed.contains(where: { equivalent($0, stated) }) { return false }
-        }
-        return true
-    }
-
+enum ForecastAnswerGuard {
     static func numberValues(in text: String) -> [Double] {
         guard let regex = try? NSRegularExpression(pattern: #"-?\d+(?:\.\d+)?"#) else { return [] }
         let ns = text as NSString
@@ -1005,35 +893,16 @@ public enum ForecastAnswerGuard {
             Double(ns.substring(with: $0.range))
         }
     }
-
-    static func equivalent(_ tool: Double, _ stated: Double) -> Bool {
-        if abs(tool - stated) < 0.051 { return true }
-        if abs(tool) < 1 || abs(stated) < 1 { return false }
-        return abs(tool - stated) < 0.51 && Int(tool.rounded()) == Int(stated.rounded())
-    }
-}
-
-public struct ForecastQuestion: Sendable {
-    public var text: String
-    public var snapshot: ForecastGroundingSnapshot
-    public var context: ForecastPromptContext
-
-    public init(text: String, snapshot: ForecastGroundingSnapshot, context: ForecastPromptContext) {
-        self.text = text
-        self.snapshot = snapshot
-        self.context = context
-    }
 }
 
 public struct ForecastAssistantTurn: Sendable, Equatable {
     public var text: String
+    /// False when the forecast itself is missing.
     public var grounded: Bool
-    public var snapshots: [String]
 
-    public init(text: String, grounded: Bool, snapshots: [String]) {
+    public init(text: String, grounded: Bool) {
         self.text = text
         self.grounded = grounded
-        self.snapshots = snapshots
     }
 }
 
@@ -1046,14 +915,15 @@ public enum ForecastAssistantOutcome: Sendable, Equatable {
 public protocol ForecastAssistantProvider: Sendable {
     var kind: ForecastAssistantKind { get }
     func availability() -> ForecastAssistantAvailability
-    func answer(_ question: ForecastQuestion, onSnapshot: @escaping @Sendable (String) -> Void) async -> ForecastAssistantTurn
+    /// What this question needs from the weather. Throws when the model can't say.
+    func read(_ question: String) async throws -> AskReading
 }
 
 public enum ForecastAssistantSession {
-    public static func ask(question: String, snapshot: ForecastGroundingSnapshot,
+    /// `earlier` is what this person already asked about this place, oldest first, so "what about Thursday?" has something to follow.
+    public static func ask(question: String, earlier: [String] = [], snapshot: ForecastGroundingSnapshot,
                            providers: [any ForecastAssistantProvider],
-                           preference: ForecastAssistantPreference,
-                           onSnapshot: @escaping @Sendable (String) -> Void = { _ in }) async -> ForecastAssistantOutcome {
+                           preference: ForecastAssistantPreference) async -> ForecastAssistantOutcome {
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .empty }
         let candidates = providers.map {
@@ -1065,17 +935,14 @@ public enum ForecastAssistantSession {
             if case .unavailable(let reason) = selection { return .unavailable(reason) }
             return .unavailable(.unknown)
         }
-        let context = ForecastContextBuilder.make(question: trimmed, snapshot: snapshot)
-        if context.sketch.tool == .unsupported {
-            let text = ForecastAssistantCopy.uncovered()
-            onSnapshot(text)
-            return .answered(ForecastAssistantTurn(text: text, grounded: true, snapshots: [text]), provider: kind)
+        let last = earlier.suffix(6).reduce(nil) { AskQuestion($1, snapshot).following($0) }
+        let asked = AskQuestion(trimmed, snapshot).following(last)
+        let (draft, isSettled) = ForecastAnswers.answer(asked, snapshot)
+        // Most questions are settled by the forecast itself. The model helps with the plans no rule knows about.
+        guard !isSettled, let reading = try? await provider.read(AskReading.prompt(trimmed)) else {
+            return .answered(ForecastAssistantTurn(text: draft.spoken, grounded: draft.canAnswer), provider: kind)
         }
-        let turn = await provider.answer(
-            ForecastQuestion(text: trimmed, snapshot: snapshot, context: context),
-            onSnapshot: onSnapshot
-        )
-        return .answered(turn, provider: kind)
+        return .answered(ForecastAssistantTurn(text: ForecastReplies(asked).answer(reading).text, grounded: true), provider: kind)
     }
 }
 

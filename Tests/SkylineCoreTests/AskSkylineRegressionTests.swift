@@ -82,7 +82,7 @@ final class AskSkylineRegressionTests: XCTestCase {
     func testRainyWeekAnswersWhenHowLongAndTheWalk() {
         let forecast = rainyWeek()
         let when = answer("when will it rain?", forecast)
-        XCTAssertTrue(when.contains("Wednesday") || when.contains("Tomorrow"), when)
+        XCTAssertTrue(when.contains("Wednesday") || when.lowercased().contains("tomorrow"), when)
         XCTAssertFalse(when.hasPrefix("Yes"))
 
         let walk = answer("Will it rain during my walk at 3?", forecast)
@@ -105,7 +105,7 @@ final class AskSkylineRegressionTests: XCTestCase {
         XCTAssertTrue(jacket.contains("72"), jacket)
 
         let wind = answer("when will the wind pick up?", forecast)
-        XCTAssertTrue(wind.contains("No wind at or above"), wind)
+        XCTAssertTrue(wind.contains("stays light"), wind)
         XCTAssertFalse(wind.hasPrefix("Yes"))
 
         let coat = answer("When will I need a heavy coat?", forecast)
@@ -142,14 +142,11 @@ final class AskSkylineRegressionTests: XCTestCase {
         XCTAssertFalse(lower.contains("%"), spoken)
     }
 
-    func testAYesAnswerToAWhenQuestionFallsBackToTheDraft() {
-        let draft = ForecastAnswers.draft(question: "When will I need a heavy coat?", snapshot: coldSnap())
-        let bad = "Yes. It feels like about 47°F at its coolest near 4 AM, with wind around 8 mph."
-        let turn = ForecastAnswerComposer.resolve(modelText: bad, draft: draft)
-        XCTAssertEqual(turn.text, draft.spoken)
-        XCTAssertFalse(turn.text.hasPrefix("Yes"))
-        XCTAssertTrue(turn.text.contains("Thursday"))
-        XCTAssertTrue(turn.text.contains("28"))
+    func testAWhenQuestionIsAnsweredWithATimeNotYes() {
+        let coat = answer("When will I need a heavy coat?", coldSnap())
+        XCTAssertFalse(coat.hasPrefix("Yes"), coat)
+        XCTAssertTrue(coat.contains("Thursday"), coat)
+        XCTAssertTrue(coat.contains("28"), coat)
     }
 
     func testUnanswerableQuestionsStayUnanswerable() {

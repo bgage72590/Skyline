@@ -1,0 +1,140 @@
+import Foundation
+
+/// The air and the sky's light: UV, air quality, humidity, and the moon.
+extension ForecastReplies {
+    // MARK: Sun strength
+
+    /// The World Health Organization's bands. Sunscreen is advised from 3 up.
+    private static func uvWord(_ index: Double) -> String {
+        switch Int(index.rounded()) {
+        case ..<3: "low"
+        case 3...5: "moderate"
+        case 6...7: "high"
+        case 8...10: "very high"
+        default: "extreme"
+        }
+    }
+
+    func sunStrength() -> Reply? {
+        guard q.has(#"\b(uv|ultraviolet|sunscreen|sunblock|sunburn\w*|spf|get burn(ed|t))\b"#) else { return nil }
+        let p = q.period ?? (q.asksWhen ? ahead : AskQuestion.day(0, v))
+        let hours = v.hours(p.start, p.end).filter { $0.uvIndex != nil }
+        func index(_ hour: HourlyForecast) -> Double { hour.uvIndex ?? 0 }
+        let isNow = q.period?.shape == .now || (q.period == nil && !q.asksWhen && !q.isYesNo && v.report.current.isDay)
+        let strong = runs(hours.filter { index($0) >= 2.5 }).first
+        let lasts = strong.flatMap { run in run.last.map { last in run[0].time <= v.now.addingTimeInterval(3600) ? "It stays at 3 or more until \(v.at(last.time))" : "It's 3 or more from \(v.range(run[0].time, last.time))" } }
+        if isNow, let now = v.report.current.uvIndex { return say(nil, "The UV index is \(Int(now.rounded())) right now (\(Self.uvWord(now)))", now >= 2.5 ? lasts : nil) }
+        guard let peak = hours.max(by: { index($0) < index($1) }) else {
+            guard let day = v.dailies(p.start, p.end).filter({ $0.uvIndexMax != nil }).max(by: { ($0.uvIndexMax ?? 0) < ($1.uvIndexMax ?? 0) }), let top = day.uvIndexMax else {
+                return say(nil, "I can't say, because UV isn't in this forecast")
+            }
+            return say(top >= 2.5 ? .yes : .no, "The UV index peaks at \(Int(top.rounded())) \(AskQuestion.day(v.offset(day.date), v).phrase) (\(Self.uvWord(top)))")
+        }
+        let top = "\(Int(index(peak).rounded()))"
+        if q.asksWhen {
+            guard let run = strong, let last = run.last else { return say(.no, "It doesn't get strong enough \(q.period?.phrase ?? horizon)", "The UV index peaks at \(top)") }
+            let most = run.map(index).max() ?? 0
+            if q.has(#"\b(low|lowest|weak\w*|drop\w*|safe\w*|over|go(es)? down)\b"#) { return say(nil, "After \(v.at(last.time))", "The UV index stays at 3 or more until then, peaking at \(Int(most.rounded())) (\(Self.uvWord(most)))") }
+            return say(nil, run[0].time <= v.now ? "Now, until \(v.at(last.time))" : v.range(run[0].time, last.time), "The UV index peaks at \(Int(most.rounded())) (\(Self.uvWord(most)))")
+        }
+        if p.shape == .hour { return say(index(peak) >= 2.5 ? .yes : .no, "The UV index is \(top) \(p.phrase) (\(Self.uvWord(index(peak))))") }
+        if index(peak) < 2.5 { return say(.no, "The UV index \(q.isYesNo ? "only " : "")reaches \(top) \(p.phrase), which is low") }
+        return say(.yes, "The UV index reaches \(top) \(p.phrase) (\(Self.uvWord(index(peak))))", p.shape == .days ? nil : lasts)
+    }
+
+    // MARK: Air quality
+
+    /// The worst air quality index in a stretch, from the hours when the forecast has them.
+    func worstAir(_ p: AskPeriod) -> Int? {
+        guard let air = v.report.airQuality else { return nil }
+        let hours = air.hourly.filter { $0.time >= max(p.start, v.now.addingTimeInterval(-3599)) && $0.time < p.end }.map { Int($0.value.rounded()) }
+        return hours.max() ?? (p.start <= v.now.addingTimeInterval(3 * 3600) ? air.usAQI : nil)
+    }
+
+    func airQuality() -> Reply? {
+        guard q.has(#"\b(air quality|aqi|the air|smog\w*|smoky|smoke|haz(e|y)|breathe|pollution)\b"#), !q.has(#"\bpollen\b|\ballerg\w*|\bsmoke (a|the|some)\b|\bin the air\b"#) else { return nil }
+        guard let air = v.report.airQuality else { return say(nil, "Air quality isn't in this forecast") }
+        let p = q.period ?? AskQuestion.day(0, v)
+        let isNow = q.period == nil || q.period?.shape == .now || (q.period.map { v.offset($0.start) == 0 } ?? true)
+        guard let index = isNow ? air.usAQI : worstAir(p) else { return say(nil, "The air quality forecast doesn't reach that far", "It's \(air.usAQI) (\(air.category)) right now") }
+        let advice: String? = switch index {
+        case ..<101: nil
+        case ..<151: "People with asthma or heart or lung trouble should take it easy outside"
+        case ..<201: "Keep hard effort outside short"
+        default: "Stay inside if you can"
+        }
+        let isGood: Verdict = index <= 100 ? .yes : index <= 150 ? .maybe : .no
+        let isBad: Verdict = index <= 100 ? .no : index <= 150 ? .somewhat : .yes
+        let asksBad = q.has(#"\b(bad|smog\w*|smoky|smoke|haz(e|y)|unhealthy|dangerous|poor|pollut\w*|mask)\b"#)
+        // Between "yes" and "no": fine for most, not for everyone.
+        if q.isYesNo, !asksBad, (101...150).contains(index) { return Reply(text: "For most people, yes. " + say(nil, "The air quality index is \(index) (\(AirQuality.category(index))) \(isNow ? "right now" : p.phrase)", advice).text, yes: nil) }
+        return say(asksBad ? isBad : isGood, "The air quality index is \(index) (\(AirQuality.category(index))) \(isNow ? "right now" : p.phrase)", advice)
+    }
+
+    // MARK: Humidity
+
+    func humidity() -> Reply? {
+        guard q.has(#"\b(humid\w*|muggy|sticky|dew ?points?|moisture|damp\w*)\b"#) else { return nil }
+        if q.has(#"\bdamp\w*\b"#), let wet = spells(in: span).first(where: \.isLikely) { return say(.yes, v.says(shown(wet, q.period), chance: wet.chance)) }
+        let now = v.report.current
+        let hours = q.period.map { v.hours($0.start, $0.end) } ?? []
+        let dews = hours.compactMap(\.dewPoint), damp = hours.compactMap(\.humidity)
+        let isNow = q.period == nil || q.period?.shape == .now || (dews.isEmpty && damp.isEmpty)
+        guard let dew = isNow ? now.dewPoint : dews.max() else {
+            return now.humidity > 0 ? say(nil, "The humidity is \(Int(now.humidity.rounded()))% right now") : nil
+        }
+        let f = dew * 1.8 + 32
+        let comfort = MenuSummary.comfort(dewPointC: dew).map { ", which feels \($0.lowercased())" } ?? ""
+        // Damp is how close the air is to full. Muggy is how much water it holds.
+        let relative = isNow ? now.humidity : damp.max() ?? 0
+        let verdict: Verdict = q.has(#"\bdamp\w*\b"#) ? (relative >= 85 ? .yes : relative >= 70 ? .somewhat : .no) : f >= 65 ? .yes : f >= 60 ? .somewhat : .no
+        if isNow { return say(verdict, "The humidity is \(Int(now.humidity.rounded()))% and the dew point is \(v.temp(dew)) right now\(comfort)") }
+        let low = Int((damp.min() ?? 0).rounded()), high = Int((damp.max() ?? 0).rounded())
+        let range = damp.isEmpty ? nil : low == high ? "The humidity is about \(low)%" : "The humidity runs from \(low) to \(high)%"
+        return say(verdict, "The dew point \(dews.min().map { dew - $0 < 1 } ?? true ? "is about" : "peaks at") \(v.temp(dew)) \(q.period?.phrase ?? "")\(comfort)", range)
+    }
+
+    // MARK: Pressure
+
+    /// "What's the barometer doing?"
+    func pressure() -> Reply? {
+        guard q.has(#"\b(barometer|barometric|pressure)\b"#) else { return nil }
+        let isNow = q.period == nil || q.period?.shape == .now
+        let hours = (isNow ? v.hours(v.now, v.now.addingTimeInterval(48 * 3600)) : v.hours(span.start, span.end)).filter { $0.pressure != nil }
+        guard let first = isNow ? v.report.current.pressure ?? hours.first?.pressure : hours.first?.pressure else { return say(nil, "Pressure isn't in this forecast") }
+        // Three hectopascals is about 0.1 inch, enough to feel like a change in the weather.
+        let far = hours.max { abs(($0.pressure ?? first) - first) < abs(($1.pressure ?? first) - first) }.flatMap { abs(($0.pressure ?? first) - first) >= 3 ? $0 : nil }
+        let change = far.map { ($0.pressure ?? first) - first } ?? 0
+        let asksUp = q.has(#"\b(ris\w*|up|climb\w*|high\w*|increas\w*)\b"#), asksDown = q.has(#"\b(drop\w*|fall\w*|down|low\w*|decreas\w*)\b"#)
+        let verdict: Verdict? = asksUp == asksDown ? nil : (asksUp ? change > 0 : change < 0) ? .yes : .no
+        let trend = far.map { "It \(change < 0 ? "falls" : "rises") to \(v.units.pressureString($0.pressure)) by \(v.at($0.time))" } ?? "It stays about the same \(isNow ? "for the next two days" : span.phrase)"
+        return say(verdict, isNow ? "The pressure is \(v.units.pressureString(first)) right now" : "The pressure starts at \(v.units.pressureString(first)) \(span.phrase)", trend)
+    }
+
+    // MARK: The moon
+
+    func moon() -> Reply? {
+        guard q.has(#"\bmoon\b"#), !q.has(#"\b(see|visible|view|clear)\b"#) else { return nil }
+        let night = q.period.map { $0.shape == .day ? AskQuestion.part("night", v.offset($0.start), v) : $0 } ?? AskQuestion.part("night", 0, v)
+        let phase = MoonPhase(date: max(v.now, night.start.addingTimeInterval(3 * 3600)))
+        if q.has(#"\bfull\b"#), q.asksWhen {
+            let days = MoonPhase(date: v.now).daysUntilFull
+            let date = v.now.addingTimeInterval(days * 86_400)
+            return say(nil, days < 1 ? "Tonight" : "Around \(QuestionTime.dateName(date, v.calendar))", days < 1 ? nil : "The moon is \(Self.article(phase.name)) tonight")
+        }
+        let hours = v.hours(night.start, night.end).filter { !$0.isDay }
+        let sky = hours.isEmpty ? nil : "The sky is \(hours.contains { $0.condition.isPrecipitation } ? "wet and cloudy" : v.sky(hours))"
+        return say(q.has(#"\bfull\b"#) ? (phase.name == "Full Moon" ? .yes : .no) : nil,
+                   "The moon is \(Self.article(phase.name)) \(night.phrase)" + (["New Moon", "Full Moon"].contains(phase.name) ? "" : ", \(Int((phase.illumination * 100).rounded()))% lit"), sky)
+    }
+
+    private static func article(_ phase: String) -> String {
+        switch phase {
+        case "New Moon": "new"
+        case "Full Moon": "full"
+        case "First Quarter": "at first quarter"
+        case "Last Quarter": "at last quarter"
+        default: "a \(phase.lowercased())"
+        }
+    }
+}

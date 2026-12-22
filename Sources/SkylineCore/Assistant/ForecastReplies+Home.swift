@@ -1,0 +1,188 @@
+import Foundation
+
+/// The weather's part in jobs around the house: plants, windows, pipes, power, flooding, frost, salt, and loose furniture.
+extension ForecastReplies {
+    func household() -> Reply? {
+        let topics: [() -> Reply?] = [plants, leftOut, windows, pipes, power, flooding, windshield, salting, looseThings]
+        for topic in topics {
+            if let reply = topic() { return reply }
+        }
+        return nil
+    }
+
+    private var stretch: AskPeriod { q.period ?? ahead }
+    /// A night runs to 9 AM, because the coldest hour is often just after sunrise.
+    private var coldHours: [HourlyForecast] {
+        let p = stretch
+        return v.hours(p.start, p.isNight ? max(p.end, v.time(day: v.offset(p.end), hour: 9)) : p.end)
+    }
+
+    private func dip(_ hours: [HourlyForecast]) -> (hour: HourlyForecast, text: String)? {
+        hours.min { $0.temperature < $1.temperature }.map { ($0, "\(v.temp($0.temperature)) around \(v.at($0.time))") }
+    }
+
+    private func plants() -> Reply? {
+        let isPlant = q.has(#"\b(plants?|garden|flowers?|tomato(es)?|vegetables|veggies|herbs|shrubs|bushes|seedlings|roses|citrus)\b"#)
+        if isPlant || q.has(#"\b(lawn|grass|yard|seeds?)\b"#), q.has(#"\b(water|watering|watered|sprinklers?|irrigat\w*)\b"#) { return watering() }
+        if q.has(#"\b(run|use|turn on|need) (the |my |our )?sprinklers?\b"#) { return watering() }
+        guard isPlant else { return nil }
+        let isInside = q.has(#"\b(bring|take|move|put)\b.*\b(in|inside|indoors)\b"#)
+        guard isInside || q.has(#"\b(cover\w*|protect\w*|frost|freez\w*|sheet|tarp|die|kill|survive|too cold|ok|okay|outside)\b"#), let low = dip(coldHours) else { return nil }
+        let act = isInside ? "bring them inside" : "cover them"
+        if low.hour.temperature <= 0 { return say(.yes, "It drops to \(low.text), so \(act) before then") }
+        // Frost settles on leaves while the air at head height is still a few degrees above freezing.
+        if f(low.hour.temperature) <= 36.5 { return say(.maybe, "It drops to \(low.text), and frost can form at 36°F or below, so \(act) if they're tender") }
+        return say(.no, isInside ? "They can stay outside" : "They don't need a cover", "The coldest it gets is \(low.text)")
+    }
+
+    /// "Can I leave my bike outside tonight?", "should I cover the grill?"
+    private func leftOut() -> Reply? {
+        let isCover = q.has(#"\b(cover\w*|tarp)\b"#) && q.has(#"\b(grill|pool|hot tub|boat|car|truck|bike|motorcycle|furniture|patio|wood|firewood|woodpile|mower|trailer|couch)\b"#)
+        let isLeft = q.has(#"\b(leave|leaving|left|keep|store|sit)\b.*\b(out|outside|outdoors|uncovered|on (the|my|our) (porch|deck|patio|balcony|steps|stoop|roof|lawn|curb)|in (the|my|our) (yard|driveway|truck bed))\b"#)
+        guard isCover || isLeft, !q.has(#"\b(dogs?|cats?|pets?|puppy|kids?|baby|plants?|chickens?|windows?|work|school|town|early|power|lights (go|going))\b"#) else { return nil }
+        let p = q.period ?? (isCover ? ahead : span)
+        let isFine: Verdict = isCover ? .no : .yes
+        let gust = v.wind(p.start, p.end)?.gust ?? 0
+        let windy = gust >= 56 ? "Gusts reach \(v.speed(gust))" : nil
+        if let wet = spells(in: p).first {
+            let all = shown(wet, p)
+            let isSoon = v.isUnderway(all) || all.isOngoing || all.isWholeDay || all.start < v.now.addingTimeInterval(3600)
+            return say(wet.isLikely ? isFine.opposite : .maybe, isCover && wet.isLikely && !isSoon ? "Do it before \(v.at(all.start))" : nil, v.says(all, chance: wet.chance), windy)
+        }
+        if let windy { return say(isFine.opposite, windy, "Anything light could blow away") }
+        let low = v.hours(p.start, p.end).min { $0.temperature < $1.temperature }
+        return say(isFine, looks("dry", p), low.flatMap { $0.temperature <= 0 ? "It drops to \(v.temp($0.temperature)) around \(v.at($0.time))" : nil })
+    }
+
+    private func watering() -> Reply {
+        let p = q.period ?? AskPeriod(shape: .days, start: v.now, end: v.start(ofDay: 3), name: "the next two days")
+        let rain = spells(in: p).filter { !$0.isFrozen }
+        let days = v.dailies(p.start, p.end)
+        // What already fell today counts too.
+        let total = max(rain.map(\.rainMM).reduce(0, +), days.compactMap(\.precipitationSum).reduce(0, +))
+        if let first = rain.first(where: { $0.isLikely }) ?? rain.first, total >= 4 {
+            return say(first.isLikely ? .no : .maybe, v.says(shown(first, p), chance: first.chance), "The total is about \(v.rain(total))\(first.isLikely ? "" : " if it falls")")
+        }
+        let high = days.map(\.high).max() ?? v.report.current.temperature
+        if f(high) < 45 { return say(.unlikely, "It only reaches \(v.temp(high)), and most plants need little water when it's that cold") }
+        return say(.yes, rain.first.map { "Only \(v.amount($0) ?? "a trace") of rain is likely \(p.phrase)" } ?? "\(p.title) look\(p.name.hasSuffix("days") ? "" : "s") dry", "The high is \(v.temp(high))")
+    }
+
+    private func windows() -> Reply? {
+        if q.has(#"\b(ac|a/c|air ?condition\w*|heat(er|ing)? on|furnace|turn (on|off|up|down) the (heat|ac)|(run|need) (the |a )?(heat|fan))\b"#) { return indoorClimate() }
+        guard q.has(#"\b(windows?|sunroof|skylight)\b"#), !q.has(#"\bwash\w*\b"#) else { return nil }
+        // "Should I close them?" and "is it too hot to sleep with them open?" ask for the opposite of "can I open them?"
+        let isShut = q.has(#"\b(close|closed|shut|closing|shutting)\b|\btoo (hot|warm|cold|cool|chilly|humid|muggy|wet|noisy|windy)\b"#)
+        func answer(_ open: Verdict, _ sentences: String?...) -> Reply {
+            say(isShut ? open.opposite : open, sentences.compactMap { $0 }.map(Self.sentence).joined(separator: " "))
+        }
+        var p = span
+        // Sleeping hours, not the evening before them.
+        if p.isNight, q.has(#"\b(sleep\w*|bed|overnight|all night)\b"#) { p.start = max(p.start, v.time(day: v.offset(p.start), hour: 22)); p.end = max(p.end, v.time(day: v.offset(p.start) + 1, hour: 7)) }
+        let hours = v.hours(p.start, p.end)
+        guard let coldest = hours.min(by: { $0.temperature < $1.temperature }), let warmest = hours.max(by: { $0.temperature < $1.temperature }) else { return nil }
+        if let wet = spells(in: p).first { return answer(wet.isLikely ? .no : .maybe, v.says(shown(wet, p), chance: wet.chance), "Keep the windows closed while it's wet") }
+        if let index = worstAir(p), index > 100 { return answer(.no, "The air quality index is \(index), so keep the windows closed") }
+        let gust = v.wind(p.start, p.end)?.gust ?? 0
+        let dew = hours.compactMap(\.dewPoint).max()
+        if f(warmest.temperature) < 58 { return answer(.no, "It only reaches \(v.temp(warmest.temperature)) \(p.phrase), so keep the windows closed to hold the heat") }
+        if f(coldest.temperature) < 50 { return answer(.maybe, "It's warm enough around \(v.at(warmest.time)) (\(v.temp(warmest.temperature))), but it drops to \(v.temp(coldest.temperature)) around \(v.at(coldest.time))") }
+        if p.isNight, f(coldest.temperature) >= 72 { return answer(.no, "It only drops to \(v.temp(coldest.temperature)) \(p.phrase)\(dew.map { f($0) >= 65 ? ", and it's muggy, with a dew point near \(v.temp($0))" : "" } ?? "")") }
+        if f(warmest.temperature) > 84 { return answer(.no, "It reaches \(v.temp(warmest.temperature)) around \(v.at(warmest.time))", "Open windows help only while it's cooler outside than in") }
+        if let dew, f(dew) >= 68 { return answer(.no, "It's muggy, with a dew point near \(v.temp(dew))") }
+        return answer(.yes, "Good weather for open windows: \(conditions(hours))", gust >= 56 ? "Gusts reach \(v.speed(gust))" : nil)
+    }
+
+    /// "Do I need the AC tonight?", "should I turn the heat on?"
+    private func indoorClimate() -> Reply? {
+        let p = span
+        let hours = v.hours(p.start, p.end)
+        guard let low = hours.map(\.temperature).min(), let high = hours.map(\.temperature).max() else { return nil }
+        let dew = hours.compactMap(\.dewPoint).max()
+        let muggy = dew.flatMap { f($0) >= 65 ? "It's muggy, with a dew point near \(v.temp($0))" : nil }
+        let temps = p.isNight ? "It \(f(low) >= 68 ? "only " : "")drops to \(v.temp(low)) \(p.phrase)" : "It's \(v.temps(low, high)) \(p.phrase)"
+        if q.has(#"\b(heat(er|ing)?|furnace)\b"#), !q.has(#"\bheat (wave|advisory|index)\b"#) {
+            return say(f(low) < 50 ? .yes : f(low) < 58 ? .maybe : .no, temps)
+        }
+        let isHot = p.isNight ? f(low) >= 70 : f(high) >= 82
+        return say(isHot || (muggy != nil && f(high) >= 76) ? .yes : f(high) >= 76 ? .maybe : .no, temps, muggy)
+    }
+
+    private func pipes() -> Reply? {
+        guard q.has(#"\b(pipes?|faucets?|spigots?|hoses?|sprinkler system|irrigation|hose bibs?)\b"#), let low = dip(coldHours) else { return nil }
+        if q.has(#"\b(outside|outdoor|hoses?|spigots?|sprinkler|irrigation|hose bibs?|garden)\b"#) {
+            return low.hour.temperature <= 0 ? say(.yes, "It drops to \(low.text), cold enough to freeze water left in an outside line")
+                : say(.no, "It stays above freezing \(q.period?.phrase ?? horizon)", "The coldest it gets is \(low.text)")
+        }
+        if f(low.hour.temperature) <= 20 { return say(.maybe, "It drops to \(low.text)", "Pipes are at risk near 20°F, so let a faucet drip and keep heat near any on outside walls") }
+        if low.hour.temperature <= 0 { return say(.unlikely, "The coldest it gets is \(low.text)", "Pipes usually freeze at about 20°F or below") }
+        return say(.no, "It stays above freezing \(q.period?.phrase ?? horizon)", "The coldest it gets is \(low.text)")
+    }
+
+    private func power() -> Reply? {
+        let isTree = q.has(#"\b(trees?|branch(es)?|limbs?)\b.*\b(down|fall\w*|blow\w*|break\w*|snap\w*)\b"#) && !q.has(#"\b(cut\w*|trim\w*|take|taking|christmas)\b"#)
+        guard isTree || q.has(#"\b(outages?|generator|(lose|losing|lost) (\w+ )?(power|electricity)|(power|electricity|lights) ((be|go|going|goes|get|gets|to|will|might|could|knocked) )*(out|off|fail\w*|flicker\w*|cut)|(power|electricity|lights) stay(ing)? on)\b"#), !q.has(#"\b(solar|panels?|power ?wash\w*)\b"#) else { return nil }
+        let p = stretch
+        let wind = v.wind(p.start, p.end)
+        let gust = wind?.gust ?? 0
+        let when = wind?.gustAt.map { " around \(v.at($0))" } ?? ""
+        let note = isTree ? nil : "The forecast can't tell you whether your power will go out"
+        if let ice = spells(in: p).first(where: { $0.kind == .ice }) { return say(.maybe, "\(v.says(whole(ice), chance: ice.chance)), and ice brings down lines", note) }
+        if gust >= 93 { return say(.maybe, "Gusts reach \(v.speed(gust))\(when), strong enough to bring down trees and lines", note) }
+        if gust >= 72 { return say(.maybe, "Gusts reach \(v.speed(gust))\(when), which can bring down branches and lines", note) }
+        if let storms = spells(in: p).first(where: { $0.kind == .storms && $0.isLikely }) { return say(.maybe, v.says(whole(storms), chance: storms.chance), note) }
+        return say(.unlikely, "The strongest gusts are \(v.speed(gust))\(when), and that rarely \(isTree ? "brings anything down" : "causes outages")")
+    }
+
+    private func flooding() -> Reply? {
+        guard q.has(#"\bflood\w*\b|\bsump\b|\bbasement\b.*\b(wet|water|leak\w*|dry|ok|okay)\b|\b(wet|water|leak\w*)\b.*\bbasement\b"#) else { return nil }
+        let p = stretch
+        if let alert = v.report.activeAlerts(at: v.now).first(where: { $0.event.lowercased().contains("flood") }) { return say(.yes, alertLine(alert)) }
+        guard let wet = spells(in: p).filter({ !$0.isFrozen }).max(by: { $0.rainMM < $1.rainMM }), wet.rainMM >= 12 else {
+            return say(.no, "There isn't enough rain for it \(q.period?.phrase ?? horizon)", spells(in: p).first.map { tell($0, p) })
+        }
+        return say(wet.rainMM >= 50 ? .yes : wet.rainMM >= 25 ? .maybe : .unlikely, tell(wet, p), v.heaviest(shown(wet, p)).map { "The heaviest of it is \($0)" },
+                   wet.rainMM >= 25 ? "Low streets and basements that usually take on water could again" : nil)
+    }
+
+    private func windshield() -> Reply? {
+        guard q.has(#"\b(windshield|scrape\w*|defrost|snow off (my|the) car|warm(ing)? up (my|the|our) (car|truck|engine)|(car|truck|engine) (to )?warm(ing)? up)\b"#) else { return nil }
+        let p = q.period ?? AskQuestion.part("morning", v.hour(v.now) >= 9 ? 1 : 0, v)
+        let day = v.offset(p.start)
+        guard let low = v.hours(v.time(day: day, hour: 0), max(p.end, v.time(day: day, hour: 9))).min(by: { $0.temperature < $1.temperature }) else { return nil }
+        if let snow = v.spells(v.time(day: day, hour: -6), p.end).first(where: { $0.isFrozen && $0.chance >= ForecastVoice.possible }) {
+            return say(snow.isLikely ? .yes : .maybe, v.says(whole(snow), chance: snow.chance), "It gets down to \(v.temp(low.temperature))")
+        }
+        let isDamp = low.dewPoint.map { low.temperature - $0 <= 3.5 } ?? true, isCalm = (low.windSpeed ?? 0) < 18
+        let text = "The low is \(v.temp(low.temperature)) around \(v.at(low.time))"
+        if low.temperature > 1 { return say(.no, text) }
+        return isDamp && isCalm ? say(.yes, "Frost is likely", text) : say(.maybe, "It's cold enough for frost, but \(isCalm ? "the air is dry" : "it's breezy")", text)
+    }
+
+    private func salting() -> Reply? {
+        guard q.has(#"\b(salt|salting|de-?icer|ice melt)\b|\b(driveway|sidewalk|walkway|(front )?steps|stairs)\b.*\b(ice|icy|slick|slippery|freeze|treat\w*|safe)\b"#), !q.has(#"\b(salted|shovel\w*|plow\w*|roads?|seal\w*|power ?wash\w*|steak|pasta|food|chicken|turkey|soup|eggs)\b"#) else { return nil }
+        let p = stretch
+        if let why = slick(in: p) { return say(.yes, why) }
+        return say(.no, "There's no snow or ice in the forecast \(q.period?.phrase ?? horizon)", dip(coldHours).map { "The coldest it gets is \($0.text)" })
+    }
+
+    private func looseThings() -> Reply? {
+        guard q.has(#"\b(patio|furniture|cushions|trash|garbage|recycling|bins?|decorations|inflatables?|chairs|grill cover|canopy|awning|(patio|table|beach) umbrella|umbrella (down|in)|trampoline|tent)\b|\b(put|move|bring|roll|wheel) (the |my |our )?grill (in|into|inside|away|back)\b"#),
+              q.has(#"\b(bring|take|put|roll|set|leave|tie|move|secure|blow\w*|fly away|knock\w*|tip\w*|safe)\b"#) else { return nil }
+        // "Can I take the trash out tonight?" hopes for calm air. "Should I bring the chairs in?" expects a gale.
+        let isPuttingOut = q.has(#"\b(take|put|roll|set|leave|bring)\b.*\b(out|outside|outdoors|curb)\b"#) && !q.has(#"\b(blow\w*|fly away|knock\w*|tip\w*|should i (bring|tie|secure))\b"#)
+        let p = isPuttingOut ? span : stretch
+        guard let wind = v.wind(p.start, p.end) else { return nil }
+        if isPuttingOut {
+            let wet = spells(in: p).first.map { v.says(shown($0, p), chance: $0.chance) }
+            if wind.gust >= 56 { return say(.no, "Gusts reach \(v.speed(wind.gust))\(wind.gustAt.map { " around \(v.at($0))" } ?? ""), enough to blow things around", wet) }
+            return say(.yes, "The wind stays light \(p.phrase), \(lightly(wind))", wet)
+        }
+        guard wind.gust >= 56, let strong = v.gusty(p.start, p.end, over: 56) else {
+            return say(.no, "The wind stays light \(q.period?.phrase ?? horizon), \(lightly(wind))", spells(in: p).first.map { v.says(whole($0), chance: $0.chance) })
+        }
+        let when = strong.0 == strong.1 ? "around \(v.at(strong.0))" : "from \(v.range(strong.0, strong.1))"
+        let isAct = q.has(#"\b(should|need|have to|bring|take|put|tie|move|secure)\b"#)
+        return say(.yes, isAct && strong.0 > v.now.addingTimeInterval(3600) ? "Do it before \(v.at(strong.0))" : nil, "Gusts reach \(v.speed(wind.gust)), strongest \(when)")
+    }
+}

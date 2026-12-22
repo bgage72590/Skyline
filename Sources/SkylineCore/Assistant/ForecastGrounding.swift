@@ -65,7 +65,7 @@ public struct ForecastGroundingSnapshot: Sendable {
     }
 }
 
-/// Thresholds the tools apply in code. The model quotes the resulting line; it does not decide them.
+/// Thresholds the older rules apply.
 public enum ForecastRainRules {
     /// A hour at or above this chance, or `amountMillimetres`, counts as rain in the window.
     public static let chancePercent = 30.0
@@ -90,41 +90,9 @@ public enum ForecastOutdoorRules {
 
 public enum ForecastToolCatalog {
     public static let resultCharacterBudget = 1200
-    public static let preambleCharacterBudget = 2100
-    public static let maxQuestionCharacters = 300
-
-    public static func description(for tool: ForecastToolName) -> String {
-        switch tool {
-        case .hourlyWindow:
-            "Blended hours for a short window, already in the user's units."
-        case .dailySummary:
-            "Blended daily forecast and the best outdoor day for the days you ask for."
-        case .rainTiming:
-            "When the blended forecast expects rain in a short window."
-        case .confidence:
-            "How much the models disagree, and how accurate Skyline has been here."
-        case .overnightLow:
-            "The overnight low and the hour it is reached."
-        case .sky:
-            "When the sky is sunny, clear, or cloudy."
-        case .wind:
-            "Wind speed and gusts for the hours you ask about."
-        case .snowIce:
-            "Snow and ice in the forecast, or that none is expected."
-        case .humidity:
-            "Humidity and dew point."
-        case .daylight:
-            "Sunrise and sunset."
-        case .uv:
-            "The UV index, or that this forecast has none."
-        case .unsupported:
-            "The question is outside what Skyline can answer from this forecast."
-        }
-    }
 }
 
 /// Facts computed from the blended forecast, per-model series, and accuracy report.
-/// Providers call this; they do not format weather themselves.
 public enum ForecastGrounding {
     public static func call(name: String, arguments: ForecastToolArguments,
                             snapshot: ForecastGroundingSnapshot) -> GroundingResult {
