@@ -13,7 +13,7 @@ public struct AccuracyReport: Sendable, Equatable {
     public var pendingForecasts: Int
     public var stationID: String?
     public var stationName: String?
-    /// Age-weighted scores over everything verified (≤ 90 days).
+    /// Age-weighted scores over everything verified (≤ 45 days).
     public var overall: [VerificationSource: SourceScore]
     public var byBucket: [LeadBucket: [VerificationSource: SourceScore]]
     /// Lowest temperature MAE over the last 7 days (leads < 48 h), when there's enough to say.
@@ -48,10 +48,12 @@ public enum VerificationKey {
 /// Persists issued forecasts, fetches NWS station observations, pairs them, and serves scores and
 /// adaptive weights. All work is small, throttled and off the main thread:
 /// * at most one issuance per location every 3 h (~21 rows), at most one observation fetch per hour;
-/// * JSONL files in Application Support, pruned to 90 days;
+/// * JSONL files in Application Support, pruned to 45 days;
+/// * they are read once, in the background, and what was verified stays in memory packed (`VerifiedHistory`);
 /// * scores/weights are cached and recomputed only when new pairs arrive.
 public actor ForecastVerifier {
-    public static let retentionDays = 90.0
+    /// An hour's say halves every 14 days in the scores and every 6 in the learned weights, so older ones hardly count.
+    public static let retentionDays = 45.0
     public static let issueInterval: TimeInterval = 3 * 3600
     public static let observationInterval: TimeInterval = 55 * 60
     /// Fix 3: 24 h negative cache after a failed US NWS stations seed (named Form4 day literal).
@@ -74,9 +76,16 @@ public actor ForecastVerifier {
     /// Display-only. Default reads `AccuracyHourlyPairing` (ON unless `-SkylineAccuracyHourlyPairing NO`).
     private let hourlyPairingIsEnabled: @Sendable () -> Bool
     private let config: AdaptiveWeighting.Config
-    private var loaded = false
+    /// The small files are in memory: each city's station, issue times, applied weights and rain calibration.
+    private var stateLoaded = false
+    /// `pending` and `verified` are in memory.
+    private var historyLoaded = false
+    private var historyReading: Task<SavedHistory, Never>?
+    private var historyHold: (@Sendable () async -> Void)?
+    /// How far back `verified` was last cut.
+    private var historyCutoff = Date.distantPast
     private var pending: [ForecastRecord] = []
-    private var verified: [VerifiedRecord] = []
+    private var verified = VerifiedHistory()
     private var meta: [String: Meta] = [:]
     private var cachedScores: [String: AccuracyScorer.Scores] = [:]
     private var cachedWeights: [String: BlendWeights] = [:]
@@ -174,14 +183,14 @@ public actor ForecastVerifier {
 
     /// True when a new issuance for `key` would be recorded (cheap check before sampling).
     public func wantsIssuance(_ key: String) -> Bool {
-        load()
+        loadState()
         guard let last = meta[key]?.lastIssued else { return true }
         return now().timeIntervalSince(last) >= Self.issueInterval
     }
 
-    public func record(_ records: [ForecastRecord], key: String) {
+    public func record(_ records: [ForecastRecord], key: String) async {
         guard let issued = records.map(\.issued).min() else { return }
-        load()
+        await loadHistory()
         // QA SF1 (build 32): gate on the forecast's issue time, not on when this call runs. The issue time
         // is captured before the (detached, possibly delayed) recording task, so gating on `now()` let two
         // issuances land minutes apart, and the accuracy merge then collapsed them (pairs dropped).
@@ -205,7 +214,7 @@ public actor ForecastVerifier {
     /// Fetches observations for due forecasts (hourly at most) and pairs them.
     public func verifyIfDue(key: String, stationsURL: URL?, near forecastPoint: Coordinate? = nil,
                             cityElevationM: Double? = nil) async {
-        load()
+        await loadHistory()
         if stationsURL != nil { usKeys.insert(key) }
         // Seed before the 55-min throttle / empty-due returns so fresh installs don't wait on verify.
         await seedBenchmarkStationIfMissing(key: key, stationsURL: stationsURL, near: forecastPoint,
@@ -226,13 +235,17 @@ public actor ForecastVerifier {
               let data = try? await client.get(url, headers: ["Accept": "application/geo+json"]),
               let obs = try? NWSObservationParser.decode(data) else { saveMeta(); return }
         lastNWSObs[key] = obs
-        ingest(observations: obs, key: key)
+        pairPending(with: obs, key: key)
         saveMeta()
     }
 
     /// Pairs due forecasts with observations (also used by tests).
-    public func ingest(observations obs: [StationObservation], key: String) {
-        load()
+    public func ingest(observations obs: [StationObservation], key: String) async {
+        await loadHistory()
+        pairPending(with: obs, key: key)
+    }
+
+    private func pairPending(with obs: [StationObservation], key: String) {
         let t = now()
         var newPairs: [VerifiedRecord] = []
         var keep: [ForecastRecord] = []
@@ -248,26 +261,26 @@ public actor ForecastVerifier {
         pending = keep
         writeAll(pending, to: "pending.jsonl")
         if !newPairs.isEmpty {
-            verified.append(contentsOf: newPairs)
+            forgetOldHistory()
+            for pair in newPairs { verified.append(pair) }
             append(newPairs, to: "verified.jsonl")
             unsyncedPairs += newPairs.count
-            cachedScores[key] = nil
-            cachedWeights[key] = nil
-            heldOutPools[key] = nil
-            notePopPairs(key)
+            notePairs(key)
         }
     }
 
-    /// The learned weights only if the history is already in memory; never reads the files. The first
-    /// forecast after launch doesn't wait for up to 90 days of history to load (L9): it uses neutral
-    /// weights and the history loads in the background for the next refresh.
+    /// Reads the small saved state and leaves the history alone. The first forecast after launch calls this, so it
+    /// has the weights and rain calibration of the last one before quitting.
+    public func prepare() { loadState() }
+
+    /// The learned weights without waiting for the history (L9). Until that is in memory this is what the city last
+    /// applied, which only US cities save, and nil for the rest: they start neutral and learn on the next refresh.
     ///
     /// `timeZoneIdentifier`, when passed, is the city's IANA zone for the PoP rate-limit day.
     /// `.pop` is merged only for a US key while `SkylineRainLearning` and measurement are on.
     public func weightsIfLoaded(_ key: String, timeZoneIdentifier: String? = nil) -> BlendWeights? {
-        guard loaded else { return nil }
-        if let timeZoneIdentifier { statusTimeZoneIdentifier[key] = timeZoneIdentifier }
-        var merged = weights(key, timeZoneIdentifier: timeZoneIdentifier)
+        guard historyLoaded else { return savedWeights(key) }
+        var merged = learnedWeights(key, timeZoneIdentifier: timeZoneIdentifier)
         if RainLearning.Switch.isWeightsEnabled(), AppliedTemperatureWeightStore.isUSALocationKey(key) {
             let pop = popWeights(key)
             if !pop.isEmpty { merged.multipliers[.pop] = pop }
@@ -275,16 +288,29 @@ public actor ForecastVerifier {
         return merged
     }
 
-    public var isLoaded: Bool { loaded }
+    private func savedWeights(_ key: String) -> BlendWeights? {
+        guard stateLoaded, AppliedTemperatureWeightStore.isUSALocationKey(key) else { return nil }
+        let applied = appliedTemperature.locations[key]
+        let pop = RainLearning.Switch.isWeightsEnabled() ? appliedPop.locations[key]?.multipliers ?? [:] : [:]
+        guard applied != nil || !pop.isEmpty else { return nil }
+        var weights = AdaptiveWeighting.blendWeights(temperature: applied?.multipliers ?? [:])
+        if let rain = applied?.rainMultipliers, !rain.isEmpty { weights.multipliers[.rain] = rain }
+        if !pop.isEmpty { weights.multipliers[.pop] = pop }
+        return weights
+    }
+
+    /// True once the history is in memory.
+    public var isLoaded: Bool { historyLoaded }
 
     /// US keys use the NWS obs station already on this verifier. Others use the benchmark pick.
-    /// A verifier that has not loaded returns nil and does not call `load()` (A4).
+    /// A verifier that has not loaded returns nil and reads no files (A4).
     public func winterStationIfLoaded(for key: String) async -> WinterStationRef? {
-        guard loaded else { return nil }
         if AppliedTemperatureWeightStore.isUSALocationKey(key) {
-            guard let id = meta[key]?.stationID, !id.isEmpty else { return nil }
+            guard stateLoaded, let id = meta[key]?.stationID, !id.isEmpty else { return nil }
             return WinterStationRef(id: id)
         }
+        // Asking the benchmark store makes it read its files, which can wait until the history is in too.
+        guard historyLoaded else { return nil }
         if let pick = await benchmark.station(for: key) {
             return WinterStationRef(id: pick.stationID, distanceKm: pick.distanceKm)
         }
@@ -299,19 +325,19 @@ public actor ForecastVerifier {
                                         stationID: nil, stationName: nil, stationFetched: nil)
             row.stationID = stationID
             meta[key] = row
-            loaded = true
         } else {
             let pick = MetarStationPick(stationID: stationID, coordinate: coordinate, distanceKm: 1, pickedAt: now())
             await benchmark.seedStation(pick, key: key)
-            loaded = true
         }
+        stateLoaded = true
+        historyLoaded = true
     }
 
     /// "Reset accuracy data" in Settings (L23): forgets every saved forecast and verified pair, on disk
     /// too. Learning starts over (neutral weights until 3 days are collected again).
     /// Accuracy PR 2 (B15): also clears benchmark/, corrections, training, metar-verified, and caches.
     public func reset() async {
-        pending = []; verified = []; meta = [:]; cachedScores = [:]; cachedWeights = [:]
+        pending = []; verified = VerifiedHistory(); meta = [:]; cachedScores = [:]; cachedWeights = [:]
         cachedWeightsMerged = [:]; cachedAppliedDay = [:]
         appliedTemperature = AppliedTemperatureWeightStore()
         cachedOffsets = [:]; cachedTod = [:]; cachedStatuses = [:]; correctionsReady = false
@@ -320,7 +346,10 @@ public actor ForecastVerifier {
         heldOutPools = [:]
         lastNWSObs = [:]
         clearPopLearning()
-        loaded = true
+        // A read still under way finds the history marked as loaded, and what it read is dropped.
+        stateLoaded = true
+        historyLoaded = true
+        historyReading = nil
         for name in ["pending.jsonl", "verified.jsonl", "meta.json", AppliedTemperatureWeightStore.fileName] {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
         }
@@ -345,10 +374,16 @@ public actor ForecastVerifier {
     /// Whether this Mac has something accuracy.json lacks.
     public var hasUnsyncedAccuracy: Bool { unsyncedPairs > 0 || resetNeedsPush }
 
-    /// This Mac's recent pairs and reset, ready to merge with accuracy.json (runs on this actor, off main).
-    public func syncFile() -> AccuracyFile {
-        load()
-        return AccuracyFile(reset: accuracyReset, pairs: AccuracySync.merge(verified, [], resetAt: accuracyReset?.at, now: now()))
+    /// This Mac's recent pairs and reset, ready to merge with accuracy.json. Sorting out up to 30,000 pairs happens
+    /// off this actor, which has forecasts to answer.
+    public func syncFile() async -> AccuracyFile {
+        await loadHistory()
+        let history = verified, reset = accuracyReset, t = now()
+        return await Task.detached(priority: .utility) {
+            let recent = history.newest(AccuracySync.maxStoredRecords,
+                                        since: t.addingTimeInterval(-AccuracySync.windowDays * 86400))
+            return AccuracyFile(reset: reset, pairs: AccuracySync.merge(recent, [], resetAt: reset?.at, now: t))
+        }.value
     }
 
     /// Pairs verified here that accuracy.json doesn't have yet.
@@ -366,8 +401,8 @@ public actor ForecastVerifier {
     /// Folds in pairs from the other Macs (de-duplicated, see `AccuracySync`) and a winning reset.
     /// Returns true when the local history changed.
     @discardableResult
-    public func absorb(_ file: AccuracyFile) -> Bool {
-        load()
+    public func absorb(_ file: AccuracyFile) async -> Bool {
+        await loadHistory()
         var changed = false
         var resetWon = false
         let t = now()
@@ -383,26 +418,35 @@ public actor ForecastVerifier {
             resetWon = true
         }
         let cutoff = t.addingTimeInterval(-Self.retentionDays * 86400)
-        let merged = AccuracySync.merge(verified, file.pairs.filter { $0.r.valid >= cutoff }, resetAt: accuracyReset?.at)
-        if changed || Set(merged) != Set(verified.map(AccuracySync.normalized)) {
-            verified = merged
-            writeAll(verified, to: "verified.jsonl")
+        var incoming = file.pairs.filter { $0.r.valid >= cutoff }
+        var cities = Set<String>()
+        if let at = accuracyReset?.at {
+            incoming.removeAll { AccuracySync.normalized($0).r.issued < at }
+            cities = verified.removeAll(issuedBefore: at)
+        }
+        let dropped = !cities.isEmpty
+        let merged = verified.merge(incoming)
+        cities.formUnion(merged.cities)
+        if resetWon || dropped || merged.rewrote {
+            writeVerified()
+        } else if !merged.added.isEmpty {
+            append(merged.added, to: "verified.jsonl")
+        }
+        if resetWon {
             cachedScores = [:]; cachedWeights = [:]
             heldOutPools = [:]
-            if resetWon {
-                clearPopLearning()
-                winter.store.generation.bump()
-                let files = winter.store
-                Task.detached { await files.discardFiles() }
-            } else {
-                for key in Set(merged.map(\.r.loc)) { notePopPairs(key) }
-            }
-            changed = true
+            clearPopLearning()
+            winter.store.generation.bump()
+            let files = winter.store
+            Task.detached { await files.discardFiles() }
+        } else {
+            for key in cities { notePairs(key) }
         }
+        if !cities.isEmpty { changed = true }
         // "Days collected" counts from the earliest pair any Mac has for the location.
-        for v in verified {
-            let k = v.r.loc
-            if meta[k]?.firstIssued.map({ v.r.issued < $0 }) ?? true { meta[k, default: Meta()].firstIssued = v.r.issued }
+        for key in verified.keys {
+            guard let earliest = verified.earliestIssued(for: key) else { continue }
+            if meta[key]?.firstIssued.map({ earliest < $0 }) ?? true { meta[key, default: Meta()].firstIssued = earliest }
         }
         if changed { saveMeta() }
         return changed
@@ -421,8 +465,12 @@ public actor ForecastVerifier {
     /// and are not rate-limited. US METAR→weights merge stays off: US cities are not in
     /// `metarWeightEligible`, so this path stays byte-identical to tip for that merge.
     /// `timeZoneIdentifier`, when passed, is the city zone for the rate-limit calendar day.
-    public func weights(_ key: String, timeZoneIdentifier: String? = nil) -> BlendWeights {
-        load()
+    public func weights(_ key: String, timeZoneIdentifier: String? = nil) async -> BlendWeights {
+        await loadHistory()
+        return learnedWeights(key, timeZoneIdentifier: timeZoneIdentifier)
+    }
+
+    private func learnedWeights(_ key: String, timeZoneIdentifier: String? = nil) -> BlendWeights {
         if let timeZoneIdentifier { statusTimeZoneIdentifier[key] = timeZoneIdentifier }
         // Accuracy PR 2 (B17): non-US METAR pairs feed AdaptiveWeighting inputs when gated.
         // US cities stay byte-identical (no merge).
@@ -435,7 +483,7 @@ public actor ForecastVerifier {
         if let w = cachedWeights[key], (cachedWeightsMerged[key] ?? false) == merge,
            !usa || cachedAppliedDay[key] == dayStamp { return w }
         // Learn from every member's full record (see `dedupingNOAAFamily(dropDuplicates:)`); display stays de-duplicated.
-        var records = AccuracySync.collapsedForScoring(verified.filter { $0.r.loc == key })
+        var records = AccuracySync.collapsedForScoring(verified.records(for: key))
         if merge {
             records = AccuracySync.collapsedForScoring(records + extra)
         }
@@ -462,6 +510,7 @@ public actor ForecastVerifier {
         guard RRFSBackfill.automaticallyFetch else { return }
         guard AccuracyMeasurement.isEnabled() else { return }
         guard AppliedTemperatureWeightStore.isUSALocationKey(key) else { return }
+        await loadHistory()
         if rrfsBackfillAttempted.contains(key) { return }
         let already = RRFSBackfillStore.points(in: directory, key: key)
         if RRFSBackfillStore.isFresh(directory, now: now()), !already.isEmpty { return }
@@ -481,7 +530,7 @@ public actor ForecastVerifier {
 
     private func rrfsDistinctDays(_ key: String) -> Int {
         var days = Set<Int>()
-        for rec in verified where rec.r.loc == key {
+        for rec in verified.records(for: key) {
             guard rec.r.values(.rrfs)?.t != nil || rec.r.values(.rrfs)?.p != nil else { continue }
             days.insert(Int(rec.r.valid.timeIntervalSince1970 / 86400))
         }
@@ -584,7 +633,7 @@ public actor ForecastVerifier {
     @discardableResult
     public func corrections(_ key: String, timeZoneIdentifier: String = TimeZone.gmt.identifier,
                             cityElevationM: Double? = nil, isUS: Bool? = nil) async -> [CorrectionTarget: Double] {
-        load()
+        await loadHistory()
         await benchmark.loadCorrectionsOnly()
         correctionsReady = true
         if isUS == true { usKeys.insert(key) }
@@ -666,18 +715,19 @@ public actor ForecastVerifier {
         return out
     }
 
-    public func report(_ key: String) -> AccuracyReport {
-        load()
+    public func report(_ key: String) async -> AccuracyReport {
+        await loadHistory()
         let s = scores(key)
         let t = now()
         let m = meta[key]
-        let recentRecords = AccuracySync.collapsedForScoring(verified.filter { $0.r.loc == key }).filter { $0.r.valid >= t.addingTimeInterval(-7 * 86400) && $0.r.leadHours < 48 }
+        let lastWeek = verified.records(for: key, since: t.addingTimeInterval(-7 * 86400))
+        let recentRecords = AccuracySync.collapsedForScoring(lastWeek).filter { $0.r.leadHours < 48 }
         let recent = AccuracyScorer.score(recentRecords, now: t, halfLifeDays: 0)
         let candidates = recent.overall.values.filter { $0.source != .blend && $0.tempN >= config.minSamples }
         let winner = candidates.min { ($0.tempMAE ?? .infinity) < ($1.tempMAE ?? .infinity) }
         let days = m?.firstIssued.map { t.timeIntervalSince($0) / 86400 } ?? 0
         // "Ready" means exactly "the learned weights are in use" (same thresholds, same weighted n).
-        let w = weights(key)
+        let w = learnedWeights(key)
         let temperatureReady = w.multipliers[.temperature]?.values.contains { !$0.isEmpty } == true
         return AccuracyReport(status: temperatureReady ? .ready : .collecting, daysCollected: days, verifiedPairs: s.pairs,
                               pendingForecasts: pending.filter { $0.loc == key }.count,
@@ -697,14 +747,15 @@ public actor ForecastVerifier {
     /// `hourlyPairingEnabled` overrides the stored flag for tests; nil uses that flag.
     /// Passing `false` returns `benchmark.summary(for:)` and does not read `verified.jsonl`.
     /// The cutoff is `now()`, never `Date()`.
-    /// A later call reuses `verified` already held in memory; `load()` reads the file only once.
+    /// A later call reuses `verified` already held in memory; the file is read only once.
     public func benchmarkSummary(_ key: String, hourlyPairingEnabled: Bool? = nil) async -> BenchmarkSummary? {
         guard var summary = await benchmark.summary(for: key) else { return nil }
         let enabled = hourlyPairingEnabled ?? hourlyPairingIsEnabled()
         guard enabled else { return summary }
-        load()
+        await loadHistory()
         let stored = await benchmark.hourlyPairs(for: key)
-        summary.pairedHourly = Self.derivedPairedHourly(stored: stored, verified: verified, key: key, now: now())
+        summary.pairedHourly = Self.derivedPairedHourly(stored: stored, verified: verified.records(for: key),
+                                                        key: key, now: now())
         return summary
     }
 
@@ -745,6 +796,7 @@ public actor ForecastVerifier {
                                nwsObservations: [StationObservation] = [],
                                cityElevationM: Double? = nil) async {
         guard AccuracyMeasurement.isEnabled() else { return }
+        await loadHistory()
         let nwsObservations = nwsObservations.isEmpty ? (lastNWSObs[key] ?? []) : nwsObservations
         let tz = TimeZone(identifier: timeZoneIdentifier) ?? .gmt
         let issued = now()
@@ -765,11 +817,15 @@ public actor ForecastVerifier {
 
         var pairs: [BenchmarkHourlyPair] = []
         var metarPairs: [VerifiedRecord] = []
+        var checked = Set<PendingHour>()
         var obs = isUS ? nwsObservations : await benchmark.metarObservations(for: key)
         if obs.isEmpty, !nwsObservations.isEmpty { obs = nwsObservations }
-        if !obs.isEmpty {
-            for r in pending where r.loc == key {
+        if let newest = obs.map(\.time).max() {
+            // A temperature has to be this close to the valid time, so later hours can't have one yet.
+            let reach = newest.addingTimeInterval(ObservationAggregator.instantTolerance)
+            for r in pending where r.loc == key && r.valid <= reach {
                 guard let o = ObservationAggregator.observe(obs, validTime: r.valid), let ot = o.t else { continue }
+                checked.insert(PendingHour(issued: r.issued, valid: r.valid))
                 if let bt = r.values(.blend)?.t {
                     pairs.append(BenchmarkHourlyPair(loc: key, issued: r.issued, valid: r.valid, kind: .skyline,
                                                      forecastC: bt, observedC: ot, uncorrectedC: bt))
@@ -795,6 +851,7 @@ public actor ForecastVerifier {
         await benchmark.recordMetPending(key: key, issued: issued, hours: metHours, fetchedAt: metFetchedAt)
         if !pairs.isEmpty { await benchmark.recordHourlyPairs(pairs) }
         if !metarPairs.isEmpty { await benchmark.recordMetarVerified(metarPairs) }
+        if !isUS { stopWaiting(for: checked, key: key) }
 
         let extraTemps = nwsObservations.compactMap { o -> (Date, Double)? in
             guard let t = o.temperatureC else { return nil }
@@ -828,8 +885,22 @@ public actor ForecastVerifier {
         }
         _ = await corrections(key, timeZoneIdentifier: timeZoneIdentifier, cityElevationM: elev)
         if popCalibrationNeedsRefresh(key) {
-            refreshPopCalibration(key, timeZoneIdentifier: timeZoneIdentifier)
+            calibrateRain(key, timeZoneIdentifier: timeZoneIdentifier)
         }
+    }
+
+    private struct PendingHour: Hashable { var issued: Date; var valid: Date }
+
+    /// `ingest` takes US forecasts off the waiting list once they're checked. Forecasts abroad are checked above,
+    /// against METARs, and used to stay: every refresh offered the same pairs to the benchmark store again.
+    private func stopWaiting(for checked: Set<PendingHour>, key: String) {
+        let tooOld = now().addingTimeInterval(-36 * 3600)
+        let waiting = pending.filter {
+            $0.loc != key || ($0.valid > tooOld && !checked.contains(PendingHour(issued: $0.issued, valid: $0.valid)))
+        }
+        guard waiting.count != pending.count else { return }
+        pending = waiting
+        writeAll(pending, to: "pending.jsonl")
     }
 
     /// Test seam (B17/H2): METAR→weights inputs as `runMeasurement` would set them for an eligible city.
@@ -862,7 +933,7 @@ public actor ForecastVerifier {
     /// Test seam: write verification-station meta (existing fields only) without a stations GET.
     func seedVerificationStationMeta(key: String, stationID: String, stationName: String? = nil,
                                      fetched: Date, lastObsCheck: Date? = nil) {
-        load()
+        loadState()
         meta[key, default: Meta()].stationID = stationID
         meta[key]?.stationName = stationName
         meta[key]?.stationFetched = fetched
@@ -870,20 +941,20 @@ public actor ForecastVerifier {
         saveMeta()
     }
 
-    func pendingCount(for key: String) -> Int {
-        load(); return pending.filter { $0.loc == key }.count
+    func pendingCount(for key: String) async -> Int {
+        await loadHistory(); return pending.filter { $0.loc == key }.count
     }
 
-    func verifiedCount(for key: String) -> Int {
-        load(); return verified.filter { $0.r.loc == key }.count
+    func verifiedCount(for key: String) async -> Int {
+        await loadHistory(); return verified.count(for: key)
     }
 
     func verificationStationID(for key: String) -> String? {
-        load(); return meta[key]?.stationID
+        loadState(); return meta[key]?.stationID
     }
 
     func lastObsCheck(for key: String) -> Date? {
-        load(); return meta[key]?.lastObsCheck
+        loadState(); return meta[key]?.lastObsCheck
     }
 
     public func benchmarkMetarCount(_ key: String) async -> Int { await benchmark.metarCount(for: key) }
@@ -900,10 +971,10 @@ public actor ForecastVerifier {
     public func heldOutPoolBuildCount() -> Int { heldOutPoolBuilds }
 
     /// In-memory verified pairs for tests. Does not write `verified.jsonl`.
-    func testingSeedVerified(_ records: [VerifiedRecord]) {
-        load()
-        verified.append(contentsOf: records)
+    func testingSeedVerified(_ records: [VerifiedRecord]) async {
+        await loadHistory()
         for rec in records {
+            verified.append(rec)
             heldOutPools[rec.r.loc] = nil
             notePopPairs(rec.r.loc)
         }
@@ -944,7 +1015,7 @@ public actor ForecastVerifier {
         var seen = Set<Dedup>()
         var pairs: [Pair] = []
         let minLead = BiasCorrection.minLeadHoursForLearning
-        for rec in verified where rec.r.loc == key {
+        for rec in verified.records(for: key) {
             guard rec.r.leadHours >= minLead else { continue }
             guard let bt = rec.r.values(.blend)?.t, bt.isFinite, let ot = rec.o.t, ot.isFinite else { continue }
             guard seen.insert(Dedup(issued: rec.r.issued, valid: rec.r.valid)).inserted else { continue }
@@ -996,7 +1067,7 @@ public actor ForecastVerifier {
 
     private func scores(_ key: String) -> AccuracyScorer.Scores {
         if let s = cachedScores[key] { return s }
-        let s = AccuracyScorer.score(AccuracySync.collapsedForScoring(verified.filter { $0.r.loc == key }), now: now())
+        let s = AccuracyScorer.score(AccuracySync.collapsedForScoring(verified.records(for: key)), now: now())
         cachedScores[key] = s
         return s
     }
@@ -1179,7 +1250,7 @@ public actor ForecastVerifier {
     /// arrived since the last refresh. A city that is merely off or paused, with today's stamp and
     /// no new pairs, returns false so a forecast refresh does not spawn one.
     public func popCalibrationNeedsRefresh(_ key: String) -> Bool {
-        guard loaded else { return false }
+        guard historyLoaded else { return false }
         guard AppliedTemperatureWeightStore.isUSALocationKey(key) else { return false }
         guard RainLearning.Switch.isCalibrationEnabled() else { return false }
         guard !popCalReadOnly else { return false }
@@ -1190,7 +1261,7 @@ public actor ForecastVerifier {
 
     /// The applied (a, b) when the phase is on. Nil while off, paused, collecting, or switched off.
     public func popCalibrationIfLoaded(_ key: String) -> (a: Double, b: Double)? {
-        guard loaded else { return nil }
+        guard stateLoaded else { return nil }
         guard RainLearning.Switch.isCalibrationEnabled() else { return nil }
         guard AppliedTemperatureWeightStore.isUSALocationKey(key) else { return nil }
         guard let entry = popCal.entry(for: key), entry.phase == .on,
@@ -1200,7 +1271,7 @@ public actor ForecastVerifier {
 
     /// Read-only status line. Does not ramp and does not write the file.
     public func popCalibrationStatus(_ key: String) -> String? {
-        load()
+        loadState()
         guard AppliedTemperatureWeightStore.isUSALocationKey(key) else { return nil }
         if let line = cachedPopStatuses[key] { return line }
         return statusLine(for: key)
@@ -1208,7 +1279,7 @@ public actor ForecastVerifier {
 
     /// True only while the paused footnote should show.
     public func popCalibrationIsPaused(_ key: String) -> Bool {
-        load()
+        loadState()
         if let paused = cachedPopPaused[key] { return paused }
         guard let entry = popCal.entry(for: key) else { return false }
         return entry.phase == .paused && entry.trainWetHours >= PopCalibration.minWetHours
@@ -1216,10 +1287,15 @@ public actor ForecastVerifier {
             && RainLearning.Switch.isCalibrationEnabled()
     }
 
-    /// Fit, ramp at most once today, and update the held-out phase. Synchronous on the actor, so
-    /// two overlapping calls take one ramp step (the actor does not interleave a non-suspending call).
-    public func refreshPopCalibration(_ key: String, timeZoneIdentifier: String? = nil) {
-        load()
+    /// Fit, ramp at most once today, and update the held-out phase. Once the history is in memory this is
+    /// synchronous on the actor, so two overlapping calls take one ramp step (the actor does not
+    /// interleave a non-suspending call).
+    public func refreshPopCalibration(_ key: String, timeZoneIdentifier: String? = nil) async {
+        await loadHistory()
+        calibrateRain(key, timeZoneIdentifier: timeZoneIdentifier)
+    }
+
+    private func calibrateRain(_ key: String, timeZoneIdentifier: String?) {
         if let timeZoneIdentifier { statusTimeZoneIdentifier[key] = timeZoneIdentifier }
         guard AppliedTemperatureWeightStore.isUSALocationKey(key) else { return }
         guard RainLearning.Switch.isCalibrationEnabled() else { return }
@@ -1229,7 +1305,7 @@ public actor ForecastVerifier {
             popRefreshGeneration[key] = popPairGeneration[key] ?? 0
             return
         }
-        let records = AccuracySync.collapsedForScoring(verified.filter { $0.r.loc == key })
+        let records = AccuracySync.collapsedForScoring(verified.records(for: key))
         let tz = timeZone(forWeightKey: key)
         let assessed = PopCalibration.assess(records: records, timeZone: tz, now: now())
         let previous = popCal.entry(for: key)
@@ -1285,7 +1361,7 @@ public actor ForecastVerifier {
     /// Install a pair without fitting, for tests. Stamps today so a second refresh does not step.
     func testingInstallPopCalibration(key: String, a: Double, b: Double, phase: PopCalibration.Phase,
                                       appliedOn: String? = nil) {
-        load()
+        loadState()
         let day = appliedOn ?? appliedLocalDay(for: key)
         let entry = PopCalibration.Entry(loc: key, a: a, b: b, appliedOn: day, phase: phase,
                                          heldOutDays: phase == .on ? PopCalibration.heldOutMinDays : 0,
@@ -1299,17 +1375,20 @@ public actor ForecastVerifier {
         cachedPopPaused[key] = nil
     }
 
-    func testingPendingRecords() -> [ForecastRecord] {
-        load()
+    func testingPendingRecords() async -> [ForecastRecord] {
+        await loadHistory()
         return pending
     }
+
+    /// Makes the read of the history wait for `hold`, so a test can see what is answered meanwhile.
+    func testingHoldHistory(_ hold: @escaping @Sendable () async -> Void) { historyHold = hold }
 
     private func popWeights(_ key: String) -> [LeadBucket: [VerificationSource: Double]] {
         guard AppliedTemperatureWeightStore.isUSALocationKey(key) else { return [:] }
         guard !popWeightsReadOnly else { return [:] }
         let day = appliedLocalDay(for: key)
         if cachedPopApplied[key] == day, let cached = cachedPopWeights[key] { return cached }
-        let records = AccuracySync.collapsedForScoring(verified.filter { $0.r.loc == key })
+        let records = AccuracySync.collapsedForScoring(verified.records(for: key))
         let proposal = PopWeightLearner.proposal(records: records, now: now())
         let previous = appliedPop.locations[key]
         let limited = AdaptiveWeighting.rateLimitedWeights(
@@ -1336,6 +1415,14 @@ public actor ForecastVerifier {
             switchOn: RainLearning.Switch.isCalibrationEnabled(), trainingReady: ready,
             phase: entry?.phase ?? .collecting, days: entry?.heldOutDays ?? 0,
             rawBrier: entry?.heldOutRawBrier ?? 0, calBrier: entry?.heldOutCalBrier ?? 0)
+    }
+
+    /// The city's verified pairs changed: whatever was worked out from them is worked out again.
+    private func notePairs(_ key: String) {
+        cachedScores[key] = nil
+        cachedWeights[key] = nil
+        heldOutPools[key] = nil
+        notePopPairs(key)
     }
 
     private func notePopPairs(_ key: String) {
@@ -1372,15 +1459,51 @@ public actor ForecastVerifier {
 
     // MARK: Files
 
-    private func load() {
-        guard !loaded else { return }
-        loaded = true
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    private struct SavedHistory: Sendable {
+        var pending: [ForecastRecord]
+        var verified: VerifiedHistory
+        /// `verified.jsonl` without its old lines, when it's due a rewrite.
+        var trimmed: Data?
+    }
+
+    /// Reads the saved forecasts off this actor. Tens of megabytes of JSON take seconds, and the first forecast after
+    /// launch asks this actor for its weights and calibration meanwhile. Everyone who needs them shares one read.
+    private func loadHistory() async {
+        loadState()
+        guard !historyLoaded else { return }
+        let t = now()
+        let cutoff = t.addingTimeInterval(-Self.retentionDays * 86400)
+        let reading = historyReading ?? Task.detached(priority: .utility) { [directory, historyHold] in
+            await historyHold?()
+            let pending = Self.readAll(ForecastRecord.self, from: directory.appendingPathComponent("pending.jsonl"))
+                .filter { $0.valid > t.addingTimeInterval(-2 * 86400) }
+            let saved = VerifiedHistory.read(directory.appendingPathComponent("verified.jsonl"), since: cutoff)
+            return SavedHistory(pending: pending, verified: saved.history, trimmed: saved.trimmed)
+        }
+        historyReading = reading
+        let saved = await reading.value
+        // Another caller may have put it in place by now, or a reset thrown it away.
+        guard !historyLoaded else { return }
+        historyLoaded = true
+        historyReading = nil
+        historyCutoff = cutoff
+        pending = saved.pending
+        verified = saved.verified
+        try? saved.trimmed?.write(to: directory.appendingPathComponent("verified.jsonl"), options: .atomic)
+    }
+
+    /// Once a day, lets go of pairs that have grown too old to use. The file is trimmed at the next launch.
+    private func forgetOldHistory() {
         let cutoff = now().addingTimeInterval(-Self.retentionDays * 86400)
-        pending = readAll(ForecastRecord.self, from: "pending.jsonl").filter { $0.valid > now().addingTimeInterval(-2 * 86400) }
-        let all = readAll(VerifiedRecord.self, from: "verified.jsonl")
-        verified = all.filter { $0.r.valid >= cutoff }
-        if verified.count != all.count { writeAll(verified, to: "verified.jsonl") } // prune
+        guard cutoff.timeIntervalSince(historyCutoff) >= 86400 else { return }
+        historyCutoff = cutoff
+        verified.removeAll(validBefore: cutoff)
+    }
+
+    private func loadState() {
+        guard !stateLoaded else { return }
+        stateLoaded = true
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         appliedTemperature = AppliedTemperatureWeightStore.load(from: directory)
         let popWeights = AppliedPopWeightStore.load(from: directory)
         appliedPop = popWeights.store
@@ -1406,8 +1529,8 @@ public actor ForecastVerifier {
         let d = JSONDecoder(); d.dateDecodingStrategy = .secondsSince1970; return d
     }()
 
-    private func readAll<T: Decodable>(_ type: T.Type, from name: String) -> [T] {
-        guard let data = try? Data(contentsOf: directory.appendingPathComponent(name)) else { return [] }
+    private static func readAll<T: Decodable>(_ type: T.Type, from url: URL) -> [T] {
+        guard let data = try? Data(contentsOf: url) else { return [] }
         return data.split(separator: UInt8(ascii: "\n")).compactMap { try? Self.decoder.decode(T.self, from: Data($0)) }
     }
 
@@ -1434,6 +1557,12 @@ public actor ForecastVerifier {
 
     private func writeAll<T: Encodable>(_ items: [T], to name: String) {
         try? lines(items).write(to: directory.appendingPathComponent(name), options: .atomic)
+    }
+
+    private func writeVerified() {
+        var data = Data()
+        for key in verified.keys { data.append(lines(verified.records(for: key))) }
+        try? data.write(to: directory.appendingPathComponent("verified.jsonl"), options: .atomic)
     }
 
     private func saveMeta() {
