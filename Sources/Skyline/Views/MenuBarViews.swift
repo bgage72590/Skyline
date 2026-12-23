@@ -176,6 +176,11 @@ struct MenuBarContentView: View {
             } else {
                 Text("Open Skyline to add a location.").frame(maxWidth: .infinity, minHeight: 80)
             }
+            if updates.failure != nil {
+                Label("Skyline couldn’t install its last update. Settings says why.", systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Rectangle().fill(.white.opacity(0.25)).frame(height: 0.5)
             // Build 35 footer (UI/UX spec "Footer layout fix"): seven controls no longer fit 316 pt, so the
             // daily ones stay visible as 28 pt icons and the rare ones move into a "…" menu.
@@ -206,7 +211,7 @@ struct MenuBarContentView: View {
                         // SettingsLink is inert in the ⌃⌥W HotkeyPanel, so Settings opens the AppKit way (QA #3).
                         // Each item also closes the ⌃⌥W hotkey panel (QA build-41 F1).
                         Button("Settings…") { GlobalHotkey.closePanel(); AppExit.openSettings() }
-                        Button(updates.downloadingTitle ?? "Check for Updates…") {
+                        Button(updates.busyTitle ?? "Check for Updates…") {
                             GlobalHotkey.closePanel()
                             UpdateAlerts.check()
                         }

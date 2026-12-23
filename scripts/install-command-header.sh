@@ -18,5 +18,6 @@ for _ in $(seq 1 300); do
   sleep 1
 done
 zipinfo -1 "$ZIPFILE" >/dev/null 2>&1 || { echo "Skyline.zip didn't download from iCloud within 5 minutes. Check iCloud Drive, then run this again." >&2; exit 1; }
-set -- "$ZIPFILE"
+# "Install Skyline.command" --allow-downgrade puts an older build back without asking.
+set -- "$@" "$ZIPFILE"
 # ---- verified install (scripts/install-verified.sh) ----

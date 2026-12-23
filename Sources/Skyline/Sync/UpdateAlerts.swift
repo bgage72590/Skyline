@@ -24,12 +24,12 @@ enum UpdateAlerts {
                 let have = Updater.installedBuild
                 let prompt = NSAlert()
                 prompt.messageText = "Update Skyline to build \(version)?"
-                prompt.informativeText = "This Mac has build \(have). Skyline checks the new app, then installs it. Cities stay on this Mac."
+                prompt.informativeText = "This Mac has build \(have). Skyline checks the new app first, then closes for a moment to install it. Cities stay on this Mac."
                 prompt.addButton(withTitle: "Update")
                 prompt.addButton(withTitle: "Cancel")
                 guard prompt.runModal() == .alertFirstButtonReturn else { return }
-                if let reason = await AutoUpdater.commitManual(version: version, zip: zip) {
-                    alert(title: "Couldn’t update Skyline", body: ManualUpdateCopy.body(reason: reason, build: version))
+                if let problem = await AutoUpdater.commitManual(version: version, zip: zip) {
+                    alert(title: "Couldn’t update Skyline", body: problem)
                 }
             }
         }

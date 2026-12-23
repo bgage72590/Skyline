@@ -8,11 +8,13 @@ final class SlimLaunchTests: XCTestCase {
         eventID: UInt32? = SlimLaunch.openApplication,
         propData: UInt32? = nil,
         launchKindArgument: String? = nil,
+        afterAutomaticUpdate: Bool = false,
         slimModeNo: Bool = false,
         showInDock: Bool? = nil
     ) -> SlimLaunchDecision {
         SlimLaunch.decide(eventClass: eventClass, eventID: eventID, propData: propData,
-                          launchKindArgument: launchKindArgument, slimModeNo: slimModeNo, showInDock: showInDock)
+                          launchKindArgument: launchKindArgument, afterAutomaticUpdate: afterAutomaticUpdate,
+                          slimModeNo: slimModeNo, showInDock: showInDock)
     }
 
     func testLoginItemEventIsLogin() {
@@ -73,6 +75,23 @@ final class SlimLaunchTests: XCTestCase {
         XCTAssertEqual(unknown.kind, .login, "an unrecognised argument leaves the classifier in charge")
         let blank = decide(eventClass: nil, eventID: nil, launchKindArgument: "  ")
         XCTAssertEqual(blank.kind, .manual)
+    }
+
+    func testAutomaticUpdateOpensNoWindow() {
+        let updated = decide(launchKindArgument: "update")
+        XCTAssertEqual(updated.kind, .update)
+        XCTAssertFalse(updated.opensWindow)
+        XCTAssertTrue(decide(launchKindArgument: "update", slimModeNo: true).opensWindow)
+    }
+
+    /// Builds up to 300 open the new copy without the argument, so it looks like somebody opened Skyline.
+    func testAutomaticUpdateByAnOlderBuildOpensNoWindow() {
+        let updated = decide(afterAutomaticUpdate: true)
+        XCTAssertEqual(updated.kind, .update)
+        XCTAssertFalse(updated.opensWindow)
+        XCTAssertEqual(decide(eventClass: nil, eventID: nil, afterAutomaticUpdate: true).kind, .update)
+        XCTAssertEqual(decide(propData: SlimLaunch.launchedAsLoginItem, afterAutomaticUpdate: true).kind, .login)
+        XCTAssertEqual(decide(launchKindArgument: "manual", afterAutomaticUpdate: true).kind, .manual)
     }
 
     func testSlimModeNoAlwaysShowsWindow() {

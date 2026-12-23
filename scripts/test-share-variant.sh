@@ -245,11 +245,20 @@ refuse() {
   pass "$name"
 }
 
+# People with the share copy have no build Mac to go to, and the folder the update came from is no way out of it.
+assert_safe_advice() {
+  grep -qF "Don't open anything in the folder it came from, including Install Skyline.command." "$CASE/out.txt" \
+    || { cat "$CASE/out.txt" >&2; fail "$1 didn't warn about the folder"; }
+  grep -qF "Ask Brian to publish Skyline again." "$CASE/out.txt" || fail "$1 didn't say what to do instead"
+  if grep -qF "Update Skyline.command" "$CASE/out.txt"; then fail "$1 named the build Mac's updater"; fi
+}
+
 new_case bad-sha
 make_zip "$SHARE_ID" 201 "$CASE/zip/Skyline.zip"
 printf 'deadbeef\n' > "$CASE/zip/Skyline.sha256"
 run_share --expect-build 201 --newer-than 100 "$CASE/zip/Skyline.zip"
 refuse "tampered sidecar"
+assert_safe_advice "tampered sidecar"
 
 new_case missing-sha
 make_zip "$SHARE_ID" 201 "$CASE/zip/Skyline.zip"
@@ -262,6 +271,15 @@ make_zip "$SHARE_ID" 150 "$CASE/zip/Skyline.zip"
 run_share --expect-build 150 --newer-than 200 "$CASE/zip/Skyline.zip"
 refuse "downgrade"
 
+new_case downgrade-by-hand
+make_zip "$SHARE_ID" 150 "$CASE/zip/Skyline.zip"
+mkdir -p "$DEST/Contents"
+write_plist "$SHARE_ID" 200 "$DEST/Contents/Info.plist"
+run_share "$CASE/zip/Skyline.zip" </dev/null
+[[ "$RC" == 3 ]] || { cat "$CASE/out.txt" >&2; fail "downgrade by hand rc=$RC"; }
+grep -qF "This Mac has build 200, and this is build 150." "$CASE/out.txt" || fail "downgrade by hand didn't warn"
+refuse "downgrade by hand"
+
 new_case equal-build
 make_zip "$SHARE_ID" 200 "$CASE/zip/Skyline.zip"
 run_share --expect-build 200 --newer-than 200 "$CASE/zip/Skyline.zip"
@@ -271,6 +289,7 @@ new_case mismatch
 make_zip "$SHARE_ID" 201 "$CASE/zip/Skyline.zip"
 run_share --expect-build 999 --newer-than 100 "$CASE/zip/Skyline.zip"
 refuse "build mismatch"
+assert_safe_advice "build mismatch"
 
 new_case truncated
 printf 'not a zip\n' > "$CASE/zip/Skyline.zip"
@@ -283,12 +302,14 @@ make_zip "$SHARE_ID" 201 "$CASE/zip/Skyline.zip"
 export SKYLINE_TEST_SIGNING_SHA1="0123456789abcdef0123456789abcdef01234567"
 run_share --expect-build 201 --newer-than 100 "$CASE/zip/Skyline.zip"
 refuse "ad-hoc leaf"
+assert_safe_advice "ad-hoc leaf"
 
 new_case m1-leaf
 make_zip "$SHARE_ID" 201 "$CASE/zip/Skyline.zip"
 export SKYLINE_TEST_SIGNING_SHA1="$M1"
 run_share --expect-build 201 --newer-than 100 "$CASE/zip/Skyline.zip"
 refuse "M1 leaf"
+assert_safe_advice "M1 leaf"
 
 # --- Brian's installer rejects a share-id bundle; the share installer rejects a Brian-id bundle ---
 new_case cross-brian
@@ -318,7 +339,8 @@ run_share --expect-build 201 --newer-than 200 "$CASE/zip/Skyline.zip"
 [[ "$RC" != 0 ]] || fail "open fail rc=0"
 [[ "$(cat "$DEST/OLD")" == "old" ]] || fail "open fail did not restore"
 [[ -f "$HOME/Library/Caches/$SHARE_ID/update-bad-build" ]] || fail "open fail did not record the bad build"
-assert_open_count 2 "open failure"
+# Three tries for the new copy, then three for the one put back.
+assert_open_count 6 "open failure"
 pass "open failure rolls back"
 
 new_case no-health
@@ -580,6 +602,7 @@ for name in Skyline.zip Skyline.sha256 "Install Skyline.command" VERSION.txt HOW
   [[ -f "$feed/$name" ]] || fail "share publish missing $name"
 done
 [[ "$(tail -1 "$trace")" == "Skyline.version" ]] || fail "Skyline.version was not last"
+grep -qF 'set -- "$@" "$ZIPFILE"' "$feed/Install Skyline.command" || fail "Install Skyline.command drops --allow-downgrade"
 zip_bytes="$(wc -c < "$feed/Skyline.zip" | tr -d '[:space:]')"
 sha_line2="$(awk 'NR==2 { print $1; exit }' "$feed/Skyline.sha256")"
 [[ "$sha_line2" == "$zip_bytes" ]] || fail "sidecar size was $sha_line2, zip is $zip_bytes"

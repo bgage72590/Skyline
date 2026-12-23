@@ -10,6 +10,7 @@ interactive MapKit map with an animated timeline. No API keys, nothing paid.
 **The short way:** on the MacBook Neo, double-click **Update Skyline.command** (its first run puts a link to it
 on the Desktop). It gets the newest `main`, backs up your settings and the installed app to
 `~/SkylinePrefsBackup`, then builds and installs. Answer y and it publishes too, and the other Macs update themselves.
+Nothing is published until the new version has opened on this Mac with all of your cities.
 
 ```bash
 ./build-app.sh            # swift build (release) → build/Skyline.app → sign (Neo leaf only) →
@@ -50,8 +51,12 @@ repo touches the keychain or the private key.
 On any Mac: open iCloud Drive › Skyline in Finder and double-click **Install Skyline.command**. The first
 time on a Mac, if macOS says it can't be opened, right-click it › Open › Open (once). It downloads the
 zip from iCloud if needed, checks the signature (same check as `install-verified.sh`), quits Skyline,
-replaces /Applications/Skyline.app, relaunches it and prints the installed build. Later updates: the
-app's own "Update Skyline…", or the .command again.
+replaces /Applications/Skyline.app, relaunches it and prints the installed build. If the zip holds an older
+build than the Mac has, it says so and asks first. Later updates: the app's own "Update Skyline…", or the
+.command again.
+
+If it says the app isn't signed by the expected certificate, don't open anything in that folder. Someone may
+have changed it. Run **Update Skyline.command** on the build Mac instead: it builds from GitHub and can publish again.
 
 Note: the .command itself lives in iCloud, so whoever can edit that folder could change it (the zip's
 signature check can't protect a modified installer). It's Brian's own iCloud; for the strict path use
@@ -67,8 +72,13 @@ the command, so a swapped zip is refused), then runs the verified installer that
 After that, updates are a menu item: **Skyline › Update Skyline…** (also in Settings › Sync & updates).
 It reads `Skyline.version`, and when iCloud has a newer build it asks, then runs the installer bundled
 in the installed (signed) app: signature check, refuses anything not newer, replaces
-`/Applications/Skyline.app` and relaunches. Nothing checks in the background. Location permission
-carries over between builds signed by the same certificate.
+`/Applications/Skyline.app` and relaunches. Skyline also checks by itself, and installs a newer build when none of
+its windows are open. After that kind of update it opens without a window. Location permission carries over between
+builds signed by the same certificate.
+
+Skyline stays open until the new copy has passed every check. If something fails after it closes, the installer puts
+the old copy back, opens it, and Skyline says why: in an alert if you asked for the update, or in the dropdown and
+Settings if it was automatic. It doesn't try the same build again right away.
 
 ### Installing on other Macs (verified script, manual)
 
@@ -89,7 +99,11 @@ After each new build has synced:
 ```bash
 ~/bin/skyline-install                      # from iCloud Drive/Skyline/Skyline.zip
 ~/bin/skyline-install --verify-only ~/Downloads/Skyline.zip   # check only
+~/bin/skyline-install --allow-downgrade    # put an older build back without being asked
 ```
+
+It says which build this Mac has and which one it's installing. An older one goes in only if you answer y, or pass
+`--allow-downgrade` when there's nobody to ask. Skyline's own updates never go back to an older build.
 
 The trusted certificate hash is `CERT_SHA1_NEO` (`54F905943CCCFD406F9E8CE0089B192DCA6B7F30`, MacBook Neo)
 in `scripts/install-verified.sh`. `CERT_SHA1_M1` (`7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6`) is still
