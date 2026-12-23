@@ -138,21 +138,28 @@ public actor Level2Index {
     public static let shared = Level2Index()
     private var cache: [String: (at: Date, volumes: [Level2Catalog.Volume])] = [:]
     private var inflight: [String: Task<[Level2Catalog.Volume], Never>] = [:]
-    private let client: Level2Client
+    private let list: @Sendable (String) async -> [Level2Catalog.Volume]
     public var ttl: TimeInterval
+    /// A volume that opens in a frame's minute is in the bucket this long after the minute starts.
+    static let arrival: TimeInterval = 75
 
     public init(client: Level2Client = Level2Client(), ttl: TimeInterval = 90) {
-        self.client = client
+        self.init(ttl: ttl) { await Level2Discovery.volumes(icao: $0, client: client) }
+    }
+
+    init(ttl: TimeInterval, list: @escaping @Sendable (String) async -> [Level2Catalog.Volume]) {
+        self.list = list
         self.ttl = ttl
     }
 
-    public func volumes(icao: String, now: Date = Date()) async -> [Level2Catalog.Volume] {
-        if let hit = cache[icao], now.timeIntervalSince(hit.at) < ttl { return hit.volumes }
+    /// `newest` is the latest frame to match. A list from before that frame's volume could have arrived is
+    /// not used again: the newest picture is the one people look at, and its scan would be missing.
+    public func volumes(icao: String, newest: Date? = nil, now: Date = Date()) async -> [Level2Catalog.Volume] {
+        if let hit = cache[icao], now.timeIntervalSince(hit.at) < ttl,
+           newest.map({ hit.at.timeIntervalSince($0) >= Self.arrival }) ?? true { return hit.volumes }
         if let task = inflight[icao] { return await task.value }
-        let client = self.client
-        let task = Task<[Level2Catalog.Volume], Never> {
-            await Level2Discovery.volumes(icao: icao, client: client)
-        }
+        let list = self.list
+        let task = Task<[Level2Catalog.Volume], Never> { await list(icao) }
         inflight[icao] = task
         let volumes = await task.value
         inflight[icao] = nil

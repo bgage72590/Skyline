@@ -849,9 +849,9 @@ final class RadarDrawState: @unchecked Sendable {
     func set(_ new: [TileKey: RadarTile], zoom: Int, token: AnyHashable, prebuilt: [TileKey: CGImage]? = nil,
              expandMissing: Bool = true, nearest: Bool? = nil) -> [TileKey: RadarTile] {
         lock.lock()
-        let keepSweep = new.isEmpty && sweepImage != nil
+        let keepSweep = RadarPolicy.keepsScan(tiles: new.count, scanShown: sweepImage != nil, sameFrame: token == frameToken)
         lock.unlock()
-        // A failed refresh has no tiles. Leave the sweep that is already on screen.
+        // A late pass over this frame's tiles, which were dropped when its sweep arrived.
         if keepSweep { return [:] }
         if token != frameToken { expanded = prebuilt ?? [:]; frameToken = token }
         else if let prebuilt { expanded.merge(prebuilt) { old, _ in old } }
@@ -998,8 +998,8 @@ final class RadarLayerView: NSView {
         let level2ID = UUID()
         var sweeps: [Level2Sweep?]
         var mrms: [MRMSField?]
-        /// The file each scan above came from. A newer list of frames takes over the scans they share, so a
-        /// reload every few minutes downloads one scan instead of the whole loop.
+        /// Which scan each one above is: an MRMS file, or one pass of a site's volume. A newer list of frames
+        /// takes over the scans they share, so a reload every few minutes downloads one instead of the loop.
         var volumes: [String?]
         var level2Task: Task<Void, Never>?
         var mrmsTask: Task<Void, Never>?
@@ -1021,7 +1021,7 @@ final class RadarLayerView: NSView {
             volumes = Array(repeating: nil, count: frames.count)
         }
 
-        /// The scans held here, by file.
+        /// The scans held here, by which one each is.
         func held<Scan>(_ scans: [Scan?]) -> [String: Scan] {
             var out: [String: Scan] = [:]
             for (scan, volume) in zip(scans, volumes) { if let scan, let volume { out[volume] = scan } }
@@ -1323,19 +1323,25 @@ final class RadarLayerView: NSView {
             for await loaded in stream {
                 let index = loaded.index
                 let sweep = loaded.sweep
-                let volume = loaded.volume
+                let scan = loaded.scan
                 DispatchQueue.main.async { [weak self] in
-                    self?.installSweep(sweep, volume: volume, frame: index, generation: id)
+                    self?.installSweep(sweep, scan: scan, frame: index, generation: id)
                 }
             }
         }
     }
 
-    private func installSweep(_ sweep: Level2Sweep, volume: String, frame i: Int, generation id: UUID) {
+    private func installSweep(_ sweep: Level2Sweep, scan: String, frame i: Int, generation id: UUID) {
         guard let g = [active, pending].compactMap({ $0 }).first(where: { $0.level2ID == id }),
               g.sweeps.indices.contains(i), g.sweeps[i] == nil else { return }
         g.sweeps[i] = sweep
-        g.volumes[i] = volume
+        g.volumes[i] = scan
+        gridArrived(g, i)
+    }
+
+    /// A sweep or field takes the place of its frame's tiles, and goes up if that frame is the one wanted:
+    /// on screen as tiles, or still waiting for them while the frame before it shows.
+    private func gridArrived(_ g: Generation, _ i: Int) {
         let removed = g.tiles[i].count
         g.tiles[i] = [:]
         g.requested[i] = []
@@ -1343,8 +1349,8 @@ final class RadarLayerView: NSView {
         g.provisional[i] = []
         Self.liveTiles -= removed
         scheduleProgressReport()
-        guard g === active else { return }
-        if shownFrame == i || (shownFrame == nil && shownIndex(g) == i) { presentGrid(g, i) }
+        guard g === active else { return promotePendingIfReady() }
+        if shownFrame == i || shownIndex(g) == i { presentGrid(g, i) }
     }
 
     /// Paints a Level II sweep or MRMS field for the visible map off the main thread, then hard-cuts
@@ -1425,6 +1431,11 @@ final class RadarLayerView: NSView {
         guard let painted = paint.picture else {
             if active === g, shownFrame == i {
                 SkylineLog.radarLevel2("radar level2 site=\(site) index=\(i) source=\(source == .mrms ? "mrms" : "level2") draw=failed")
+                // This frame has nothing to put up. An older picture of it can stay; another frame's can't.
+                if states[0].token != Self.token(g, i) {
+                    states[0].clear()
+                    renderers[0]?.setNeedsDisplay()
+                }
             }
             return
         }
@@ -1520,15 +1531,7 @@ final class RadarLayerView: NSView {
               g.mrms.indices.contains(i), g.mrms[i] == nil, g.sweeps[i] == nil else { return }
         g.mrms[i] = field
         g.volumes[i] = volume
-        let removed = g.tiles[i].count
-        g.tiles[i] = [:]
-        g.requested[i] = []
-        g.missing[i] = []
-        g.provisional[i] = []
-        Self.liveTiles -= removed
-        scheduleProgressReport()
-        guard g === active else { return }
-        if shownFrame == i || (shownFrame == nil && shownIndex(g) == i) { presentGrid(g, i) }
+        gridArrived(g, i)
     }
 
     /// Painted frames for this view. A second pass over the loop reuses them.
@@ -1941,11 +1944,20 @@ final class RadarLayerView: NSView {
         return removed > 0
     }
 
+    /// Whether a refreshed set can take over the screen: its frame has loaded, and it is a picture. A dry one
+    /// counts, so the old rain goes when the rain does.
+    private func canTakeOver(_ p: Generation) -> Bool {
+        let i = shownIndex(p)
+        guard p.frames.indices.contains(i), p.isComplete(i, desired: desired) else { return false }
+        let frame = p.frames[i]
+        let knownEmpty = !desired.isEmpty && desired.allSatisfy { key in
+            frame.url(z: key.z, x: key.x, y: key.y).map { RadarImageCache.shared.isKnownEmpty($0) } ?? false
+        }
+        return RadarPolicy.hasDrawable(tiles: p.tiles[i].count, grid: p.hasGrid(i), knownEmpty: knownEmpty)
+    }
+
     private func promotePendingIfReady() {
-        guard let p = pending, p.isComplete(shownIndex(p), desired: desired) else { return }
-        let shown = shownIndex(p)
-        let grid = p.sweeps[shown] != nil || p.mrms[shown] != nil
-        guard RadarPolicy.hasDrawable(tiles: p.tiles[shown].count, grid: grid) else { return }
+        guard let p = pending, canTakeOver(p) else { return }
         // Swap: the old set is released here, then the new one fills the rest of its loop.
         // A1b: a new scan or newest-frame upgrade bypasses `RadarPlayback.crossfade`. While the
         // loop is playing the swap is a hard cut; when it is not, one fade then the hand-back.
@@ -2008,7 +2020,8 @@ final class RadarLayerView: NSView {
                 resolved += desired.reduce(0) { $0 + ((g.tiles[i][$1] != nil || g.missing[i].contains($1)) ? 1 : 0) }
             }
         }
-        return Double(resolved) / Double(needed.count * desired.count)
+        return RadarPolicy.reportedProgress(Double(resolved) / Double(needed.count * desired.count),
+                                            oldPictureUp: g === pending && !canTakeOver(g))
     }
 
     // MARK: Measurement (pan test, memory log)

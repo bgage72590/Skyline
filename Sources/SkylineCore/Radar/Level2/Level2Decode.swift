@@ -22,8 +22,12 @@ public struct Level2Sweep: Sendable {
     public var radialCount: Int
     /// The tilt ended (end-of-elevation, the next tilt started, or the bins are full).
     public var complete: Bool
+    /// The clutter mask that cleaned `gates` (`Level2QC.filtered`). Nil until every tile of one has arrived.
+    public var mask: String?
+    /// `gates` as the radar sent them, held only while a better mask may still come.
+    public var received: [UInt8]?
 
-    public var heldBytes: Int { gates.count + filled.count }
+    public var heldBytes: Int { gates.count + filled.count + (received?.count ?? 0) }
 
     public init(site: String, latitude: Double, longitude: Double, time: Date,
                 azimuthCount: Int = 720, gateCount: Int, firstGateMeters: Double, gateSpacingMeters: Double,
@@ -44,6 +48,24 @@ public struct Level2Sweep: Sendable {
         self.radialCount = radialCount
         self.complete = complete
     }
+
+    /// Widest run of bearings that never arrived, in degrees.
+    public var widestGapDegrees: Double {
+        guard azimuthCount > 0, filled.count == azimuthCount, filled.contains(where: { $0 != 0 }) else { return 360 }
+        var widest = 0, run = 0
+        // Twice round, so a gap across north counts as one.
+        for bin in 0..<azimuthCount * 2 {
+            run = filled[bin % azimuthCount] != 0 ? 0 : run + 1
+            widest = max(widest, run)
+        }
+        return Double(widest) * 360 / Double(azimuthCount)
+    }
+
+    /// A beam or two can go missing. One lost download is 60°.
+    static let maxGapDegrees = 1.5
+
+    /// The whole circle arrived. A missing slice would be drawn as dry weather.
+    public var isWhole: Bool { complete && widestGapDegrees <= Self.maxGapDegrees }
 
     /// Reflectivity at a ground point, or nil outside the sweep, in an unreceived azimuth, or below threshold.
     /// Range is capped at a WSR-88D's useful reflectivity range (the same 460 km `NexradStation` uses).
@@ -133,19 +155,40 @@ public enum Level2Geometry {
     }
 }
 
+/// One pass of the antenna in a volume's scan plan.
+public struct Level2PlannedPass: Equatable, Sendable {
+    /// Counted from 1. Every radial of the pass carries it.
+    public var number: Int
+    public var angleDegrees: Double
+    /// The long-range pass that reflectivity comes from. The one after it at the same angle measures wind.
+    public var isSurveillance: Bool
+    /// The first chunk it can start in. Chunk 1 is the plan itself, and a pass is stored 120 radials to a chunk.
+    /// In 3 volumes of 100, status reports in chunks of their own push the passes after them back.
+    public var firstChunk: Int
+}
+
 /// Incremental Archive II reader. Chunks are appended in order; a record split across chunks waits.
-/// Stops after the lowest tilt, so the rest of the volume is never downloaded or held.
+/// Stops after one tilt, the lowest unless `seek` names another, so the rest of the volume is never
+/// downloaded or held.
 public struct Level2VolumeReader: Sendable {
     private var bytes: [UInt8] = []
     private var cursor = 0
     private var headerDone = false
     private var builder: Level2SweepBuilder
-    /// Lowest tilt has ended (or a higher tilt started). Further bytes are ignored.
+    /// The tilt has ended (or the next one started). Further bytes are ignored.
     public private(set) var elevationDone = false
+    /// What the antenna does in this volume, from its first chunk. Empty until that has been read.
+    public private(set) var plan: [Level2PlannedPass] = []
 
     public init(fallbackLatitude: Double, fallbackLongitude: Double) {
         builder = Level2SweepBuilder(fallbackLatitude: fallbackLatitude, fallbackLongitude: fallbackLongitude)
     }
+
+    /// Reads the pass with this number instead of the first to arrive.
+    public mutating func seek(pass number: Int) { builder.wanted = UInt8(clamping: number) }
+
+    /// When the tilt being read began, once a radial of it has arrived.
+    public var began: Date? { builder.began }
 
     public mutating func append(_ data: Data) {
         guard !elevationDone, !data.isEmpty else { return }
@@ -198,53 +241,72 @@ public struct Level2VolumeReader: Sendable {
     }
 
     /// Control word is a big-endian int32. Negative means bzip2 of that many bytes (ICD). The chunk
-    /// feed writes a positive length in front of a `BZh` payload, so the magic decides.
+    /// feed writes a positive length in front of a `BZh` payload, so the magic decides. Nil when the
+    /// record hasn't all arrived. A damaged one comes back empty, so the records after it are still read.
     private mutating func nextRecord() -> [UInt8]? {
         guard bytes.count - cursor >= 4, let word = u32(cursor).map({ Int32(bitPattern: $0) }) else { return nil }
-        let size = Int(word < 0 ? -word : word)
+        let size = Int(word.magnitude) // `-word` traps for Int32.min
         guard size > 0, size <= (4 << 20) else { elevationDone = true; return nil }
         guard bytes.count - cursor >= 4 + size else { return nil }
         let payload = Array(bytes[cursor + 4..<cursor + 4 + size])
         cursor += 4 + size
-        if payload.starts(with: [0x42, 0x5a, 0x68]) {
-            return Level2BZip.decompress(payload)
+        let magic: [UInt8] = [0x42, 0x5a, 0x68]
+        if payload.starts(with: magic) {
+            return Level2BZip.decompress(payload) ?? []
         }
-        if payload.count > 4, payload[4] == 0x42, payload[5] == 0x5a, payload[6] == 0x68 {
-            return Level2BZip.decompress(Array(payload.dropFirst(4)))
+        if payload.dropFirst(4).starts(with: magic) {
+            return Level2BZip.decompress(Array(payload.dropFirst(4))) ?? []
         }
-        if word < 0 { return nil }
-        return payload
+        return word < 0 ? [] : payload
     }
 
-    /// Returns true when the lowest tilt is finished.
+    /// Only radials (message 31) are as long as they say. Every other message sits in a slot of this many
+    /// bytes, counted from the 12 unused ones in front of its header.
+    static let slotBytes = 2_432
+
+    /// Returns true when the tilt is finished.
     private mutating func consume(_ raw: [UInt8]) -> Bool {
         var p = 0
-        var zeros = 0
         while p + 16 <= raw.count, !elevationDone {
-            if p + 28 <= raw.count, raw[p..<p + 12].allSatisfy({ $0 == 0 }), Self.validHeader(raw, p + 12) {
-                p += 12
-                zeros = 0
+            let framed = p + 28 <= raw.count && raw[p..<p + 12].allSatisfy({ $0 == 0 }) && Self.validHeader(raw, p + 12)
+            let header = framed ? p + 12 : p
+            guard framed || Self.validHeader(raw, p) else {
+                // A slot nothing was written to. Anything else is damage, and what follows can't be found.
+                guard raw[p..<min(p + 28, raw.count)].allSatisfy({ $0 == 0 }) else { break }
+                p += Self.slotBytes
                 continue
             }
-            if Self.validHeader(raw, p) {
-                zeros = 0
-                let length = Int(Self.u16(raw, p)) * 2
-                let type = raw[p + 3]
-                if type == 31, builder.take(raw, message: p, length: length) { return true }
-                p += length
-                continue
+            let length = Int(Self.u16(raw, header)) * 2
+            switch raw[header + 3] {
+            case 31:
+                if builder.take(raw, message: header, length: length) { return true }
+                p = header + length
+            case 5:
+                plan = Self.plan(raw, body: header + 16, limit: header + length)
+                p = header - 12 + Self.slotBytes
+            default:
+                // Status messages turn up between the radials of a tilt.
+                p = header - 12 + Self.slotBytes
             }
-            // Padding after the last message in a decompressed chunk. A real header is never skipped:
-            // its size high byte can be 0.
-            if raw[p] == 0 {
-                zeros += 1
-                if zeros > 64 { break }
-                p += 1
-                continue
-            }
-            break
         }
         return elevationDone
+    }
+
+    /// Message 5, the scan plan: 22 bytes, then 46 for each pass.
+    private static func plan(_ raw: [UInt8], body: Int, limit: Int) -> [Level2PlannedPass] {
+        guard body + 22 <= limit else { return [] }
+        let count = Int(u16(raw, body + 6))
+        guard count > 0, body + 22 + count * 46 <= limit else { return [] }
+        var passes: [Level2PlannedPass] = []
+        var chunk = 2
+        for i in 0..<count {
+            let at = body + 22 + i * 46
+            passes.append(Level2PlannedPass(number: i + 1,
+                                            angleDegrees: Double(Int16(bitPattern: u16(raw, at))) * 180 / 32_768,
+                                            isSurveillance: raw[at + 3] == 1, firstChunk: chunk))
+            chunk += raw[at + 4] & 1 != 0 ? 6 : 3 // 720 radials (super-resolution), or 360
+        }
+        return passes
     }
 
     static func validHeader(_ raw: [UInt8], _ p: Int) -> Bool {
@@ -290,6 +352,9 @@ private struct Level2SweepBuilder: Sendable {
     var filled: [UInt8] = []
     var radialCount = 0
     var elevation: UInt8?
+    /// The pass to read. Nil takes the first to arrive.
+    var wanted: UInt8?
+    var began: Date?
     var complete = false
     var usedVolumeLocation = false
 
@@ -298,19 +363,26 @@ private struct Level2SweepBuilder: Sendable {
         longitude = fallbackLongitude
     }
 
-    /// True when this radial ends the lowest tilt or a higher tilt has started.
+    /// True when this radial ends the tilt or the next one has started.
     mutating func take(_ raw: [UInt8], message: Int, length: Int) -> Bool {
         let body = message + 16
         guard body + 34 <= message + length else { return false }
         let status = raw[body + 21]
         let el = raw[body + 22]
         let azimuth = Double(Level2VolumeReader.f32(raw, body + 12))
-        guard azimuth.isFinite else { return false }
-        if let elevation, el != elevation {
-            complete = true
-            return true
+        guard (0...360).contains(azimuth) else { return false }
+        if let elevation {
+            if el != elevation {
+                complete = true
+                return true
+            }
+        } else {
+            if let wanted, el != wanted { return false }
+            elevation = el
+            began = Level2VolumeReader.date(day: Int(Level2VolumeReader.u16(raw, body + 8)),
+                                            milliseconds: Int(Level2VolumeReader.u32(raw, body + 4)))
+            if let began { time = began }
         }
-        if elevation == nil { elevation = el }
         let azRes = raw[body + 20]
         let blocks = Int(Level2VolumeReader.u16(raw, body + 30))
         guard blocks > 0, blocks <= 12, body + 32 + blocks * 4 <= message + length else { return false }
@@ -338,7 +410,7 @@ private struct Level2SweepBuilder: Sendable {
                 ref = (ptr, n, first, step, word, sc, off)
             }
         }
-        if let ref, ref.gates > 0, ref.step > 0, ref.scale != 0 {
+        if let ref, Self.isPlausible(gates: ref.gates, step: ref.step, scale: ref.scale, offset: ref.offset) {
             store(ref, raw: raw, body: body, limit: message + length, azimuth: azimuth, azRes: azRes)
         }
         if status == 2 || status == 4 {
@@ -346,6 +418,12 @@ private struct Level2SweepBuilder: Sendable {
             return true
         }
         return false
+    }
+
+    /// 460 km of 250 m gates is 1,840. Past these, the numbers are damage, and the radial is left out.
+    private static func isPlausible(gates: Int, step: Int, scale: Float, offset: Float) -> Bool {
+        (1...2_000).contains(gates) && (100...4_000).contains(step)
+            && (0.01...1_000).contains(scale) && abs(offset) <= 100_000
     }
 
     private mutating func store(_ ref: (ptr: Int, gates: Int, first: Int, step: Int, word: Int, scale: Float, offset: Float),
@@ -359,6 +437,8 @@ private struct Level2SweepBuilder: Sendable {
             gates = [UInt8](repeating: 0, count: azimuthCount * gateCount)
             filled = [UInt8](repeating: 0, count: azimuthCount)
         }
+        // Every radial of a tilt has its gates in the same places. One that says otherwise is damaged.
+        guard Double(ref.first) == firstGate, Double(ref.step) == spacing else { return }
         let dataAt = body + ref.ptr + 28
         let bins = azRes == 2 ? 2 : 1 // a 1.0° radial covers two 0.5° bins
         let center = Level2Geometry.azimuthIndex(degrees: azimuth, count: azimuthCount)
