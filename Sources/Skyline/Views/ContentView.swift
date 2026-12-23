@@ -35,8 +35,9 @@ struct ContentView: View {
                 .navigationSplitViewColumnWidth(min: 250, ideal: 290, max: 380)
         } detail: {
             if let location = store.selectedLocation {
+                // Not a new identity per city: that built another map view (~100 MB) on every click.
                 LocationDetailView(location: location)
-                    .id(location.id + "|" + store.clockStyle.rawValue)
+                    .id(store.clockStyle)
             } else {
                 EmptyStateView()
             }

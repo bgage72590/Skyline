@@ -32,14 +32,15 @@ public struct Level2Client: Sendable {
     public var maxObjectBytes: Int
     public var maxListBytes: Int
 
-    public init(session: URLSession? = nil, maxObjectBytes: Int = 2 << 20, maxListBytes: Int = 3 << 20) {
+    /// `disk` keeps the chunks, for the next time one is asked for.
+    public init(session: URLSession? = nil, disk: URLCache? = nil, maxObjectBytes: Int = 2 << 20, maxListBytes: Int = 3 << 20) {
         if let session {
             self.session = session
         } else {
             let config = URLSessionConfiguration.ephemeral
             config.timeoutIntervalForRequest = 12
             config.requestCachePolicy = .reloadIgnoringLocalCacheData
-            config.urlCache = nil
+            config.urlCache = disk
             config.httpCookieAcceptPolicy = .never
             config.httpShouldSetCookies = false
             config.httpCookieStorage = nil
@@ -107,7 +108,8 @@ public struct Level2Client: Sendable {
 
     public func get(key: String) async throws -> Data {
         guard let url = Self.objectURL(key: key) else { throw Level2Error.disallowedHost }
-        return try await get(url, limit: maxObjectBytes)
+        guard let disk = session.configuration.urlCache else { return try await get(url, limit: maxObjectBytes) }
+        return try await disk.radarFile(url) { try await get(url, limit: maxObjectBytes) }
     }
 
     private func listPage(prefix: String, token: String?, maxKeys: Int, delimiter: String?) async throws -> Level2Catalog.ListPage {
@@ -121,7 +123,7 @@ public struct Level2Client: Sendable {
 
     private func get(_ url: URL, limit: Int) async throws -> Data {
         guard Level2Hosts.allows(url) else { throw Level2Error.disallowedHost }
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         request.timeoutInterval = 12
         request.setValue(URLSessionHTTPClient.genericUserAgent, forHTTPHeaderField: "User-Agent")
         let (data, response) = try await session.data(for: request)

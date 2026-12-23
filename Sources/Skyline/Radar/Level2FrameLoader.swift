@@ -1,17 +1,10 @@
 import Foundation
 import SkylineCore
 
-/// Loads the lowest tilt for one site loop. `RadarGridJob` paints it for the visible map.
+/// Finds and decodes the lowest tilt for each frame of a site loop. `RadarGridJob` paints it for the visible map.
 /// The IEM tiles stay the fallback: a missing volume, a short read, or a decode failure leaves them up.
 enum Level2FrameLoader {
-    struct Loaded: Sendable {
-        var index: Int
-        var sweep: Level2Sweep
-        /// The volume it came from, so the next list of frames can use it again.
-        var volume: String
-    }
-
-    private static let client = Level2Client()
+    private static let client = Level2Client(disk: RadarDisk.cache)
 
     static func siteID(_ template: String) -> String? {
         guard let range = template.range(of: "ridge::") else { return nil }
@@ -20,73 +13,42 @@ enum Level2FrameLoader {
         return String(id)
     }
 
-    /// `known` is what the last list of frames already downloaded, by volume. Only the new scans are fetched.
-    static func sweeps(frames: [RadarFrame], icao: String, latitude: Double, longitude: Double, shown: Int, known: [String: Level2Sweep]) -> AsyncStream<Loaded> {
-        AsyncStream { continuation in
-            let task = Task {
-                await produce(frames: frames, icao: icao, latitude: latitude, longitude: longitude,
-                              shown: shown, known: known, continuation: continuation)
-                continuation.finish()
-            }
-            continuation.onTermination = { _ in task.cancel() }
+    /// The scan file of each observed frame, by index. Reads the station's list of volumes, and none of the volumes:
+    /// each is downloaded when the map asks for it. Frames close together can share one.
+    static func files(for frames: [RadarFrame]) async -> [Int: RadarScanFile] {
+        let observed = frames.indices.filter { !frames[$0].isForecast }
+        guard let site = observed.lazy.compactMap({ siteID(frames[$0].urlTemplate) }).first else {
+            let composite = frames.contains { $0.urlTemplate.contains("USCOMP") }
+            SkylineLog.radarLevel2("radar level2 source=iem reason=\(composite ? "composite" : "no-site")")
+            return [:]
         }
-    }
-
-    private static func produce(frames: [RadarFrame], icao: String, latitude: Double, longitude: Double,
-                                shown: Int, known: [String: Level2Sweep], continuation: AsyncStream<Loaded>.Continuation) async {
+        guard let station = NexradStation.station(id: site) else {
+            SkylineLog.radarLevel2("radar level2 site=\(site) source=iem reason=unknown-site")
+            return [:]
+        }
+        let icao = station.icao
         let volumes = await Level2Index.shared.volumes(icao: icao)
-        if Task.isCancelled { return }
-        let matched = Level2Catalog.match(times: frames.map(\.time), volumes: volumes)
+        let matched = Level2Catalog.match(times: observed.map { frames[$0].time }, volumes: volumes)
         SkylineLog.radarLevel2("radar level2 site=\(icao) frames=\(frames.count) volumes=\(volumes.count) matched=\(matched.count)")
-        var order: [Int] = []
-        if frames.indices.contains(shown) { order.append(shown) }
-        for i in frames.indices where i != shown && !frames[i].isForecast { order.append(i) }
-        let cache = SweepCache(known)
-        await withTaskGroup(of: Loaded?.self) { group in
-            var cursor = 0
-            var inflight = 0
-            func pump() {
-                while inflight < 2, cursor < order.count {
-                    let index = order[cursor]
-                    cursor += 1
-                    inflight += 1
-                    let frame = frames[index]
-                    let volume = matched[frame.time]
-                    group.addTask {
-                        guard let volume else {
-                            let delta = volumes.map { Int(abs($0.time.timeIntervalSince(frame.time))) }.min() ?? -1
-                            SkylineLog.radarLevel2("radar level2 site=\(icao) index=\(index) source=iem reason=no-volume delta=\(delta)")
-                            return nil
-                        }
-                        if let hit = await cache.get(volume.prefix) {
-                            SkylineLog.radarLevel2("radar level2 site=\(icao) index=\(index) source=level2 volume=\(volume.prefix)")
-                            return Loaded(index: index, sweep: hit, volume: volume.prefix)
-                        }
-                        guard let sweep = await load(volume: volume, latitude: latitude, longitude: longitude, qc: qcTemplate(frame)) else {
-                            SkylineLog.radarLevel2("radar level2 site=\(icao) index=\(index) source=iem reason=decode-failed volume=\(volume.prefix)")
-                            return nil
-                        }
-                        await cache.set(volume.prefix, sweep)
-                        SkylineLog.radarLevel2("radar level2 site=\(icao) index=\(index) source=level2 volume=\(volume.prefix) radials=\(sweep.radialCount)")
-                        return Loaded(index: index, sweep: sweep, volume: volume.prefix)
-                    }
-                }
+        var files: [Int: RadarScanFile] = [:]
+        for index in observed {
+            let frame = frames[index]
+            guard let volume = matched[frame.time] else {
+                let delta = volumes.map { Int(abs($0.time.timeIntervalSince(frame.time))) }.min() ?? -1
+                SkylineLog.radarLevel2("radar level2 site=\(icao) index=\(index) source=iem reason=no-volume delta=\(delta)")
+                continue
             }
-            pump()
-            for await item in group {
-                inflight -= 1
-                if let item { continuation.yield(item) }
-                if Task.isCancelled { break }
-                pump()
+            let qc = qcTemplate(frame)
+            files[index] = RadarScanFile(name: volume.prefix) {
+                guard let sweep = await load(volume: volume, latitude: station.latitude, longitude: station.longitude, qc: qc) else {
+                    SkylineLog.radarLevel2("radar level2 site=\(icao) index=\(index) source=iem reason=decode-failed volume=\(volume.prefix)")
+                    return nil
+                }
+                SkylineLog.radarLevel2("radar level2 site=\(icao) index=\(index) source=level2 volume=\(volume.prefix) radials=\(sweep.radialCount)")
+                return RadarScan(file: volume.prefix, grid: .sweep(sweep))
             }
         }
-    }
-
-    private actor SweepCache {
-        private var sweeps: [String: Level2Sweep]
-        init(_ known: [String: Level2Sweep]) { sweeps = known }
-        func get(_ prefix: String) -> Level2Sweep? { sweeps[prefix] }
-        func set(_ prefix: String, _ sweep: Level2Sweep) { sweeps[prefix] = sweep }
+        return files
     }
 
     private static func qcTemplate(_ frame: RadarFrame) -> String? {
@@ -110,7 +72,7 @@ enum Level2FrameLoader {
             if total > 8 << 20 { break }
             reader.append(data)
         }
-        guard let sweep = reader.finish() else { return nil }
+        guard !Task.isCancelled, let sweep = reader.finish() else { return nil }
         guard let qc else { return sweep }
         return await applyQC(sweep, template: qc)
     }

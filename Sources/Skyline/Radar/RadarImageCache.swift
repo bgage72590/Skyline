@@ -5,6 +5,17 @@ import ImageIO
 import Network
 import SkylineCore
 
+/// The radar files on disk: tiles, and the scan files (Level II, MRMS), so a scan that had to leave memory isn't
+/// downloaded again.
+enum RadarDisk {
+    /// The disk does the real work; RAM only for the last few bursts (L8 / E1).
+    static let cache: URLCache = {
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            .map { SkylineIdentity.radarTilesDirectory(identity: SkylineIdentity.bundleID, base: $0) }
+        return URLCache(memoryCapacity: 4 << 20, diskCapacity: 300 << 20, directory: dir)
+    }()
+}
+
 /// Decoded radar tiles shared by every radar map. Downloads go through a disk-backed URLCache
 /// (tile servers send `max-age`), decoding happens off the main thread, and concurrent requests
 /// for the same tile are coalesced.
@@ -13,7 +24,6 @@ final class RadarImageCache {
     static let shared = RadarImageCache()
 
     private let session: URLSession
-    private let urlCache: URLCache
     private let images = NSCache<NSString, RadarTile>()
     private struct Waiter {
         /// Still needed? (false once the requesting map/zoom/frame set is gone) — checked before starting.
@@ -65,11 +75,7 @@ final class RadarImageCache {
 
     private init() {
         let config = URLSessionConfiguration.default
-        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            .map { SkylineIdentity.radarTilesDirectory(identity: SkylineIdentity.bundleID, base: $0) }
-        // Encoded PNGs: the disk cache does the real work; RAM only for the last few bursts (L8 / E1).
-        urlCache = URLCache(memoryCapacity: 4 << 20, diskCapacity: 300 << 20, directory: dir)
-        config.urlCache = urlCache
+        config.urlCache = RadarDisk.cache
         config.requestCachePolicy = .useProtocolCachePolicy
         config.httpMaximumConnectionsPerHost = 8
         config.timeoutIntervalForRequest = 15
@@ -119,16 +125,38 @@ final class RadarImageCache {
         NotificationCenter.default.post(name: Self.retryNotification, object: nil)
     }
 
-    /// Window closed: drop decoded tiles nobody is drawing and the encoded-response RAM cache.
+    /// Window closed: drop decoded tiles and scans nobody is drawing, and the encoded-response RAM cache.
     func trim() {
-        images.removeAllObjects()
-        // Shrinking the RAM capacity evicts the in-memory copies; the disk cache is untouched.
-        urlCache.memoryCapacity = 0
-        urlCache.memoryCapacity = 4 << 20
+        dropUnused()
         pruneFailures()
         // Scan rasters (~1 MB each, up to 40) and QC masks are only needed to cut new tiles.
         let rasters = rasterStore.store, masks = maskStore, precip = precipStore
-        Task { await rasters.purge(); await masks.purge(); await precip.purge() }
+        Task {
+            await rasters.purge(); await masks.purge(); await precip.purge()
+            MemoryRelief.soon() // now that there is something to hand back
+        }
+    }
+
+    /// Nothing has played the loop for a while (`RadarLoopHold`): what only its other frames needed goes. The frame on
+    /// screen keeps its raster and its snow and hail mask, so a pan or zoom doesn't have to wait for them.
+    /// `hidden`: nobody can see the window either, so the tiles and scans kept for a quick return go too.
+    func releaseLoop(hidden: Bool) {
+        if hidden { dropUnused() }
+        let rasters = rasterStore.store, masks = maskStore, precip = precipStore
+        Task {
+            await rasters.trim(keep: 2); await rasters.restore()
+            await precip.trim(keep: 2); await precip.restore()
+            await masks.purge()
+            MemoryRelief.soon()
+        }
+    }
+
+    private func dropUnused() {
+        RadarScanCache.shared.removeAll()
+        images.removeAllObjects()
+        // Shrinking the RAM capacity evicts the in-memory copies; the disk cache is untouched.
+        RadarDisk.cache.memoryCapacity = 0
+        RadarDisk.cache.memoryCapacity = 4 << 20
     }
 
     private func pruneFailures() {
@@ -195,18 +223,19 @@ final class RadarImageCache {
         // screen changes; only re-attach-without-network after a pan-back gets slower.
         images.totalCostLimit = critical ? 1 << 20 : Self.normalCacheBytes / 4
         if critical { images.removeAllObjects() }
+        RadarScanCache.shared.removeAll()
         // CR #7.5: scan rasters (~1 MB each) shrink too; the shown loop re-fetches what it needs.
         let rasters = rasterStore.store, precip = precipStore
         let keep = critical ? 2 : 12
         Task { await rasters.trim(keep: keep); await precip.trim(keep: keep) }
-        urlCache.memoryCapacity = 0
-        urlCache.memoryCapacity = 1 << 20
+        RadarDisk.cache.memoryCapacity = 0
+        RadarDisk.cache.memoryCapacity = 1 << 20
         restoreTask?.cancel()
         restoreTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(120))
             guard !Task.isCancelled, let self else { return }
             self.images.totalCostLimit = Self.normalCacheBytes
-            self.urlCache.memoryCapacity = 4 << 20
+            RadarDisk.cache.memoryCapacity = 4 << 20
             await self.rasterStore.store.restore()
             await self.precipStore.restore()
         }

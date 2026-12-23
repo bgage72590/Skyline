@@ -24,8 +24,8 @@ final class WeatherStore {
         didSet {
             defaults.set(selectedID, forKey: Keys.selected)
             // A different city starts on its forecast, not the previous city's map/panel/alert. This used
-            // to be an onChange in LocationDetailView, which never fired: the view is re-created per city
-            // (L32). Selection changes come from user actions, never from layout.
+            // to be an onChange in LocationDetailView, which never fired while the view was re-created per
+            // city (L32). Selection changes come from user actions, never from layout.
             if selectedID != oldValue {
                 if radarExpanded { radarExpanded = false }
                 if activeModule != nil { activeModule = nil }
@@ -480,7 +480,7 @@ final class WeatherStore {
                 if errors[location.id] != nil { errors[location.id] = nil }
                 quietRetries.succeeded(location.id)
                 scheduleHousekeeping()
-                await refreshAccuracy(for: location)
+                refreshAccuracySoon(for: location)
                 return
             }
 
@@ -547,7 +547,7 @@ final class WeatherStore {
             scheduleHousekeeping()
             // A saved forecast still comes with live warnings. `considerNotifications` leaves out the rest.
             considerNotifications(report, for: location)
-            await refreshAccuracy(for: location)
+            refreshAccuracySoon(for: location)
         } catch is CancellationError {
             // Deferred #5 note: a cancelled load must not leave "Updating…" up unless a retry is pending.
             // A cancellation is not recorded as an attempt.
@@ -1147,6 +1147,12 @@ final class WeatherStore {
         await service.history?.reset()
         accuracy = [:]
         for location in allLocations { await refreshAccuracy(for: location) }
+    }
+
+    /// For the end of a load. After launch the summary waits for the forecast history to be read, and the next
+    /// city's forecast must not wait with it.
+    private func refreshAccuracySoon(for location: WeatherLocation) {
+        Task { await refreshAccuracy(for: location) }
     }
 
     /// Pulls the verifier's summary for a location (cheap: cached until new pairs arrive).

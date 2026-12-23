@@ -59,14 +59,14 @@ final class RadarPlayback {
     }
     var isPlaying = false {
         didSet {
-            updateHoldsLoop()
+            updateHold()
             updateClock()
             if isPlaying != oldValue { notifyMotion() }
         }
     }
     var isVisible = false {
         didSet {
-            updateHoldsLoop(); updateClock(); updateStormPoll(); updateFreshness()
+            updateHold(); updateClock(); updateStormPoll(); updateFreshness()
             // Tile retries pause while the window is hidden; catch up once it's back (next main-queue turn).
             if isVisible && !oldValue { RadarImageCache.shared.requestRetryWhenVisible() }
         }
@@ -77,15 +77,14 @@ final class RadarPlayback {
     var isScrubbingRadar = false {
         didSet {
             guard isScrubbingRadar != oldValue else { return }
-            updateHoldsLoop()
+            updateHold()
             notifyMotion()
         }
     }
-    /// Whether map views hold every frame of the loop. Only while playing (or queued to play), scrubbing,
-    /// or for `releaseLoopAfter` after that; otherwise just the shown frame's tiles stay in memory.
-    @ObservationIgnored private(set) var holdsLoop = false
+    /// How much of the loop the maps fetch and keep: every frame while playing (or queued to play) or scrubbing, and
+    /// for a while after that. Otherwise just the frame on screen.
+    @ObservationIgnored private(set) var hold = RadarLoopHold()
     @ObservationIgnored private var releaseTask: Task<Void, Never>?
-    static let releaseLoopAfter: Duration = .seconds(45)
     /// Fraction (0…1) of all frames' visible tiles that are loaded, reported by the map view.
     private(set) var progress: Double = 0
     private(set) var isLoadingIndex = false
@@ -357,30 +356,29 @@ final class RadarPlayback {
     func addSink(_ sink: RadarLayerView) { sinks.add(sink) }
     func removeSink(_ sink: RadarLayerView) { sinks.remove(sink) }
 
-    private func updateHoldsLoop() {
-        let wanted = isVisible && (isPlaying || isScrubbingRadar)
-        if wanted {
-            releaseTask?.cancel(); releaseTask = nil
-            guard !holdsLoop else { return }
-            holdsLoop = true
+    private func updateHold() {
+        let before = hold
+        hold.update(isVisible: isVisible, isPlaying: isPlaying, isScrubbing: isScrubbingRadar)
+        if hold.fetchesLoop, !before.keepsScans {
             // The loop isn't loaded until the map says so: not "ready", so the clock can't step onto
             // blank frames before the first progress report.
             progress = 0
             progressGate.reset()
-            notifyLoopHold()
-        } else if holdsLoop, releaseTask == nil {
+        }
+        if !hold.awaitsRelease {
+            releaseTask?.cancel(); releaseTask = nil
+        } else if releaseTask == nil {
             // Keep the loop briefly (pause → play again is instant), then free all but the shown frame.
             releaseTask = Task { [weak self] in
-                try? await Task.sleep(for: Self.releaseLoopAfter)
+                try? await Task.sleep(for: RadarLoopHold.releaseAfter)
                 guard !Task.isCancelled, let self else { return }
                 self.releaseTask = nil
-                guard !(self.isVisible && (self.isPlaying || self.isScrubbingRadar)) else { return }
-                self.holdsLoop = false
+                self.hold.release()
                 self.notifyLoopHold()
-                MemoryRelief.soon()
+                RadarImageCache.shared.releaseLoop(hidden: !self.isVisible)
             }
-            if !isVisible { releaseTask?.cancel(); releaseTask = nil; holdsLoop = false; notifyLoopHold() }
         }
+        if hold != before { notifyLoopHold() }
     }
 
     private func notifyLoopHold() {
