@@ -8,6 +8,18 @@ public enum MenuSummary {
         RainTiming.text(report, now: now, hourLabel: hourLabel)
     }
 
+    /// The rain card's icon: what's falling now, or what the next 2 hours bring. An umbrella when it's dry.
+    public static func rainSymbol(_ report: WeatherReport, now: Date) -> String {
+        guard report.current.condition.isPrecipitation || Briefing.rainDueSoon(report, now: now) else { return "umbrella" }
+        return WeatherCondition(wmoCode: report.nowcastCode(at: now)).symbolName(isDay: report.current.isDay)
+    }
+
+    /// The title over today's chance: "Rain today", or "Snow today" and "Sleet today" when that's the day's icon.
+    public static func chanceTitle(_ day: DailyForecast) -> String {
+        let word = day.condition.category == .snow ? day.condition.precipitationWord : nil
+        return RainTiming.capitalized(word ?? "rain") + " today"
+    }
+
     /// Radar-header "Forecast" line: the exact same string as the menu bar. Never derived from HRRR tiles.
     public static func radarForecastLine(_ report: WeatherReport?, now: Date, hourLabel: (Date) -> String) -> String? {
         guard let report else { return nil }

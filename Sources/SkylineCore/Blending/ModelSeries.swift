@@ -40,11 +40,16 @@ extension ForecastBlender {
         let copyOf: ForecastModel? = [ForecastModel.hrrr, .gfs].first { m in
             bestMatchIsCopy(bm, of: [om.hourlyColumn("temperature_2m", model: m) ?? []])
         }
+        // A number the blend throws out would stretch the chart to fit it.
+        let nwsByHour = Dictionary(nwsHourly.map { (hourKey($0.startTime), $0.temperatureC) }, uniquingKeysWith: { a, _ in a })
+        let columns = om.modelsWithData.map { ($0, om.hourlyColumn("temperature_2m", model: $0) ?? []) }
+        let kept = Dictionary(uniqueKeysWithValues: idx.map { i in
+            (i, believable("temperature_2m", columns.map { ($0, i < $1.count ? $1[i] : nil) }, nws: nwsByHour[hourKey(times[i])] ?? nil).models)
+        })
         for m in om.modelsWithData {
             if m == .bestMatch, copyOf != nil { continue }
-            guard let col = om.hourlyColumn("temperature_2m", model: m) else { continue }
             var t: [Date] = [], v: [Double] = []
-            for i in idx where i < col.count { if let x = col[i] { t.append(times[i]); v.append(x) } }
+            for i in idx { if let x = kept[i]?[m] { t.append(times[i]); v.append(x) } }
             guard t.count >= 2 else { continue }
             let name = m == copyOf ? "\(m.displayName) = Best Match" : m.displayName
             out.append(ModelSeries(name: name, times: t, temperatures: v))

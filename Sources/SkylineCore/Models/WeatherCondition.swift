@@ -19,7 +19,7 @@ public struct WeatherCondition: Hashable, Sendable {
         case 45, 48: .fog
         case 51...57: .drizzle
         case 61...67, 80...82: .rain
-        case 71...77, 85, 86: .snow
+        case 68, 69, 71...77, 83...86: .snow
         case 95...99: .thunderstorm
         default: .cloudy
         }
@@ -41,6 +41,8 @@ public struct WeatherCondition: Hashable, Sendable {
         case 63: "Rain"
         case 65: "Heavy Rain"
         case 66, 67: "Freezing Rain"
+        case 68: "Light Sleet"
+        case 69: "Sleet"
         case 71: "Light Snow"
         case 73: "Snow"
         case 75: "Heavy Snow"
@@ -48,6 +50,8 @@ public struct WeatherCondition: Hashable, Sendable {
         case 80: "Light Showers"
         case 81: "Showers"
         case 82: "Heavy Showers"
+        case 83: "Light Sleet Showers"
+        case 84: "Sleet Showers"
         case 85: "Snow Showers"
         case 86: "Heavy Snow Showers"
         case 95: "Thunderstorms"
@@ -65,7 +69,7 @@ public struct WeatherCondition: Hashable, Sendable {
         case 3: "cloud.fill"
         case 45, 48: "cloud.fog.fill"
         case 51, 53, 55: "cloud.rain.fill"
-        case 56, 57, 66, 67: "cloud.sleet.fill"
+        case 56, 57, 66, 67, 68, 69, 83, 84: "cloud.sleet.fill"
         case 61, 63: "cloud.rain.fill"
         case 65: "cloud.heavyrain.fill"
         case 71, 73, 75, 77, 85, 86: "cloud.snow.fill"
@@ -80,6 +84,21 @@ public struct WeatherCondition: Hashable, Sendable {
         switch category {
         case .drizzle, .rain, .snow, .thunderstorm: true
         default: false
+        }
+    }
+
+    /// Rain and snow together, WMO 68, 69, 83 and 84. Open-Meteo never sends them; MET Norway's sleet does.
+    public var isSleet: Bool { [68, 69, 83, 84].contains(wmoCode) }
+
+    /// What falls, for the middle of a sentence ("small chance of snow"). Nil for a dry sky.
+    public var precipitationWord: String? {
+        if isSleet { return "sleet" }
+        if [56, 57, 66, 67].contains(wmoCode) { return "freezing rain" }
+        return switch category {
+        case .snow: "snow"
+        case .thunderstorm: "storms"
+        case .drizzle, .rain: "rain"
+        case .clear, .partlyCloudy, .cloudy, .fog: nil
         }
     }
 }

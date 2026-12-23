@@ -252,8 +252,8 @@ struct ForecastVoice: Sendable {
             // A column is named for the hour that ends at it, so the last one to pass stands for now.
             if hour.time <= now, hour.time > now.addingTimeInterval(-3600) {
                 hour.temperature = current.temperature; hour.apparentTemperature = current.apparentTemperature
-                hour.humidity = current.humidity; hour.dewPoint = current.dewPoint ?? hour.dewPoint
-                hour.windSpeed = current.windSpeed; hour.windGust = current.windGust ?? hour.windGust; hour.windDirection = current.windDirection ?? hour.windDirection
+                hour.humidity = current.humidity ?? hour.humidity; hour.dewPoint = current.dewPoint ?? hour.dewPoint
+                hour.windSpeed = current.windSpeed ?? hour.windSpeed; hour.windGust = current.windGust ?? hour.windGust; hour.windDirection = current.windDirection ?? hour.windDirection
                 hour.visibility = current.visibility ?? hour.visibility; hour.uvIndex = current.uvIndex ?? hour.uvIndex
                 hour.weatherCode = current.weatherCode; hour.isDay = current.isDay
                 hour.precipitationProbability = isWetNow ? 100 : nil
@@ -332,7 +332,7 @@ struct ForecastVoice: Sendable {
         let sky = Set(wet.map(\.condition.category))
         let ice = !codes.isDisjoint(with: icyCodes)
         let snow = sky.contains(.snow) || wet.contains { ($0.snowfall ?? 0) >= 0.1 }
-        let rain = sky.contains(.rain) || sky.contains(.drizzle) || sky.contains(.thunderstorm)
+        let rain = sky.contains(.rain) || sky.contains(.drizzle) || sky.contains(.thunderstorm) || wet.contains(where: \.condition.isSleet)
         let kind: WetSpell.Kind
         if ice { kind = .ice } else if snow { kind = rain ? .mix : .snow } else if sky.contains(.thunderstorm) { kind = .storms }
         else if !codes.isDisjoint(with: [61, 63, 65]) { kind = .rain }
@@ -574,7 +574,7 @@ struct ForecastVoice: Sendable {
         case nil:
             switch day.condition.category {
             case _ where Self.icyCodes.contains(day.weatherCode): .ice
-            case .snow: .snow
+            case .snow: day.condition.isSleet ? .mix : .snow
             case _ where hasSnow: .mix
             case .thunderstorm: .storms
             case .drizzle: .drizzle

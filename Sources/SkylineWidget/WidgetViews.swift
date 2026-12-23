@@ -91,7 +91,7 @@ struct SkylineWidgetView: View {
     }
 
     @ViewBuilder private func hourStrip(_ s: WidgetSnapshot, count: Int) -> some View {
-        let hours = s.hours(from: entry.date, count: count)
+        let hours = s.strip(from: entry.date, count: count)
         if hours.isEmpty {
             // Data too old to have hours left (W2): say so instead of an empty row.
             Text("Open Skyline to update the hourly forecast").font(.caption2).opacity(0.75)
@@ -100,7 +100,7 @@ struct SkylineWidgetView: View {
         HStack(spacing: 0) {
             ForEach(Array(hours.enumerated()), id: \.offset) { i, h in
                 VStack(spacing: 3) {
-                    // Labelled like the app's strip: the hour under way is "Now", then each hour's own time (W1).
+                    // Labelled like the app's strip: "Now", then each hour's own time (W1).
                     Text(i == 0 ? "Now" : Self.hourLabel(h.time, s.timeZone)).font(.caption2.weight(.semibold))
                     Image(systemName: WeatherCondition(wmoCode: h.weatherCode).symbolName(isDay: h.isDay))
                         .symbolRenderingMode(.multicolor).font(.caption)
