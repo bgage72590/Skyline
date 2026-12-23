@@ -152,7 +152,9 @@ extension ForecastReplies {
         if q.isYesNo, let limit = q.limit("") {
             let isDew = q.has(#"\bdew ?points?\b"#), isCurrent = isNow && (q.period != nil || q.has(#"^ (is|are) "#))
             let hours = v.hours(span.start, span.end), later = isDew ? hours.compactMap(\.dewPoint) : hours.compactMap(\.humidity)
-            let amounts = isCurrent || later.isEmpty ? [isDew ? dew : now.humidity] : later, low = amounts.min() ?? 0, high = amounts.max() ?? 0
+            // A source that doesn't report humidity leaves it out, never 0.
+            let amounts = isCurrent || later.isEmpty ? (isDew ? dew : now.humidity).map { [$0] } ?? [] : later
+            guard let low = amounts.min(), let high = amounts.max() else { return say(nil, "Humidity isn't in this forecast") }
             func shown(_ amount: Double) -> String { isDew ? v.temp(amount) : "\(Int(amount.rounded()))%" }
             let hits = amounts.filter { limit.holds((isDew ? v.units.temperature($0) : $0).rounded()) }.count
             return say(hits == amounts.count ? .yes : hits == 0 ? .no : limit.isBelow || q.has(#"\bstay\w*\b"#) ? .partly : .yes,

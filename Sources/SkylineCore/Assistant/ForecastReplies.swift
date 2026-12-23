@@ -864,7 +864,7 @@ struct ForecastReplies {
     private func wind(against limit: WindLimit) -> Reply? {
         let isNow = q.period?.shape == .now, now = v.report.current, isGust = q.has(#"\bgust\w*\b"#)
         let p = q.period ?? ahead, stretch = q.period?.phrase ?? horizon
-        guard let wind = isNow ? ForecastVoice.Wind(steady: now.windSpeed, gust: max(now.windGust ?? 0, now.windSpeed)) : v.wind(p.start, p.end) else { return nil }
+        guard let wind = isNow ? now.windSpeed.map({ ForecastVoice.Wind(steady: $0, gust: max(now.windGust ?? 0, $0)) }) : v.wind(p.start, p.end) else { return nil }
         func hours(_ from: Date, _ to: Date) -> String { from == to ? "around \(v.at(from))" : "from \(v.range(from, to))" }
         if q.asksWhen {
             // The hours the wind itself gets that strong, or the gustiest ones when only gusts do.
