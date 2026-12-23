@@ -6,7 +6,6 @@ import XCTest
 final class AccuracyPageFixesTests: XCTestCase {
     private let nyc = "40.7100,-74.0100"
     private let paris = "48.8566,2.3522"
-    private let bridgeport = "here@41.2,-73.2"
     /// On the UTC hour. Far from the real clock, so a `Date()` cutoff would drop every row.
     private let t0 = Date(timeIntervalSince1970: 1_700_006_400)
     private var suites: [String] = []
@@ -437,10 +436,10 @@ final class AccuracyPageFixesTests: XCTestCase {
         try FileManager.default.copyItem(at: verification, to: copy)
         let now = Date()
         let v = ForecastVerifier(directory: copy, client: MockHTTPClient(), now: { now })
-        var keys = [bridgeport]
-        if let other = otherUSKey(in: copy, besides: bridgeport) {
-            keys.append(other)
-        }
+        // One My Location and one saved city, whichever this Mac has.
+        let places = usKeys(in: copy)
+        let keys = [places.first { $0.hasPrefix("here@") }, places.first { !$0.hasPrefix("here@") }].compactMap { $0 }
+        XCTAssertFalse(keys.isEmpty, "no place in the United States to compare")
         for key in keys {
             let coldStarted = Date()
             _ = await v.benchmarkSummary(key, hourlyPairingEnabled: true)
@@ -573,13 +572,13 @@ final class AccuracyPageFixesTests: XCTestCase {
         return source.appendingPathComponent("verification", isDirectory: true)
     }
 
-    private func otherUSKey(in verification: URL, besides key: String) -> String? {
+    private func usKeys(in verification: URL) -> [String] {
         let url = verification.appendingPathComponent("benchmark/summaries.json")
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let data = try? Data(contentsOf: url) else { return [] }
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .secondsSince1970
-        guard let all = try? dec.decode([String: BenchmarkSummary].self, from: data) else { return nil }
-        return all.keys.sorted().first { $0 != key && AppliedTemperatureWeightStore.isUSALocationKey($0) }
+        guard let all = try? dec.decode([String: BenchmarkSummary].self, from: data) else { return [] }
+        return all.keys.sorted().filter(AppliedTemperatureWeightStore.isUSALocationKey)
     }
 
     private struct PythonPairing {

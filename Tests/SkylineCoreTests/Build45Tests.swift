@@ -27,8 +27,8 @@ final class Build45SearchTests: XCTestCase {
         XCTAssertEqual(SearchSubmit.ranked(live, query: "Sint Maarten").map(\.id), [1, 2], "other queries keep the service's order")
         XCTAssertNil(SearchSubmit.pick(results: live, resultsQuery: "Sint Maarten", currentText: "Sint Maarten"),
                      "a country first: nothing auto-added, the list stays open")
-        let pbi = [place(3, "West Palm Beach", "PPLA2", cc: "US"), place(4, "Palm Beach International Airport", "AIRP", cc: "US")]
-        XCTAssertEqual(SearchSubmit.pick(results: pbi, resultsQuery: "PBI", currentText: "PBI")?.id, 4)
+        let den = [place(3, "Denver", "PPLA", cc: "US"), place(4, "Denver International Airport", "AIRP", cc: "US")]
+        XCTAssertEqual(SearchSubmit.pick(results: den, resultsQuery: "DEN", currentText: "DEN")?.id, 4)
         XCTAssertEqual(live[1].subtitle, "Airport · Sint Maarten")
     }
 }
@@ -60,20 +60,20 @@ final class Build45LocationTests: XCTestCase {
     }
 
     func testFutureDatedFixIsInvalid() {
-        var f = LocationFixFilter(last: Coordinate(latitude: 41.14, longitude: -73.26))
-        XCTAssertEqual(f.evaluate(fix(41.14, -73.26, 600), now: now), .rejectInvalid)
+        var f = LocationFixFilter(last: Coordinate(latitude: 39.95, longitude: -75.17))
+        XCTAssertEqual(f.evaluate(fix(39.95, -75.17, 600), now: now), .rejectInvalid)
     }
 
     func testRepeatedBogusFixNeedsTwoMinutesOfAgreement() {
-        var f = LocationFixFilter(last: Coordinate(latitude: 41.14, longitude: -73.26)) // Fairfield
+        var f = LocationFixFilter(last: Coordinate(latitude: 39.95, longitude: -75.17)) // Philadelphia
         XCTAssertEqual(f.evaluate(fix(18.04, -63.07, 0), now: now), .holdForConfirmation)
         XCTAssertEqual(f.evaluate(fix(18.04, -63.07, 20), now: now.addingTimeInterval(20)), .holdForConfirmation,
                        "the same Wi-Fi answer 20 s later is not a confirmation")
-        // QA G1-a gap 1: NYC → Sint Maarten is a far jump (> 2,000 km): 2 min of agreement isn't enough.
+        // QA G1-a gap 1: Philadelphia → Sint Maarten is a far jump (> 2,000 km): 2 min of agreement isn't enough.
         XCTAssertEqual(f.evaluate(fix(18.05, -63.06, 130), now: now.addingTimeInterval(130)), .holdForConfirmation)
         XCTAssertEqual(f.evaluate(fix(18.05, -63.06, 610), now: now.addingTimeInterval(610)), .accept, "real travel: agreement over 10 min")
-        // A nearer jump (Fairfield → Chicago, ~1,200 km) still confirms over 2 min.
-        var g = LocationFixFilter(last: Coordinate(latitude: 41.14, longitude: -73.26))
+        // A nearer jump (Philadelphia → Chicago, ~1,070 km) still confirms over 2 min.
+        var g = LocationFixFilter(last: Coordinate(latitude: 39.95, longitude: -75.17))
         XCTAssertEqual(g.evaluate(fix(41.88, -87.63, 0), now: now), .holdForConfirmation)
         XCTAssertEqual(g.evaluate(fix(41.88, -87.63, 130), now: now.addingTimeInterval(130)), .accept)
     }
@@ -82,7 +82,7 @@ final class Build45LocationTests: XCTestCase {
         var ny = LocationFixFilter(timeZoneOffset: -4 * 3600)
         XCTAssertEqual(ny.evaluate(fix(52.37, 4.9, 0), now: now), .holdForConfirmation, "Amsterdam on a New York Mac")
         var ok = LocationFixFilter(timeZoneOffset: -4 * 3600)
-        XCTAssertEqual(ok.evaluate(fix(41.14, -73.26, 0), now: now), .accept)
+        XCTAssertEqual(ok.evaluate(fix(39.95, -75.17, 0), now: now), .accept)
         XCTAssertFalse(LocationFixFilter.zoneMismatch(longitude: 179, offsetSeconds: -11 * 3600), "date-line wrap")
         // QA G1-a gap 2: Sint Maarten passes the zone check on an ET Mac; the region check holds it.
         var sxZoneOnly = LocationFixFilter(timeZoneOffset: -4 * 3600)
@@ -90,7 +90,7 @@ final class Build45LocationTests: XCTestCase {
         var sx = LocationFixFilter(timeZoneOffset: -4 * 3600, regionCode: "US")
         XCTAssertEqual(sx.evaluate(fix(18.04, -63.07, 0), now: now), .holdForConfirmation)
         var home = LocationFixFilter(timeZoneOffset: -4 * 3600, regionCode: "us")
-        XCTAssertEqual(home.evaluate(fix(41.14, -73.26, 0), now: now), .accept)
+        XCTAssertEqual(home.evaluate(fix(39.95, -75.17, 0), now: now), .accept)
         var pr = LocationFixFilter(timeZoneOffset: -4 * 3600, regionCode: "US")
         XCTAssertEqual(pr.evaluate(fix(18.47, -66.11, 0), now: now), .accept, "San Juan is in the US outline")
         var other = LocationFixFilter(timeZoneOffset: 1 * 3600, regionCode: "NL")

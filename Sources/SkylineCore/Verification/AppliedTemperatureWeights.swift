@@ -34,7 +34,7 @@ public struct AppliedTemperatureWeightStore: Codable, Sendable, Equatable {
 
     public init(locations: [String: Entry] = [:]) { self.locations = locations }
 
-    /// `"40.7128,-74.0060"` or `"here@41.2,-73.2"`. Anything else (a test id, a bare name) is nil.
+    /// `"40.7128,-74.0060"` or `"here@40.0,-75.2"`. Anything else (a test id, a bare name) is nil.
     public static func coordinate(fromLocationKey key: String) -> Coordinate? {
         let body = key.hasPrefix("here@") ? String(key.dropFirst(5)) : key
         let parts = body.split(separator: ",", omittingEmptySubsequences: false)

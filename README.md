@@ -217,7 +217,7 @@ paint one bitmap for the visible map plus a 20 % margin:
 * **Level II noise is evened out before interpolation** (smooth only): each gate is averaged along the
   beam over about one azimuth-bin width, then 1-2-1 across radials, so gate noise doesn't stretch into
   streaks. A narrow beam blockage (a run of radials 15 dB+ under their neighbourhood, at most 4° wide;
-  KOKX loses about 305.5°–307.5°, straight over Fairfield County) is filled across from both sides.
+  KOKX loses about 305.5°–307.5°) is filled across from both sides.
 * **Resolution follows the zoom.** The bitmap uses the screen's backing scale while the data is finer
   than a point, and one pixel per point once a gate or cell is bigger than a point. A settled zoom
   that changes the needed resolution, or a pan past the margin, paints again; a pinch scales the
@@ -303,10 +303,14 @@ choices) sync through **iCloud Drive/Skyline/sync.json** to every Mac on the sam
 key-value storage would need an entitlement that only a paid developer account can sign, so a plain
 file in iCloud Drive is the transport (the app isn't sandboxed, so it can read and write there).
 
-- **Merging, not overwriting** (`SyncDocument`, tested in `PolishTests`): a city stays unless it was removed
-  later than it was last added or changed; removals carry a date so they reach the other Macs (kept 180
-  days); settings are last-writer-wins per key. The first launch of this build on each Mac counts all its
-  cities as added "now", so existing cities from every Mac are merged and none are lost.
+- **Merging, not overwriting** (`SyncDocument`, tested in `PolishTests` and `SyncTwoMacsTests`): a city stays
+  unless it was removed later than it was last added or changed; removals carry a date so they reach the
+  other Macs (kept 180 days); settings are last-writer-wins per key. A city removed on one Mac and added back
+  on another keeps its place in the list. The first launch of this build on each Mac counts all its cities as
+  added "now", so existing cities from every Mac are merged and none are lost.
+- **A new Mac** starts with New York so its window isn't empty. That city isn't synced until you do something
+  with it there (pick it in search, pin it to the menu bar, turn on its notifications), and it makes way when
+  your own cities arrive (`StarterCity`).
 - **Never clobbers:** if the file exists but iCloud hasn't downloaded it yet, Skyline waits rather than
   writing only its own cities.
 - **Cost:** no timers or file watchers. It writes ~2 s after a change and checks the file's date when the

@@ -29,13 +29,13 @@ final class Batch7FixupTests: XCTestCase {
         let t = f.now
         let service = WeatherService(client: client, cache: ResponseCache(directory: nil, now: { t }), now: { t })
         let a = WeatherLocation(name: "My Location", coordinate: Coordinate(latitude: 40.71, longitude: -74.01), isCurrentLocation: true)
-        var b = a; b.coordinate = Coordinate(latitude: 41.31, longitude: -72.92)
+        var b = a; b.coordinate = Coordinate(latitude: 39.95, longitude: -75.17)
         async let r1 = service.report(for: a, forceRefresh: true)
         try await Task.sleep(for: .milliseconds(20))
         async let r2 = service.report(for: b, forceRefresh: true)
         _ = try await (r1, r2)
         let urls = client.inner.requests.map(\.absoluteString)
-        XCTAssertTrue(urls.contains { $0.contains("41.31") }, "the new place was fetched, not deduped onto the old one")
+        XCTAssertTrue(urls.contains { $0.contains("39.95") }, "the new place was fetched, not deduped onto the old one")
         XCTAssertTrue(urls.contains { $0.contains("40.71") })
     }
 

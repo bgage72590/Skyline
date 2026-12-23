@@ -7,8 +7,10 @@ import Foundation
 ///
 /// Merge rules (nothing is lost):
 /// * A city is kept if any side has it and it wasn't removed later than it was last added or changed.
-/// * The newer copy of a city wins; local order first, then cities only the other Mac has.
+/// * The newer copy of a city wins. The order is that of the Mac that reordered last; a city only the
+///   other one has goes where that Mac keeps it (`LocationList.mergedOrder`).
 /// * Each setting is last-writer-wins by its own timestamp; a stamped key with no value means "reset".
+/// * On equal timestamps every Mac picks the same side, so none of them writes its own version back.
 public struct SyncDocument: Codable, Equatable, Sendable {
     public static let currentFormat = 1
 
@@ -75,11 +77,32 @@ public struct SyncDocument: Codable, Equatable, Sendable {
 
     public func version(_ id: String) -> Int { versions?[id] ?? 0 }
 
+    /// Whether a delete logged at `date` (when that Mac had seen `seenVersion` of the city) no longer counts,
+    /// because this document lists the city again: another Mac added it back since. Logical order decides
+    /// (CR H1), also when no city here has a version yet: by the clock, a delete was ignored if the city came
+    /// from a Mac whose clock runs ahead. Entries from before versions have only the clock to go by.
+    public func overrules(deleteOf id: String, at date: Date, seenVersion: Int?) -> Bool {
+        guard locations.contains(where: { $0.id == id }) else { return false }
+        if let seenVersion { return version(id) > seenVersion }
+        return (removed[id].map { $0 >= date } ?? false) || (locationStamps[id].map { $0 > date } ?? false)
+    }
+
     /// The newest stamp this document has seen. New local stamps are kept later than it, so a change made
     /// after seeing another Mac's change wins even when this Mac's clock is behind (hybrid logical clock).
     var latestStamp: Date {
         ([orderStamp].compactMap { $0 } + Array(locationStamps.values) + Array(removed.values) + Array(settingStamps.values))
             .max() ?? .distantPast
+    }
+
+    /// The stamp for a change made at `date` after seeing `earlier`: whole seconds, because the file keeps no
+    /// more than that. A finer stamp in memory looks newer than the same change read back, so two Macs kept
+    /// rewriting the file; and a change stamped a millisecond after another Mac's (this Mac's clock behind)
+    /// was equal to it in the file, so each Mac kept its own setting.
+    static func stamp(_ date: Date, after earlier: Date = .distantPast) -> Date {
+        func whole(_ d: Date) -> Date {
+            Date(timeIntervalSinceReferenceDate: d.timeIntervalSinceReferenceDate.rounded(.down))
+        }
+        return max(whole(date), whole(earlier).addingTimeInterval(1))
     }
 
     /// Rebuild the local side after the user changed something: stamps what differs from `previous`.
@@ -91,32 +114,26 @@ public struct SyncDocument: Codable, Equatable, Sendable {
                               deletionVersions: [String: Int] = [:]) -> SyncDocument {
         // A delete applies unless the last-synced state already has it, or saw a re-add newer than it.
         let prevIDs = Set(previous.locations.map(\.id))
-        // With the version seen at delete time, a re-add elsewhere is one with a higher version (logical
-        // order, CR H1); entries from before versions keep the wall-clock comparison.
         let applied = deletions.filter { id, at in
-            guard prevIDs.contains(id) else { return false }
-            if let seen = deletionVersions[id], previous.versions != nil { return previous.version(id) <= seen }
-            return (previous.removed[id].map { $0 < at } ?? true) && (previous.locationStamps[id].map { $0 <= at } ?? true)
+            prevIDs.contains(id) && !previous.overrules(deleteOf: id, at: at, seenVersion: deletionVersions[id])
         }
-        let localIDs = Set(locations.map(\.id))
         // Sint Maarten (CR H2): a city the last-synced state shows as deleted by the user, still in this Mac's list
         // without a logged re-add (search or undo), is a stale copy the UI never dropped. Tombstones an old
         // build inferred (not in `deletedByUser`) never purge (CR #10 M1): the city stays, as before. It is not a new
         // add: drop it (the store is then purged by applying the result) instead of stamping it fresh.
-        var effective = locations.filter { l in
+        let listed = locations.filter { l in
             applied[l.id] == nil && !(!prevIDs.contains(l.id) && previous.removed[l.id] != nil
                 && previous.deletedByUser[l.id] != nil && additions[l.id] == nil)
         }
-        // Missing without a recorded delete: never inferred removed, put back.
-        for l in previous.locations where !localIDs.contains(l.id) && deletions[l.id] == nil { effective.append(l) }
-        // Deleted here but re-added on another Mac after the delete: keep the city.
-        for l in previous.locations where deletions[l.id] != nil && applied[l.id] == nil
-            && !effective.contains(where: { $0.id == l.id }) { effective.append(l) }
+        // Whatever else the last-synced state has is put back: a city missing without a recorded delete (never
+        // inferred removed), or one deleted here and added back on another Mac since. It goes back in its
+        // place. At the end, it counted as the user reordering the list, and moved on every Mac.
+        let effective = LocationList.filling(listed, from: previous.locations.filter { applied[$0.id] == nil })
         var doc = noting(locations: effective, settings: settings, previous: previous, now: wallClock)
         for (id, at) in applied {
-            let stamp = max(at, (previous.locationStamps[id] ?? .distantPast).addingTimeInterval(0.001))
-            doc.removed[id] = stamp
-            doc.deletedByUser[id] = stamp
+            let removedAt = stamp(at, after: previous.locationStamps[id] ?? .distantPast)
+            doc.removed[id] = removedAt
+            doc.deletedByUser[id] = removedAt
             doc.bumpVersion(id, seen: previous)
         }
         // Every city that is new here (add, or logged re-add) takes the next logical version.
@@ -135,7 +152,7 @@ public struct SyncDocument: Codable, Equatable, Sendable {
     public static func noting(locations: [WeatherLocation], settings: [String: String],
                               previous: SyncDocument, now wallClock: Date) -> SyncDocument {
         var doc = previous
-        let now = max(wallClock, previous.latestStamp.addingTimeInterval(0.001))
+        let now = stamp(wallClock, after: previous.latestStamp)
         let old = Dictionary(previous.locations.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let new = Set(locations.map(\.id))
         for l in locations where old[l.id] != l {
@@ -163,7 +180,7 @@ public struct SyncDocument: Codable, Equatable, Sendable {
         var doc = SyncDocument()
         doc.versions = nil   // first merge on this Mac uses the timestamp rule (it has seen no versions)
         doc.locations = locations
-        for l in locations { doc.locationStamps[l.id] = now }
+        for l in locations { doc.locationStamps[l.id] = stamp(now) }
         doc.settings = settings
         // Settings start older than anything synced, so an existing shared choice wins on a new Mac.
         for key in settings.keys { doc.settingStamps[key] = .distantPast }
@@ -181,8 +198,12 @@ public struct SyncDocument: Codable, Equatable, Sendable {
         let lIDs = local.locations.map(\.id), rIDs = remote.locations.map(\.id)
         let remoteFirst = ro > lo || (ro == lo && rIDs.joined(separator: "\n") < lIDs.joined(separator: "\n"))
         out.orderStamp = max(lo, ro) == .distantPast ? nil : max(lo, ro)
-        var order: [String] = []
-        for id in (remoteFirst ? rIDs + lIDs : lIDs + rIDs) where !order.contains(id) { order.append(id) }
+        let versionAware = local.versions != nil && remote.versions != nil
+        // A city only one side has goes where that Mac keeps it, so one put back with Undo isn't at the bottom
+        // on the others. Lists that never met (a first merge) share no places: one, then the rest of the other.
+        let (first, second) = remoteFirst ? (rIDs, lIDs) : (lIDs, rIDs)
+        let order = versionAware ? LocationList.mergedOrder(first, with: second)
+            : LocationList.mergedOrder(first + second, with: [])
         for id in Set(local.deletedByUser.keys).union(remote.deletedByUser.keys) {
             let d = [local.deletedByUser[id], remote.deletedByUser[id]].compactMap { $0 }.max()
             if let d, now.timeIntervalSince(d) < 180 * 86400 { out.deletedByUser[id] = d }
@@ -192,7 +213,6 @@ public struct SyncDocument: Codable, Equatable, Sendable {
             let r = [local.removed[id], remote.removed[id]].compactMap { $0 }.max()
             if let r, now.timeIntervalSince(r) < 180 * 86400 { out.removed[id] = r }
         }
-        let versionAware = local.versions != nil && remote.versions != nil
         if local.versions != nil || remote.versions != nil {
             var v = local.versions ?? [:]
             for (id, n) in remote.versions ?? [:] { v[id] = max(v[id] ?? 0, n) }
@@ -220,7 +240,9 @@ public struct SyncDocument: Codable, Equatable, Sendable {
             if decided == nil, let removedAt, removedAt >= live { continue }
             let pick: WeatherLocation? = {
                 switch (localByID[id], remoteByID[id]) {
-                case let (l?, r?): return (rs ?? .distantPast) > (ls ?? .distantPast) ? r : l
+                case let (l?, r?):
+                    let lAt = ls ?? .distantPast, rAt = rs ?? .distantPast
+                    return rAt == lAt ? sameCopyOnEveryMac(l, r) : (rAt > lAt ? r : l)
                 case let (l?, nil): return l
                 case let (nil, r?): return r
                 default: return nil
@@ -254,6 +276,20 @@ public struct SyncDocument: Codable, Equatable, Sendable {
         return out
     }
 
+    /// Two copies of a city with the same stamp: the one with more filled in, else the one whose JSON sorts
+    /// later (like settings, below). Each Mac used to keep its own and write it back. It happens when a clock
+    /// runs ahead: every Mac's next change is then stamped just after that clock's, whatever the time.
+    private static func sameCopyOnEveryMac(_ a: WeatherLocation, _ b: WeatherLocation) -> WeatherLocation {
+        guard a != b else { return a }
+        let e = JSONEncoder()
+        e.outputFormatting = .sortedKeys
+        func rank(_ l: WeatherLocation) -> (Int, String) {
+            ([l.region, l.country, l.countryCode, l.timeZoneIdentifier].compactMap { $0 }.count,
+             (try? e.encode(l)).map { String(decoding: $0, as: UTF8.self) } ?? "")
+        }
+        return rank(a) > rank(b) ? a : b
+    }
+
     /// The build-31 accuracy fields of `doc`, or nil once stale (newest pair, or the reset when there are no
     /// pairs, older than `AccuracySync.windowDays`).
     static func liveLegacyAccuracy(_ doc: SyncDocument, now: Date) -> (accuracy: [VerifiedRecord]?, resetAt: Date?) {
@@ -281,11 +317,20 @@ public struct SyncDocument: Codable, Equatable, Sendable {
     }
 
     /// Same content (ignores who wrote it and when, and the build-31 accuracy fields, see `merge`).
+    ///
+    /// Nor does it count a removal only one side still lists. Each Mac forgets removals after 180 days by its
+    /// own clock, so with one clock far ahead, one Mac dropped them from the file and the other wrote them
+    /// back, on every check. A new removal always raises its city's version, which does count. A file without
+    /// versions (an older build) has no such sign, so there the removals must match.
     public func sameContent(as other: SyncDocument) -> Bool {
-        locations == other.locations && orderStamp == other.orderStamp && settings == other.settings && removed == other.removed && deletedByUser == other.deletedByUser
+        let versioned = versions != nil && other.versions != nil
+        func same(_ a: [String: Date], _ b: [String: Date]) -> Bool {
+            versioned ? a.allSatisfy { b[$0.key] == nil || b[$0.key] == $0.value } : a == b
+        }
+        return locations == other.locations && orderStamp == other.orderStamp && settings == other.settings
+            && same(removed, other.removed) && same(deletedByUser, other.deletedByUser)
             && locationStamps == other.locationStamps && settingStamps == other.settingStamps
             && (versions ?? [:]) == (other.versions ?? [:])
-
     }
 
     public func encoded() throws -> Data {

@@ -166,7 +166,7 @@ final class AdaptiveWeightUSATests: XCTestCase {
         XCTAssertNil(AppliedTemperatureWeightStore.coordinate(fromLocationKey: "paris"))
         XCTAssertNil(AppliedTemperatureWeightStore.coordinate(fromLocationKey: "x"))
         XCTAssertTrue(AppliedTemperatureWeightStore.isUSALocationKey("40.7128,-74.0060"))
-        XCTAssertTrue(AppliedTemperatureWeightStore.isUSALocationKey("here@41.2,-73.2"))
+        XCTAssertTrue(AppliedTemperatureWeightStore.isUSALocationKey("here@40.0,-75.2"))
         XCTAssertFalse(AppliedTemperatureWeightStore.isUSALocationKey("51.5074,-0.1278"))
         XCTAssertFalse(AppliedTemperatureWeightStore.isUSALocationKey("48.8534,2.3488"))
     }

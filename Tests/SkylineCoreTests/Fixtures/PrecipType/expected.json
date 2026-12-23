@@ -34,9 +34,9 @@
   "classGridSha256": "e222393692debe74e17ff20d3fba607dc7cc3772c5a8f0db31c7519896457276",
   "samples": [
    {
-    "name": "Bridgeport",
-    "lat": 41.1865,
-    "lon": -73.195,
+    "name": "Philadelphia",
+    "lat": 39.95,
+    "lon": -75.17,
     "class": 0
    },
    {
@@ -177,9 +177,9 @@
   "classGridSha256": "e4abcff7a3a3f178077c2ed1287d232d42659ce565d84c0d0eb1e1f25afdcf4a",
   "samples": [
    {
-    "name": "Bridgeport",
-    "lat": 41.1865,
-    "lon": -73.195,
+    "name": "Philadelphia",
+    "lat": 39.95,
+    "lon": -75.17,
     "class": 0
    },
    {

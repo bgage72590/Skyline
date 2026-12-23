@@ -111,10 +111,10 @@ struct DeferredPolishTests {
 struct NearestSiteLabelTests {
     @Test func nearestLabelNamesTheCurrentSite() {
         #expect(RadarSiteChoice.nearestLabel(nil) == "Nearest")
-        let fairfield = Coordinate(latitude: 41.1408, longitude: -73.2613)
+        let philadelphia = Coordinate(latitude: 39.9526, longitude: -75.1652)
         let spokane = Coordinate(latitude: 47.6597, longitude: -117.4291)
-        let a = NexradStation.nearest(to: fairfield), b = NexradStation.nearest(to: spokane)
-        #expect(a?.icao == "KOKX" && b?.icao == "KOTX")
-        #expect(RadarSiteChoice.nearestLabel(a) == "Nearest (KOKX)")
+        let a = NexradStation.nearest(to: philadelphia), b = NexradStation.nearest(to: spokane)
+        #expect(a?.icao == "KDIX" && b?.icao == "KOTX")
+        #expect(RadarSiteChoice.nearestLabel(a) == "Nearest (KDIX)")
     }
 }

@@ -4,9 +4,9 @@ import XCTest
 
 /// NWS sky override: clear/cloudy codes follow the hourly forecast wording. Precip, snow, thunder and fog stay.
 final class NWSSkyOverrideTests: XCTestCase {
-    let fairfield = WeatherLocation(name: "Fairfield", region: "CT", country: "United States",
-                                   coordinate: Coordinate(latitude: 41.1408, longitude: -73.2613),
-                                   timeZoneIdentifier: "America/New_York", countryCode: "US")
+    let philadelphia = WeatherLocation(name: "Philadelphia", region: "PA", country: "United States",
+                                       coordinate: Coordinate(latitude: 39.9526, longitude: -75.1652),
+                                       timeZoneIdentifier: "America/New_York", countryCode: "US")
     let paris = WeatherLocation(name: "Paris", country: "France",
                                 coordinate: Coordinate(latitude: 48.85, longitude: 2.35))
     /// 2026-10-11 09:30 ET. NWS fixtures from that morning are still inside the 6 h window.
@@ -14,7 +14,7 @@ final class NWSSkyOverrideTests: XCTestCase {
 
     // MARK: Wording
 
-    func testTodayFairfield() {
+    func testMostlyCloudyReplacesClear() {
         XCTAssertEqual(NWSSkyOverride.skyCode(existing: 0, nwsShortForecast: "Mostly Cloudy"), 3)
     }
 
@@ -207,10 +207,10 @@ final class NWSSkyOverrideTests: XCTestCase {
         let hours = [hour(start, 3, day: false), hour(start.addingTimeInterval(3600), 0, day: false)]
         var current = sampleCurrent(time: now, code: 3, day: false)
         current.weatherCode = NWSSkyOverride.skyCode(existing: 0, nwsShortForecast: "Mostly Cloudy")
-        let report = WeatherReport(location: fairfield, fetchedAt: now, timeZoneIdentifier: "America/New_York",
+        let report = WeatherReport(location: philadelphia, fetchedAt: now, timeZoneIdentifier: "America/New_York",
                                    current: current, hourly: hours,
                                    daily: [DailyForecast(date: start, weatherCode: 3, high: 16, low: 8)])
-        let snap = WidgetSnapshot(report: report, locationName: "Fairfield", units: .metric, now: now)
+        let snap = WidgetSnapshot(report: report, locationName: "Philadelphia", units: .metric, now: now)
         XCTAssertEqual(snap.weatherCode, report.current.weatherCode)
         XCTAssertEqual(snap.hours.map(\.weatherCode), report.upcomingHours(from: now, count: 26).map(\.weatherCode))
         for slot in snap.hours {
@@ -219,12 +219,12 @@ final class NWSSkyOverrideTests: XCTestCase {
         }
     }
 
-    // MARK: Service (Fairfield fixtures)
+    // MARK: Service (Philadelphia fixtures)
 
-    func testFairfieldMostlyCloudyOverridesClearCurrentAndHour() async throws {
+    func testMostlyCloudyOverridesClearCurrentAndHour() async throws {
         let built = try skyFixture(hourlyText: "Mostly Cloudy", todayText: "Cloudy", currentCode: 0, dry: true)
         let clock = TestClock(fixtureTime)
-        let report = try await report(client: built.client, clock: clock, location: fairfield)
+        let report = try await report(client: built.client, clock: clock, location: philadelphia)
         XCTAssertEqual(report.forecastMode, .blend)
         XCTAssertEqual(report.current.weatherCode, 3)
         XCTAssertEqual(report.current.condition.description, "Cloudy")
@@ -236,7 +236,7 @@ final class NWSSkyOverrideTests: XCTestCase {
         XCTAssertEqual(nowRow.weatherCode, 3)
         XCTAssertEqual(report.current.weatherCode, nowRow.weatherCode, "header matches the hour under way")
 
-        let snap = WidgetSnapshot(report: report, locationName: fairfield.name, units: .metric, now: clock.now)
+        let snap = WidgetSnapshot(report: report, locationName: philadelphia.name, units: .metric, now: clock.now)
         XCTAssertEqual(snap.weatherCode, report.current.weatherCode)
         XCTAssertEqual(snap.hours.map(\.weatherCode),
                        report.upcomingHours(from: clock.now, count: 26).map(\.weatherCode))
@@ -264,9 +264,9 @@ final class NWSSkyOverrideTests: XCTestCase {
         XCTAssertEqual(try enc.encode(report.daily), try enc.encode(daily))
         XCTAssertEqual(try enc.encode(report.modelSeries), try enc.encode(pre.modelSeries))
         let issued = report.current.time
-        let fromAgreed = ForecastSampler.records(location: "fairfield", issued: issued, openMeteo: pre.om,
+        let fromAgreed = ForecastSampler.records(location: "philadelphia", issued: issued, openMeteo: pre.om,
                                                  nwsHourly: pre.nwsHourly, blended: overridden)
-        let fromShown = ForecastSampler.records(location: "fairfield", issued: issued, openMeteo: pre.om,
+        let fromShown = ForecastSampler.records(location: "philadelphia", issued: issued, openMeteo: pre.om,
                                                 nwsHourly: pre.nwsHourly, blended: report.hourly)
         XCTAssertEqual(try enc.encode(fromAgreed), try enc.encode(fromShown))
     }
@@ -297,7 +297,7 @@ final class NWSSkyOverrideTests: XCTestCase {
         let built = try skyFixture(hourlyText: "Mostly Cloudy", todayText: "Cloudy", currentCode: 0, dry: true)
         let generated = try XCTUnwrap(iso("2026-10-11T13:03:51Z"))
         let clock = TestClock(generated.addingTimeInterval(NWSPeriod.maxForecastAge + 1))
-        let report = try await report(client: built.client, clock: clock, location: fairfield)
+        let report = try await report(client: built.client, clock: clock, location: philadelphia)
         let full = try OpenMeteoResponse.decode(built.omData)
         let halves = full.splitPairHalves()
         let om = OpenMeteoResponse.mergePair(
@@ -322,7 +322,7 @@ final class NWSSkyOverrideTests: XCTestCase {
     func testPrecipitationCodesStayWhenNWSSaysSunny() async throws {
         let built = try protectedFixture()
         let clock = TestClock(fixtureTime)
-        let report = try await report(client: built.client, clock: clock, location: fairfield)
+        let report = try await report(client: built.client, clock: clock, location: philadelphia)
         XCTAssertEqual(report.current.weatherCode, 61)
         let pre = try built.blend(now: clock.now)
         for (shown, raw) in zip(report.hourly, pre.hourly) {
@@ -376,7 +376,7 @@ final class NWSSkyOverrideTests: XCTestCase {
 
     /// OM current/hourly sky cleared, minutely dried, NWS hourly wording replaced, today's 12 h period set.
     private func skyFixture(hourlyText: String, todayText: String, currentCode: Int, dry: Bool) throws -> Built {
-        var om = try json("om_fairfield")
+        var om = try json("om_philadelphia")
         var current = try dict(om["current"])
         current["weather_code"] = currentCode
         if dry { current["precipitation"] = 0 }
@@ -413,7 +413,7 @@ final class NWSSkyOverrideTests: XCTestCase {
 
     /// Five on-the-hour rows keep 61/71/95/45/48 under NWS "Sunny". The snow hour is below freezing.
     private func protectedFixture() throws -> Built {
-        var om = try json("om_fairfield")
+        var om = try json("om_philadelphia")
         var current = try dict(om["current"])
         current["weather_code"] = 61
         om["current"] = current
@@ -580,7 +580,7 @@ final class NWSSkyOverrideTests: XCTestCase {
     }
 }
 
-/// Serves Fairfield Open-Meteo plus edited NWS forecast/hourly. Every other URL uses `MockHTTPClient`.
+/// Serves Philadelphia Open-Meteo plus edited NWS forecast/hourly. Every other URL uses `MockHTTPClient`.
 private final class FixtureHTTP: HTTPClient, @unchecked Sendable {
     let om: Data
     let hourly: Data

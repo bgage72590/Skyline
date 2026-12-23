@@ -75,8 +75,8 @@ final class SyncCoordinator {
     private func begin() {
         guard fileURL != nil else { lastError = "iCloud Drive is off on this Mac; cities stay on this Mac."; return }
         if last == nil {
-            // First run with sync (migration): everything this Mac has is kept and merged in.
-            last = SyncDocument.migrating(locations: store.savedLocations, settings: currentSettings(), now: Date())
+            // First run with sync (migration): everything the user has on this Mac is kept and merged in.
+            last = SyncDocument.migrating(locations: syncable, settings: currentSettings(), now: Date())
             pushNow()
             syncAccuracy(force: true)
         } else {
@@ -104,16 +104,21 @@ final class SyncCoordinator {
         // The legacy "Skyline" domain (unbundled runs) only supplies names; never in override (QA) runs.
         let legacy = isOverride ? [] : UserDefaults(suiteName: "Skyline")?.data(forKey: "savedLocations.v1")
             .flatMap { try? JSONDecoder().decode([WeatherLocation].self, from: $0) } ?? []
-        let plan = LaunchSync.plan(local: store.savedLocations, last: previous, deletions: deletions.entries,
-                                   legacy: legacy, defaults: defaults)
-        if plan.cities != store.savedLocations { store.applySyncedLocations(plan.cities) }
+        let plan = LaunchSync.plan(local: syncable, last: previous, deletions: deletions.entries,
+                                   deletionVersions: deletions.seenVersions, legacy: legacy, defaults: defaults)
+        applyCities(plan.cities, starter: store.starterCity)
         // Recovered cities are re-adds of tombstoned ids: log them so they aren't purged as stale copies.
         for l in plan.recovered { recordAddition(l.id) }
         if !plan.recovered.isEmpty { store.nameRecoveredLocations(plan.recovered) }
     }
 
-    /// Called by the delete action before anything else: written to disk synchronously.
-    func recordDeletion(_ id: String) { additions.forget(id); deletions.record(id, seenVersion: last?.version(id)) }
+    /// Called by the delete action before anything else: written to disk synchronously. `inFlight` counts as
+    /// seen too: a city deleted while the push that added it was still running would otherwise look, once that
+    /// push was done, as if another Mac had added it back.
+    func recordDeletion(_ id: String) {
+        additions.forget(id)
+        deletions.record(id, seenVersion: [last, inFlight].compactMap { $0?.version(id) }.max())
+    }
     /// A re-add (search, undo) cancels this Mac's delete.
     func forgetDeletion(_ id: String) { deletions.forget(id) }
     /// A re-add from search or undo, logged so it counts as a new add, not as a stale copy (CR H2).
@@ -127,11 +132,21 @@ final class SyncCoordinator {
         return out
     }
 
+    /// This Mac's cities as the other Macs should hear of them: without a starter city nobody chose.
+    private var syncable: [WeatherLocation] {
+        StarterCity.syncable(store.savedLocations, starter: store.starterCity)
+    }
+
+    /// `previous` with whatever the user has changed on this Mac since.
+    private func noted(since previous: SyncDocument) -> SyncDocument {
+        SyncDocument.noting(locations: syncable, settings: currentSettings(), previous: previous, now: Date(),
+                            deletions: deletions.entries, additions: additions.entries,
+                            deletionVersions: deletions.seenVersions)
+    }
+
     /// Local change: write soon (coalesces bursts, e.g. a reorder or several settings).
     private func schedulePush() {
-        guard fileURL != nil, let last else { return }
-        let changed = SyncDocument.noting(locations: store.savedLocations, settings: currentSettings(), previous: last, now: Date(), deletions: deletions.entries, additions: additions.entries, deletionVersions: deletions.seenVersions)
-        guard !changed.sameContent(as: last) else { return }
+        guard fileURL != nil, let last, !noted(since: last).sameContent(as: last) else { return }
         pushTask?.cancel()
         pushTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
@@ -145,7 +160,7 @@ final class SyncCoordinator {
     func pushNow() {
         guard let fileURL, let previous = last else { return }
         if pushing { pushAgain = true; return }
-        var local = SyncDocument.noting(locations: store.savedLocations, settings: currentSettings(), previous: previous, now: Date(), deletions: deletions.entries, additions: additions.entries, deletionVersions: deletions.seenVersions)
+        var local = noted(since: previous)
         local.writtenBy = device
         pushing = true
         inFlight = local
@@ -169,7 +184,7 @@ final class SyncCoordinator {
             // The user may have changed cities or settings while the merge ran. Applying `doc` as-is
             // would revert those edits and the follow-up push would see nothing to send (lost edit).
             let snapshot = inFlight ?? doc
-            let current = SyncDocument.rebasing(locations: store.savedLocations, settings: currentSettings(),
+            let current = SyncDocument.rebasing(locations: syncable, settings: currentSettings(),
                                                 snapshot: snapshot, onto: doc, now: Date(),
                                                 deletions: deletions.entries, additions: additions.entries, deletionVersions: deletions.seenVersions)
             if current.sameContent(as: doc) {
@@ -206,8 +221,7 @@ final class SyncCoordinator {
     /// Cities or settings differ from what was last written or applied (cheap: cities and settings only).
     private func hasUnsentLocalChanges() -> Bool {
         guard let last, !pushing else { return false }
-        return !SyncDocument.noting(locations: store.savedLocations, settings: currentSettings(), previous: last, now: Date(), deletions: deletions.entries, additions: additions.entries, deletionVersions: deletions.seenVersions)
-            .sameContent(as: last)
+        return !noted(since: last).sameContent(as: last)
     }
 
     // MARK: Accuracy learning (build 32: accuracy.json, see AccuracyFileSync)
@@ -248,6 +262,8 @@ final class SyncCoordinator {
         last = doc
         // A logged re-add is done once the synced state has the city; never let it bless a later stale copy.
         for l in doc.locations where additions.entries[l.id] != nil { additions.forget(l.id) }
+        // Likewise a delete, once another Mac has added the city back.
+        deletions.forgetOverruled(by: doc)
         lastSynced = Date()
         if let url = fileURL {
             lastFileDate = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
@@ -270,6 +286,9 @@ final class SyncCoordinator {
 
     /// Push `doc`'s settings and cities into UserDefaults / the store (does not touch `last`).
     private func applyToStore(_ doc: SyncDocument) {
+        // Read before the settings are: a menu bar pin coming from another Mac isn't the user choosing this
+        // Mac's starter city.
+        let starter = store.starterCity
         // Settings first (units affect how cities render), then the list. Unchanged values aren't touched.
         var settingsChanged = false
         for key in Self.settingKeys {
@@ -279,7 +298,15 @@ final class SyncCoordinator {
             settingsChanged = true
         }
         if settingsChanged { store.reloadSyncedSettings() }
-        if doc.locations != store.savedLocations { store.applySyncedLocations(doc.locations) }
+        applyCities(doc.locations, starter: starter)
+    }
+
+    /// Shows the synced cities. A starter city nobody chose isn't among them: it stays on this Mac, or makes
+    /// way for them (`StarterCity.settle`).
+    private func applyCities(_ cities: [WeatherLocation], starter: StarterCity?) {
+        let settled = StarterCity.settle(saved: store.savedLocations, synced: cities, starter: starter)
+        store.markStarterCity(settled.starter)
+        if settled.cities != store.savedLocations { store.applySyncedLocations(settled.cities) }
     }
 }
 

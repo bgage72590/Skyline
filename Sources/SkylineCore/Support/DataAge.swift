@@ -15,10 +15,15 @@ public enum DataAge {
         "Updated " + relative(report.freshnessAge(at: now))
     }
 
-    /// Data older than this is treated as stale (dimmed, flagged) given the refresh interval in minutes:
-    /// at least 30 min, and a quarter hour of slack beyond one refresh cycle.
-    public static func staleAfter(refreshMinutes: Int) -> TimeInterval {
-        Double(max(30, refreshMinutes + 15)) * 60
+    /// Data older than this is treated as stale (dimmed, flagged), given the minutes between two refreshes and
+    /// how old a forecast a refresh may keep (`reuse`). On schedule a forecast gets as old as the two
+    /// together; 5 min more cover the timer's tolerance and the download. Never under 30 min.
+    ///
+    /// Pass the gap the refresh loop really keeps (`RefreshPlanner.loopMinutes`), not the setting: with the
+    /// window closed the loop slows to twice the setting, and judged by the setting the menu bar icon faded
+    /// at the end of every cycle (30 min allowed, 30 min and a bit between refreshes).
+    public static func staleAfter(refreshMinutes: Int, reuse: TimeInterval = WeatherService.TTL.forecast) -> TimeInterval {
+        max(30 * 60, Double(refreshMinutes) * 60 + reuse + 5 * 60)
     }
 
     /// Fresh-cadence cities keep `staleAfter(refreshMinutes:)`. Background cities use background TTL + 15 min

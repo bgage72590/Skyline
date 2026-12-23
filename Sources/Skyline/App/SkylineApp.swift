@@ -74,7 +74,7 @@ struct SkylineApp: App {
                 }
                 Button("Forecast Accuracy") {
                     withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) {
-                        store.radarExpanded = false
+                        store.closeRadarMap()
                         store.activeModule = ModuleSelection(module: .accuracy, day: nil)
                     }
                 }

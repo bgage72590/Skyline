@@ -11,6 +11,13 @@ public enum RadarPolicy {
         complete || nothingShown || waited >= incompleteTimeout
     }
 
+    /// Whether the big map starts its loop once its frames are in. Opening it asks for the loop, but only while it
+    /// is still open: the load takes a second or more, and a loop started after the map was closed plays on
+    /// in the small one. The wide layout's panel is always there and waits for Play.
+    public static func startsLoop(cancelled: Bool, isPanel: Bool, expanded: Bool, frameCount: Int) -> Bool {
+        !cancelled && !isPanel && expanded && frameCount > 1
+    }
+
     /// Frames loaded first after the shown one while playing (code review build 41 M2).
     public static let aheadFrames = 3
 

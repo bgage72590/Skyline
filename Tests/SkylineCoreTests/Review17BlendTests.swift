@@ -462,8 +462,8 @@ final class Review17BlendTests: XCTestCase {
     func testSplitMergeHourlyMatchesFullFixture() throws {
         let nwsH = try NWSPeriod.decodeList(Fixture.data("nws_hourly"))
         let nwsDaily = try NWSPeriod.decodeList(Fixture.data("nws_forecast"))
-        let fairfieldDaily = try NWSPeriod.decodeList(Fixture.data("nws_fairfield_forecast"))
-        for name in ["om_nyc", "om_paris", "om_fairfield"] {
+        let philadelphiaDaily = try NWSPeriod.decodeList(Fixture.data("nws_philadelphia_forecast"))
+        for name in ["om_nyc", "om_paris", "om_philadelphia"] {
             let full = try OpenMeteoResponse.decode(Fixture.data(name))
             let halves = full.splitPairHalves()
             let merged = OpenMeteoResponse.mergePair(a: halves.a, b: halves.b)
@@ -473,7 +473,7 @@ final class Review17BlendTests: XCTestCase {
             XCTAssertEqual(hourlyMerged.count, hourlyFull.count, name)
             XCTAssertEqual(try encode(hourlyMerged), try encode(hourlyFull), name)
             let tz = try XCTUnwrap(TimeZone(identifier: merged.timezone))
-            let periods = name == "om_fairfield" ? fairfieldDaily : nwsDaily
+            let periods = name == "om_philadelphia" ? philadelphiaDaily : nwsDaily
             let dailyMerged = ForecastBlender.blendDaily(openMeteo: merged, nwsPeriods: periods, timeZone: tz,
                                                          hourly: hourlyMerged, now: now)
             let dailyFull = ForecastBlender.blendDaily(openMeteo: full, nwsPeriods: periods, timeZone: tz,
