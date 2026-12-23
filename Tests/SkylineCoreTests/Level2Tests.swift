@@ -102,7 +102,7 @@ struct Level2Tests {
         let size = raw.dropFirst(24).prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
         let record = [UInt8](raw.dropFirst(28).prefix(Int(size)))
         // A positive control word in front of BZh is what the chunk bucket sends.
-        let stored = Self.bzipRecord(record)
+        let stored = try Level2Fixture.record(record, compressed: true)
         let sweep = try #require(Level2Decoder.decode(Data(header + stored), fallbackLatitude: 0, fallbackLongitude: 0))
         #expect(sweep.complete)
         #expect(sweep.radialCount == 1)
@@ -347,25 +347,6 @@ struct Level2Tests {
             i += 4
         }
         try? data.write(to: URL(fileURLWithPath: path))
-    }
-
-    /// A tiny bzip2 member of `payload`, produced by the test process via /usr/bin/bzip2 when present,
-    /// otherwise a stored member is not required: `bzipRecord` shells out.
-    private static func bzipRecord(_ payload: [UInt8]) -> [UInt8] {
-        let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("l2-\(UUID().uuidString).bin")
-        try? Data(payload).write(to: url)
-        let out = url.appendingPathExtension("bz2")
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/bzip2")
-        task.arguments = ["-c", "-z", url.path]
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        try? task.run()
-        task.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        try? FileManager.default.removeItem(at: url)
-        try? FileManager.default.removeItem(at: out)
-        return Self.be(UInt32(data.count)) + Array(data)
     }
 
     private static func archive(radials: [(azimuth: Double, elevation: UInt8, status: UInt8, dbz: Double)]) throws -> Data {

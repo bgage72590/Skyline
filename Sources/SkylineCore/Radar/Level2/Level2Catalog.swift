@@ -17,6 +17,30 @@ public enum Level2Catalog {
         }
     }
 
+    /// The low-level scan one frame shows. IEM lists a scan under the minute its antenna pass began, seconds
+    /// cut off. In storms (SAILS, MRLE) the radar repeats the lowest pass partway through a volume, and each
+    /// repeat is listed too, so one volume can hold several frames.
+    public struct Scan: Hashable, Sendable {
+        public var volume: Volume
+        public var minute: Date
+        /// The pass the volume opened with. False for a repeat.
+        public var isOpening: Bool
+        /// Unlike the volume's name, never the same for two passes of it.
+        public var id: String { "\(volume.prefix)@\(Int(minute.timeIntervalSince1970))" }
+
+        public init(volume: Volume, minute: Date, isOpening: Bool) {
+            self.volume = volume
+            self.minute = minute
+            self.isOpening = isOpening
+        }
+
+        /// Whether a pass that began at `date` is this one. IEM has rounded 20:35:59.6 up to 20:36.
+        public func holds(passBeganAt date: Date) -> Bool {
+            let offset = date.timeIntervalSince(minute)
+            return offset >= -2 && offset < 60
+        }
+    }
+
     public struct ParsedKey: Equatable, Sendable {
         public var volume: Volume
         public var chunk: Int
@@ -57,21 +81,20 @@ public enum Level2Catalog {
         return seen.values.sorted { $0.time < $1.time }
     }
 
-    /// One volume scan. IEM's product minute can land several minutes after the volume opens.
+    /// How long after a volume opens its last low-level pass can begin. The longest seen is 5 minutes.
     public static let matchTolerance: TimeInterval = 360
 
-    /// Closest volume that has already started (within 30 s of clock skew), else the closest start
-    /// inside `tolerance`. A 90 s window misses N0B minutes that fall in the middle of a 4–6 min scan.
-    /// Several frames may share one volume.
-    public static func match(times: [Date], volumes: [Volume], tolerance: TimeInterval = matchTolerance) -> [Date: Volume] {
-        var out: [Date: Volume] = [:]
+    /// The scan each frame's time stands for. A volume that opened in that very minute is the answer: its key
+    /// carries the same start time IEM cuts the seconds from. Otherwise it is a repeat inside the volume that
+    /// was running. Taking whichever volume opened nearest drew a picture up to 5 minutes older than its label.
+    public static func match(times: [Date], volumes: [Volume], tolerance: TimeInterval = matchTolerance) -> [Date: Scan] {
+        var out: [Date: Scan] = [:]
         for time in times {
-            let ranked = volumes.map { (volume: $0, delta: $0.time.timeIntervalSince(time)) }
-                .filter { abs($0.delta) <= tolerance }
-            let started = ranked.filter { $0.delta <= 30 }
-            let pool = started.isEmpty ? ranked : started
-            guard let best = pool.min(by: { abs($0.delta) < abs($1.delta) }) else { continue }
-            out[time] = best.volume
+            let minute = Date(timeIntervalSince1970: (time.timeIntervalSince1970 / 60).rounded(.down) * 60)
+            let started = volumes.filter { $0.time < minute.addingTimeInterval(60) }
+            guard let volume = started.max(by: { $0.time < $1.time }),
+                  minute.timeIntervalSince(volume.time) <= tolerance else { continue }
+            out[time] = Scan(volume: volume, minute: minute, isOpening: volume.time >= minute)
         }
         return out
     }
@@ -81,9 +104,9 @@ public enum Level2Catalog {
     public static func attach(_ frames: [RadarFrame], volumes: [Volume], tolerance: TimeInterval = matchTolerance) -> [RadarFrame] {
         let hits = match(times: frames.map(\.time), volumes: volumes, tolerance: tolerance)
         return frames.map { frame in
-            guard !frame.isForecast, let volume = hits[frame.time], !frame.urlTemplate.contains("l2=") else { return frame }
+            guard !frame.isForecast, let scan = hits[frame.time], !frame.urlTemplate.contains("l2=") else { return frame }
             var copy = frame
-            copy.urlTemplate += (frame.urlTemplate.contains("#") ? "&" : "#") + "l2=" + volume.prefix
+            copy.urlTemplate += (frame.urlTemplate.contains("#") ? "&" : "#") + "l2=" + scan.volume.prefix
             return copy
         }
     }
