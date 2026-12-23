@@ -54,12 +54,26 @@ public final class RadarFrameCache<Picture: Sendable>: @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private let byteBudget: Int
+    private var budget: Int
     private var slots: [Slot] = []
     private var clock = 0
 
     public init(byteBudget: Int = RadarPaintBudget.extraBytes) {
-        self.byteBudget = byteBudget
+        budget = byteBudget
+    }
+
+    /// What the pictures may use together. `RadarPaintBudget.extraBytes` while the loop is held, and
+    /// `restFrameBytes` while it isn't, or every pan and zoom of a paused map would leave its full-size picture here.
+    public var byteBudget: Int {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            return budget
+        }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            budget = newValue
+            evictLocked()
+        }
     }
 
     public var occupiedBytes: Int {
@@ -144,7 +158,7 @@ public final class RadarFrameCache<Picture: Sendable>: @unchecked Sendable {
     }
 
     private func evictLocked() {
-        while slots.reduce(0, { $0 + $1.bytes }) > byteBudget, slots.count > 1 {
+        while slots.reduce(0, { $0 + $1.bytes }) > budget, slots.count > 1 {
             let newest = slots.map(\.use).max() ?? 0
             let rest = slots.indices.filter { slots[$0].bytes > RadarPaintBudget.playbackFrameBytes && slots[$0].use < newest }
             let pool = rest.isEmpty ? slots.indices.filter { slots[$0].use < newest } : Array(rest)

@@ -519,12 +519,13 @@ public actor WeatherService {
         if let verifier {
             winterStation = await verifier.winterStationIfLoaded(for: key)
         }
-        let learned: BlendWeights
-        if let verifier, let w = await verifier.weightsIfLoaded(key, timeZoneIdentifier: om.timezone) {
-            learned = w
-        } else {
-            learned = .neutral
-            if let verifier {
+        var learned = BlendWeights.neutral
+        if let verifier {
+            // Small files only. Not before the station is asked for: with these read, the verifier offers one.
+            await verifier.prepare()
+            if let w = await verifier.weightsIfLoaded(key, timeZoneIdentifier: om.timezone) { learned = w }
+            if await !verifier.isLoaded {
+                // The history is read in the background, and what it teaches is in the next refresh.
                 let tzid = om.timezone
                 Task.detached(priority: .utility) { _ = await verifier.weights(key, timeZoneIdentifier: tzid) }
             }

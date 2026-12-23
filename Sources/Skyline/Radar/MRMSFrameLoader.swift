@@ -1,75 +1,37 @@
 import Foundation
 import SkylineCore
 
-/// Loads NOAA MRMS composite reflectivity for national frames. `RadarGridJob` paints it for the visible map.
+/// Finds and decodes NOAA MRMS composite reflectivity for national frames. `RadarGridJob` paints it for the visible map.
 /// IEM `USCOMP-N0Q` tiles stay up until a field arrives, and stay up if the listing or the decode fails.
 enum MRMSFrameLoader {
-    struct Loaded: Sendable {
-        var index: Int
-        var field: MRMSField
-        /// The file it came from, so the next list of frames can use it again.
-        var volume: String
-    }
-
     private static let http = URLSessionHTTPClient()
+    private static let index = MRMSIndex { await list(day: $0) }
 
     static func isComposite(_ template: String) -> Bool {
         template.contains("USCOMP-N0Q")
     }
 
-    /// `known` is what the last list of frames already downloaded, by file. Only the new ones are fetched.
-    static func fields(frames: [RadarFrame], shown: Int, known: [String: MRMSField]) -> AsyncStream<Loaded> {
-        AsyncStream { continuation in
-            let task = Task {
-                await produce(frames: frames, shown: shown, known: known, continuation: continuation)
-                continuation.finish()
-            }
-            continuation.onTermination = { _ in task.cancel() }
-        }
-    }
-
-    private static func produce(frames: [RadarFrame], shown: Int, known: [String: MRMSField], continuation: AsyncStream<Loaded>.Continuation) async {
-        let days = Array(Set(frames.map { dayString($0.time) })).sorted()
+    /// The scan file of each observed national frame, by index. Reads the day's list of files, and none of the files:
+    /// each is downloaded when the map asks for it.
+    static func files(for frames: [RadarFrame]) async -> [Int: RadarScanFile] {
+        let national = frames.indices.filter { isComposite(frames[$0].urlTemplate) && !frames[$0].isForecast }
+        let times = national.map { frames[$0].time }
         var volumes: [MRMSCatalog.Volume] = []
-        for day in days {
-            if Task.isCancelled { return }
-            volumes.append(contentsOf: await list(day: day))
+        for day in Set(times.map(dayString)).sorted() {
+            if Task.isCancelled { return [:] }
+            volumes += await index.volumes(day: day)
         }
-        let matched = MRMSCatalog.match(times: frames.map(\.time), volumes: volumes)
-        var order: [Int] = []
-        if frames.indices.contains(shown), isComposite(frames[shown].urlTemplate), !frames[shown].isForecast {
-            order.append(shown)
-        }
-        for i in frames.indices where i != shown && isComposite(frames[i].urlTemplate) && !frames[i].isForecast {
-            order.append(i)
-        }
-        await withTaskGroup(of: Loaded?.self) { group in
-            var cursor = 0
-            var inflight = 0
-            func pump() {
-                while inflight < 2, cursor < order.count {
-                    let index = order[cursor]
-                    cursor += 1
-                    inflight += 1
-                    let frame = frames[index]
-                    let volume = matched[frame.time]
-                    group.addTask {
-                        guard let volume else { return nil }
-                        if let hit = known[volume.key] { return Loaded(index: index, field: hit, volume: volume.key) }
-                        guard let data = await fetch(volume), data.count <= 8 << 20,
-                              let field = MRMSDecoder.decode(data) else { return nil }
-                        return Loaded(index: index, field: field, volume: volume.key)
-                    }
-                }
-            }
-            pump()
-            for await item in group {
-                inflight -= 1
-                if let item { continuation.yield(item) }
-                if Task.isCancelled { break }
-                pump()
+        let matched = MRMSCatalog.match(times: times, volumes: volumes)
+        var found: [Int: RadarScanFile] = [:]
+        for frame in national {
+            guard let volume = matched[frames[frame].time] else { continue }
+            found[frame] = RadarScanFile(name: volume.key) {
+                guard let data = await fetch(volume), data.count <= 8 << 20,
+                      let field = MRMSDecoder.decode(data) else { return nil }
+                return RadarScan(file: volume.key, grid: .field(field))
             }
         }
+        return found
     }
 
     private static func list(day: String) async -> [MRMSCatalog.Volume] {
@@ -99,7 +61,7 @@ enum MRMSFrameLoader {
 
     private static func fetch(_ volume: MRMSCatalog.Volume) async -> Data? {
         guard let url = URL(string: "https://\(MRMSCatalog.host)/\(volume.key)") else { return nil }
-        return try? await http.get(url, headers: [:])
+        return try? await RadarDisk.cache.radarFile(url) { try await http.get(url, headers: [:]) }
     }
 
     private static func dayString(_ date: Date) -> String {

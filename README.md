@@ -182,6 +182,12 @@ is kept and shown as a "Confidence" tile and per-day "model spread".
   and only after every frame's tiles are prefetched. Frames cross-fade by animating CALayer opacity on
   the GPU; tiles are decoded once into memory (disk URLCache behind it) and never re-downloaded per frame.
   Collapsing the expanded map pauses playback, so the inline map tile is idle by default.
+* A paused map downloads and keeps one scan. Play, or a drag on the timeline, fetches the rest of the loop
+  two scans at a time. 45 s after the last of either, or after the window is hidden, only the scan on screen
+  stays. Scans are shared between maps and kept for the way back to a city (16 MB in memory, more on disk).
+* In a wide window one `MKMapView` (about 100 MB) is kept from city to city and moved.
+* The forecast-accuracy history (45 days) is read in the background after launch. Until it is there the
+  forecast uses the weights saved last time.
 
 ## Radar design
 
@@ -218,7 +224,7 @@ paint one bitmap for the visible map plus a 20 % margin:
   current picture with linear filtering until it settles. While the loop is moving, the bitmap is
   also held to one pixel per point and 1.6 million pixels, and those frames are kept (about 80 MB
   for a full loop). Pausing paints the frame on screen at the full cap again. 45 s after the last play
-  or scrub, only the picture on screen is kept.
+  or scrub, only the scan and the picture on screen are kept.
 * **Off the main thread.** Rows are painted on every core, one frame at a time (Level II about 80 ms
   for a full Retina window on a 4-core Linux VM; the MRMS regional view about 15 ms). The next frame
   is painted ahead only when it is not already cached, so a second pass over the loop is a swap.

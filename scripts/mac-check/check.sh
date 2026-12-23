@@ -21,7 +21,7 @@ REAL=com.briangage.Skyline
 ID=com.briangage.Skyline.citest       # no real Skyline has this ID, so -SkylineSyncFile gives it settings of its own
 SUITE=com.briangage.Skyline.synctest  # those settings
 MIAMI="25.7617,-80.1918"
-MEMORY_LIMIT=150                      # MB the playing loop may add
+MEMORY_LIMIT=200                      # MB the playing loop may add (paused fetches 1 scan instead of 13, so playing adds 12 scans + painted frames)
 P=""
 
 say() { printf '%s\n' "$*" | tee -a "$RESULTS"; }

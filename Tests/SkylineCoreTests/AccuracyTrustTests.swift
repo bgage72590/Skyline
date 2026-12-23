@@ -478,7 +478,7 @@ final class AccuracyTrustTests: XCTestCase {
         let pin = "5c2663ed177cdf665c3090b4973a1377d5507c99"
         // actions/checkout is shallow, so the pin is absent until this fetch.
         if (try? git(["cat-file", "-e", pin], at: root)) == nil {
-            try git(["fetch", "--quiet", "--depth", "1", "origin", pin], at: root)
+            _ = try git(["fetch", "--quiet", "--depth", "1", "origin", pin], at: root)
         }
         let serviceDiff = try git(["diff", "-U0", pin, "--", "Sources/SkylineCore/Services/WeatherService.swift"], at: root)
         let lines = serviceDiff.split(separator: "\n").map(String.init)
@@ -494,8 +494,9 @@ final class AccuracyTrustTests: XCTestCase {
         // Review section 4 added the search for a refused model name, the day's rain chance raised to its hours', and
         // the first look's short wait for request C and the NWS grid, whose overlay is now saved.
         // The BiasCorrection.apply call itself is unchanged, so that word stays out of the diff.
-        XCTAssertEqual(removed.count, 50, serviceDiff)
-        XCTAssertEqual(added.count, 537, serviceDiff)
+        // The first report after launch takes its weights from the small saved files; the history is read behind it.
+        XCTAssertEqual(removed.count, 54, serviceDiff)
+        XCTAssertEqual(added.count, 542, serviceDiff)
         XCTAssertTrue(added.contains { $0.contains("PopCalibration.apply") }, serviceDiff)
         XCTAssertFalse(serviceDiff.contains("BiasCorrection"), serviceDiff)
     }
@@ -615,15 +616,10 @@ private final class StubHTTP: HTTPClient, @unchecked Sendable {
     }
 
     func fetch(_ url: URL, headers: [String: String]) async throws -> HTTPFetchResult {
-        let fail: Bool
-        let stationInfo: Data
-        let metar: Data
-        lock.lock()
-        _urls.append(url)
-        fail = self.fail
-        stationInfo = self.stationInfo
-        metar = self.metar
-        lock.unlock()
+        let (fail, stationInfo, metar) = lock.withLock {
+            _urls.append(url)
+            return (self.fail, self.stationInfo, self.metar)
+        }
         if fail { throw URLError(.timedOut) }
         let s = url.absoluteString
         if s.contains("stationinfo") { return HTTPFetchResult(statusCode: 200, data: stationInfo) }
