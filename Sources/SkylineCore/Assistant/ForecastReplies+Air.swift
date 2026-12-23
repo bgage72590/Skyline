@@ -37,6 +37,11 @@ extension ForecastReplies {
                        "The UV index reaches \(Int(index(peak).rounded())) \(p.phrase) (\(Self.uvWord(index(peak))))\(index(peak) >= 7.5 ? ", and bare skin burns quickly in that" : "")",
                        isLong ? "With SPF 30 or higher, put it on again about every 2 hours, and take shade between 10 AM and 4 PM" : nil)
         }
+        // "Will the UV be over 5?"
+        if q.isYesNo, q.has(#"\b(uv|ultraviolet)\b"#), let limit = q.limit(""), let top = (p.shape == .now ? v.report.current.uvIndex : hours.map(index).max() ?? v.dailies(p.start, p.end).compactMap(\.uvIndexMax).max())?.rounded() {
+            let holds = limit.holds(top)
+            return say(holds ? .yes : .no, "The UV index \(p.shape == .now || p.shape == .hour ? "is" : holds == limit.isBelow ? "only reaches" : "reaches") \(Int(top)) \(p.phrase) (\(Self.uvWord(top)))")
+        }
         let isNow = !isDark && (q.period?.shape == .now || (q.period == nil && !q.asksWhen && !q.isYesNo && v.report.current.isDay))
         let strong = runs(hours.filter { index($0) >= 2.5 }).first
         let lasts = strong.flatMap { run in run.last.map { last in run[0].time <= v.now.addingTimeInterval(3600) ? "It stays at 3 or more until \(v.at(last.time))" : "It's 3 or more from \(v.range(run[0].time, last.time))" } }
@@ -53,7 +58,7 @@ extension ForecastReplies {
         if q.asksWhen {
             guard let run = strong, let last = run.last else { return say(.no, "It doesn't get strong enough \(q.period?.phrase ?? horizon)", "The UV index peaks at \(top)") }
             let most = run.map(index).max() ?? 0
-            if q.has(#"\b(low|lowest|weak\w*|drop\w*|safe\w*|over|go(es)? down)\b"#) { return say(nil, "After \(v.at(last.time))", "The UV index stays at 3 or more until then, peaking at \(Int(most.rounded())) (\(Self.uvWord(most)))") }
+            if q.has(#"\b(low|lowest|below|weak\w*|drop\w*|safe\w*|over|go(es)? down)\b"#) { return say(nil, "After \(v.at(last.time))", "The UV index stays at 3 or more until then, peaking at \(Int(most.rounded())) (\(Self.uvWord(most)))") }
             return say(nil, run[0].time <= v.now ? "Now, until \(v.at(last.time))" : v.range(run[0].time, last.time), "The UV index peaks at \(Int(most.rounded())) (\(Self.uvWord(most)))")
         }
         if p.shape == .hour { return say(index(peak) >= 2.5 ? .yes : .no, "The UV index is \(top) \(p.phrase) (\(Self.uvWord(index(peak))))",
@@ -118,6 +123,10 @@ extension ForecastReplies {
             return say(nil, isDirty && isDamp ? "It could be both" : isDirty ? "Smoke or smog is more likely" : isDamp ? "Humidity is more likely" : "Neither stands out",
                        "The air quality index is \(index) (\(AirQuality.category(index)))", "The dew point is \(v.temp(dew))\(MenuSummary.comfort(dewPointC: dew).map { ", which feels \($0.lowercased())" } ?? "")", advice)
         }
+        // "Is the AQI over 100?"
+        if q.has(#"\b(aqi|air quality)\b"#), let limit = q.limit("") {
+            return say(limit.holds(Double(index)) ? .yes : .no, "The air quality index is \(index) (\(AirQuality.category(index))) \(isNow ? "right now" : p.phrase)", advice)
+        }
         let isGood: Verdict = index <= 100 ? .yes : index <= 150 ? .maybe : .no
         let isBad: Verdict = index <= 100 ? .no : index <= 150 ? .somewhat : .yes
         let asksBad = q.has(#"\b(bad|smog\w*|smoky|smoke|haz(e|y)|unhealthy|dangerous|poor|pollut\w*|mask)\b"#)
@@ -138,6 +147,18 @@ extension ForecastReplies {
         let isNow = q.period == nil || q.period?.shape == .now || (dews.isEmpty && damp.isEmpty)
         guard let dew = isNow ? now.dewPoint : dews.max() else {
             return say(nil, now.humidity.map { "The humidity is \(Int($0.rounded()))% right now" } ?? "Humidity isn't in this forecast")
+        }
+        // "Will the humidity be over 70%?", "is the dew point under 60?"
+        if q.isYesNo, let limit = q.limit("") {
+            let isDew = q.has(#"\bdew ?points?\b"#), isCurrent = isNow && (q.period != nil || q.has(#"^ (is|are) "#))
+            let hours = v.hours(span.start, span.end), later = isDew ? hours.compactMap(\.dewPoint) : hours.compactMap(\.humidity)
+            // A source that doesn't report humidity leaves it out, never 0.
+            let amounts = isCurrent || later.isEmpty ? (isDew ? dew : now.humidity).map { [$0] } ?? [] : later
+            guard let low = amounts.min(), let high = amounts.max() else { return say(nil, "Humidity isn't in this forecast") }
+            func shown(_ amount: Double) -> String { isDew ? v.temp(amount) : "\(Int(amount.rounded()))%" }
+            let hits = amounts.filter { limit.holds((isDew ? v.units.temperature($0) : $0).rounded()) }.count
+            return say(hits == amounts.count ? .yes : hits == 0 ? .no : limit.isBelow || q.has(#"\bstay\w*\b"#) ? .partly : .yes,
+                       "The \(isDew ? "dew point" : "humidity") \(shown(low) == shown(high) ? "is \(shown(high))" : "runs from \(shown(low)) to \(shown(high))") \(amounts.count == 1 ? "right now" : span.phrase)")
         }
         // "How hot and humid?" is two questions.
         let heat: String? = !q.has(#"\b(hot|warm|heat|temp\w*|cold)\b"#) ? nil : isNow ? rightNow : hours.map(\.temperature).max().flatMap { high in

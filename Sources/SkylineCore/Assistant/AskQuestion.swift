@@ -26,6 +26,9 @@ struct AskPeriod: Equatable, Sendable {
     /// For a night: it runs into the next morning.
     var isNight = false
 
+    /// "After Friday", "after the weekend": the days from there on.
+    var isAfter: Bool { shape == .days && name.hasPrefix("after ") }
+
     /// "Tomorrow afternoon", to open a sentence.
     var title: String { name.prefix(1).uppercased() + name.dropFirst() }
 
@@ -96,7 +99,7 @@ struct AskQuestion: Sendable {
     }
 
     var asksWhen: Bool { has(#"\bwhen\b|\b(what|which) (time|hours?)\b|\bhow (soon|early)\b|\bhow (long|much time)\b.*\b(until|till|before)\b|\b(best|good|next) time\b"#) }
-    var asksWhichDay: Bool { has(#"\b(what|which)( is| are| would be)?( a| the)?( \w+)? days?\b|\b(best|worst|nicest|better) (\w+ )?days?\b"#) }
+    var asksWhichDay: Bool { has(#"\b(what|which)( is| are| would be)?( an?| the)?( \w+)? days?\b|\b(best|worst|nicest|better) (\w+ )?days?\b"#) }
 
     /// "Should we eat inside or outside?"
     static let inOrOut = #"\b(inside|indoors?) or (outside|outdoors?)\b|\b(outside|outdoors?) or (inside|indoors?)\b"#
@@ -121,8 +124,37 @@ struct AskQuestion: Sendable {
         let fixed = text.split(separator: " ").map { QuestionSketchParser.spelling(String($0)) }
         text = " " + fixed.joined(separator: " ") + " "
         for (from, to) in idioms { text = text.replacingOccurrences(of: from, with: to, options: .regularExpression) }
-        return text.split(separator: " ").joined(separator: " ")
+        return settled(withoutWhy(text)).split(separator: " ").joined(separator: " ")
     }
+
+    /// "Which day is best for a hike, and why?" The pick comes with its reasons, so there's nothing left to explain.
+    static func withoutWhy(_ text: String) -> String {
+        let pick = #"\b(?:(?:best|worst|nicest|better|good|bad|ideal|perfect) (?:\w+ )?(?:days?|time|weekend|idea)|(?:what|which) (?:days?|time))\b"#
+        return text.replacingOccurrences(of: "(\(pick).*?) (?:and )?(?:(?:tell me|say|explain) )?why(?: is (?:that|it)| that is| so)? *$", with: "$1", options: .regularExpression)
+    }
+
+    /// What can't follow "what is humidity" when it asks what humidity is. "What is humidity like tomorrow?" wants the reading.
+    static let notReading = #"(?! (?:index |level )?(?:like|going|right now|now|today|tonight|tomorrow|this|at|on|in|for|outside|\w+day)\b)"#
+
+    /// What "over" and "under" mean in a question, spelled out: "over 90" is above it, and "over lunch" is during it.
+    /// Any "over" left after this means finished, as in "is the rain over?" and "will it be over 3 days from now?"
+    static func settled(_ text: String) -> String {
+        senses.reduce(text) { $0.replacingOccurrences(of: $1.0, with: $1.1, options: .regularExpression) }
+    }
+
+    /// The words in "half an inch" and "a couple of feet".
+    private static let few = "an?|half|quarter|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|couple|few|several|of"
+
+    private static let senses: [(String, String)] = {
+        // Something the forecast has a number for, and not a length of time or somebody's age.
+        let amount = #"(?=(?:an? )?-?(?:\d+(?:[./]\d+)?|\.\d+)(?![\d./:]| ?(?:days?|nights?|weeks?|months?|years?|hours?|hrs?|minutes?|mins?)\b)|(?:(?:"# + few + #") ){1,4}(?:inch(?:es)?|foot|feet)\b|(?:zero|freezing)\b)"#
+        let someone = "(?<!one |people |adults |kids |children |those )"
+        return [(someone + #"\b(?:under|(?:no more|less|fewer) than|(?:cold|cool|low|light)er than) "# + amount, "below "),
+                (someone + #"\b(?:over|(?:more|greater) than|(?:hott|warm|high|strong)er than) "# + amount, "above "),
+                (#"\bover night\b"#, "overnight"),
+                (#"\bover (?:the |our |my )?((?:spring|winter|summer|fall|school|christmas|thanksgiving) )?break\b"#, "during $1vacation"),
+                (#"\bover (?=(?:the|my|our|these) (?:\w+ ){0,3}?(?:weekend|week|month|year|season|summer|winter|spring|fall|days?(?! after)|nights?|hours?|holidays?|vacation)\b|(?:christmas|xmas|new year|thanksgiving|easter|(?:memorial|labor) day|breakfast|brunch|lunch|dinner)\b)"#, "during ")]
+    }()
 
     /// Weather words, and names of outdoor plans, in phrases about something else. "Run the dishwasher" isn't a run,
     /// and nobody asking about ice cream wants to hear about icy roads.
@@ -223,10 +255,44 @@ struct AskQuestion: Sendable {
             .split { !$0.isLetter && $0 != "'" }.map(String.init)
     }
 
-    /// "Above 60", "hit 32": the number after one of these words, unless it is a clock time or an amount.
+    /// What comes after a number that isn't a temperature: "3 pm", "20 mph", "2 inches".
+    static let notDegrees = #"(?! ?(?:%|/|:|(?:am|pm|o'clock|percent|inch|inches|foot|feet|ft|cm|mm|mph|kmh|kph|km|knots|miles?|people|guests|kids|years?|weeks?|days?|hours?|minutes?|street|st)\b))"#
+
+    /// "Above 60", "over 90f", "hit 32": the number after one of these words, unless it is a clock time or an amount.
     func number(after lead: String) -> Double? {
-        let pattern = lead + #"(?: the)?(?: \w+)? (-?\d{1,3})\b(?! ?(?:am|pm|o'clock|%|percent|inch|inches|mph|hours?|days?|minutes?|/|:))"#
+        let pattern = lead + #"(?: the)?(?: \w+)? (-?\d{1,3})"# + (voice.units.temperature == .fahrenheit ? "f?" : "c?") + #"\b"# + Self.notDegrees
         return Self.groups(pattern, text).flatMap { $0.last }.flatMap(Double.init)
+    }
+
+    /// A number the question measures the weather against: "over 20 mph", "under 50%", "at least half an inch", "a foot".
+    struct Limit: Equatable, Sendable {
+        var value: Double
+        /// "mph", "inches". Empty when the question gives only a number.
+        var unit: String
+        var isBelow: Bool
+        /// "Over 2 inches" leaves out 2 itself. "2 inches" and "at least 2" don't.
+        var isStrict: Bool
+
+        func holds(_ amount: Double) -> Bool { isBelow ? amount < value : isStrict ? amount > value : amount >= value }
+    }
+
+    /// The limit in these units. "Will we get 2 inches?" has one without a word like "over", but in "a 40% chance, will it rain?" the number is only news.
+    func limit(_ units: String, needsWord: Bool = true) -> Limit? {
+        let lead = #"\b(above|below|over|under|(?:more|less|longer) than|at least|past|exceed\w*|top\w*|hit\w*|reach\w*|(?:get|gets|up) to) "#
+        // "2 to 4 inches" is a range.
+        guard let hit = Self.groups((needsWord ? lead : "(?:\(lead))?") + #"(?:(?:an?|the|about|around|like) )*(?<!\d (?:to|or|and) )(?<![\d-])(\d+(?:[./]\d+)?|\.\d+|(?:"# + Self.few + ")(?: (?:" + Self.few + "))*) ?(" + units + #")(?: or (less|under|below))?"#, text),
+              let value = Self.amount(hit[2]) else { return nil }
+        let isBelow = ["below", "under", "less than"].contains(hit[1]) || !hit[4].isEmpty
+        return Limit(value: value, unit: hit[3], isBelow: isBelow, isStrict: ["above", "over", "more than", "longer than", "past"].contains(hit[1]) || hit[1].hasPrefix("exceed") || hit[1].hasPrefix("top"))
+    }
+
+    /// "2.5", "1/2", "half an", "a couple of".
+    private static func amount(_ words: String) -> Double? {
+        let parts = words.split(separator: "/").compactMap { Double($0) }
+        if let first = parts.first { return parts.count == 2 ? first / max(parts[1], 1) : first }
+        if words.contains("half") { return 0.5 }
+        if words.contains("quarter") { return 0.25 }
+        return QuestionTime.count(words.replacingOccurrences(of: #"^(?:a )?(?=couple|few)"#, with: "a ", options: .regularExpression)).map(Double.init)
     }
 
     /// The same question about another stretch of time.
@@ -397,10 +463,10 @@ struct AskQuestion: Sendable {
         }
         let count = #"(\d+|a|one|two|three|four|five|six|seven|ten|few|several|(?:a )?couple(?: of)?)"#
 
-        // "Before Friday", "after the weekend", "the day after Christmas".
-        if let hit = groups(#"\b(day )?(before|after) (?:the )?(weekend|(?:sun|mon|tues|wednes|thurs|fri|satur)day)\b(?! (?:morning|afternoon|evening|night|at))"#, text) {
+        // "Before Friday", "after tomorrow", "after the weekend", "the day after Christmas".
+        if let hit = groups(#"\b(day )?(before|after) (?:the )?(weekend|(?<=after )(?:today|tonight|tomorrow)|(?:sun|mon|tues|wednes|thurs|fri|satur)day)\b(?!'| (?:morning|afternoon|evening|night|at))"#, text) {
             let isWeekend = hit[3] == "weekend"
-            let named = isWeekend ? (weekday == 1 ? 0 : 7 - weekday) : ((weekdays.firstIndex(of: hit[3]) ?? 0) + 1 - weekday + 7) % 7
+            let named = isWeekend ? (weekday == 1 ? 0 : 7 - weekday) : ["today": 0, "tonight": 0, "tomorrow": 1][hit[3]] ?? ((weekdays.firstIndex(of: hit[3]) ?? 0) + 1 - weekday + 7) % 7
             // A date a week or more out was rewritten to its weekday.
             let day = reading.dayOffset.flatMap { $0 >= 7 && $0 % 7 == named ? $0 : nil } ?? named
             let last = v.lastDay.map(v.offset) ?? day
@@ -609,7 +675,7 @@ struct AskQuestion: Sendable {
         let offset = place(at), moment = v.time(day: offset, hour: at)
         switch hit[1] {
         case "after", "past", "from":
-            let end = at >= 21 ? moment.addingTimeInterval(6 * 3600) : v.start(ofDay: offset + 1)
+            let end = at >= 21 ? v.time(day: offset, hour: at + 6) : v.start(ofDay: offset + 1)
             return AskPeriod(shape: .hours, start: moment, end: end, name: "after \(name(at, offset))")
         case "before", "by", "until", "till", "til":
             let start = offset == 0 ? v.now : v.time(day: offset, hour: min(6, at))

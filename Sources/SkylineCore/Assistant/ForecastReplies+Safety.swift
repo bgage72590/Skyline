@@ -29,7 +29,7 @@ extension ForecastReplies {
     /// "Is the heat over yet?", "has the thunder stopped?" A yes sends people back out, so it has to hold for all of the time asked about.
     private func overYet() -> Reply? {
         guard q.isYesNo, !q.asksWhen, q.days.count < 2,
-              let kind = AskQuestion.groups(#"\b(?:is|are|has|have|did|will|does) (?:all )?(?:the |this |that )?(?:\w+ ){0,2}?(heat|cold|freeze|thunder\w*|lightning|winds?|gusts?|windstorm)(?: (?:wave|snap|spell|weather|storm|advisory))? (?:\w+ ){0,2}?(?:over|done|gone|finished|pass(?:ed)?|end(?:ed)?|stop(?:ped)?|let up|break|broken?|broke|eased?|die|died|calm|calmed|moved? (?:out|on|off|away))\b"#, q.raw)?[1],
+              let kind = AskQuestion.groups(#"\b(?:is|are|has|have|did|will|does) (?:all )?(?:the |this |that )?(?:\w+ ){0,2}?(heat|cold|freeze|thunder\w*|lightning|winds?|gusts?|windstorm)(?: (?:wave|snap|spell|weather|storm|advisory))? (?:\w+ ){0,2}?(?:over|done|gone|finished|pass(?:ed)?|end(?:ed)?|stop(?:ped)?|let up|break|broken?|broke|eased?|die|died|calm|calmed|moved? (?:out|on|off|away))\b"#, AskQuestion.settled(q.raw))?[1],
               !q.raw.contains(" advisory "), !q.has(#"\b(worst|hottest|coldest|windiest)\b"#) else { return nil }
         let p = span, hours = v.hours(p.start, p.end)
         func feels(_ hour: HourlyForecast) -> Double { hour.apparentTemperature ?? hour.temperature }
@@ -37,7 +37,7 @@ extension ForecastReplies {
         /// The first later day that's out of it.
         func relief(_ isBad: (HourlyForecast) -> Bool) -> Date? {
             v.dailies(p.end, ahead.end).first { day in
-                let hours = v.hours(day.date, day.date.addingTimeInterval(86_400))
+                let hours = v.hours(day.date, v.end(of: day))
                 return hours.count > 12 && !hours.contains(where: isBad)
             }?.date
         }
@@ -253,7 +253,7 @@ extension ForecastReplies {
         guard f(feel) >= 88 else { return nil }
         // "Which days should I work from home?"
         if q.has(#"\b(which|what) days?\b"#) {
-            let bad = v.dailies(v.now, ahead.end).compactMap { day in v.hours(max(v.now, day.date), day.date.addingTimeInterval(86_400)).map { $0.apparentTemperature ?? $0.temperature }.max().flatMap { f($0) >= 95 ? "\(v.day(day.date)) (feels like \(v.temp($0)))" : nil } }
+            let bad = v.dailies(v.now, ahead.end).compactMap { day in v.hours(max(v.now, day.date), v.end(of: day)).map { $0.apparentTemperature ?? $0.temperature }.max().flatMap { f($0) >= 95 ? "\(v.day(day.date)) (feels like \(v.temp($0)))" : nil } }
             if !bad.isEmpty { return say(nil, Self.list(bad), "Heat illness can come on sooner in pregnancy, so on days you do go out, carry water and rest somewhere cool. Get medical care right away if you feel dizzy, sick, or overheated", alertNote(after: v.now)) }
         }
         return say(nil, "\(f(feel) >= 100 ? "Better to skip it, or move it inside" : "Go easy"). It feels like \(v.temp(feel)) around \(v.at(hottest.time))\(q.has(#"\b(subway|platforms?|station)\b"#) ? ", and a subway platform can be hotter still" : "")",
