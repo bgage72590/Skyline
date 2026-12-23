@@ -32,6 +32,10 @@ enum UpdateHealth {
         armed = true
         let build = Updater.installedBuild
         Task { @MainActor in
+            // There's no window after an automatic update, so App Nap could hold this back until the installer gives up on it.
+            let awake = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep], reason: "Skyline just opened")
+            defer { ProcessInfo.processInfo.endActivity(awake) }
             try? await Task.sleep(for: .seconds(AutoUpdateSchedule.healthDelay))
             write(build: build, elapsed: AutoUpdateSchedule.healthDelay, trigger: .delay)
         }
@@ -89,8 +93,8 @@ enum AutoUpdater {
     private static var manualSession = false
     private static var downloads: [String: Task<Void, Never>] = [:]
     private static var downloadTokens: [String: UUID] = [:]
-    /// Held while a not-current retry is armed or a feed download is in flight, so App Nap
-    /// cannot freeze the sleeper. Automatic installs run only with no window visible, which is
+    /// Held while a not-current retry is armed, a feed download is in flight, or an installer is running,
+    /// so App Nap cannot freeze the sleeper. Automatic installs run only with no window visible, which is
     /// when App Nap suspends a menu-bar app's timers.
     private static var updateActivity: NSObjectProtocol?
 
@@ -132,11 +136,12 @@ enum AutoUpdater {
             loop = nil
             cancelPendingRetry()
             stopFeedWatch()
+            clearFailure()
         }
     }
 
     static func startAfterLaunch() {
-        UpdateHealth.arm()
+        UpdateActivity.shared.failure = Updater.failedInstall()?.message
         removeStaleStages()
         installObservers()
         guard isEnabled else {
@@ -157,7 +162,14 @@ enum AutoUpdater {
         }
     }
 
-    /// Full decision path: readiness, then the gate, then preflight, then the gate again.
+    /// Builds up to 300 open the new copy without saying it was an automatic update. Their installer is still waiting
+    /// for this copy to report in, so its lock and its log are there to see.
+    static func reopenedByAutomaticUpdate() -> Bool {
+        ReleaseFeedIO.lockExists() && Updater.automaticInstallIsRunning()
+    }
+
+    /// Full decision path: readiness, then the gate, then preflight, then the gate again, and once more
+    /// when the installer has the new copy ready.
     /// Quiet-period retries, not-current feed retries, and feed-change signals call this same
     /// function. They do not skip a gate, and none of them grants install consent.
     static func runAutomatic() async {
@@ -181,11 +193,16 @@ enum AutoUpdater {
         case .current:
             logReason(.notNewer, build: Updater.installedBuild)
             readinessBudget = .init()
+            clearFailure()
         case .refused(let reason):
             logReason(reason, build: Updater.installedBuild)
             scheduleReadinessRetry(reason)
         case .ready(let version, let zip):
             readinessBudget = .init()
+            if Updater.failedInstall()?.holdsOff(version: version, now: Date()) == true {
+                logReason(.installFailed, build: version)
+                return
+            }
             let before = gate.refusals(currentState(consent: false))
             if !before.isEmpty {
                 logReason(before[0], build: version)
@@ -194,18 +211,28 @@ enum AutoUpdater {
             }
             let code = await runInstaller(kind: .preflight, zip: zip, expectBuild: version, wait: true)
             guard code == 0 else {
-                logReason(.preflightFailed, build: version)
+                let reason = InstallCommand.preflightRefusal(exitCode: code)
+                logReason(reason, build: version)
+                UpdateActivity.shared.failure = reason == .notNewer ? nil : ManualUpdateCopy.body(reason: reason, build: version)
                 return
             }
+            clearFailure()
             let after = gate.refusals(currentState(consent: false))
             if !after.isEmpty {
                 logReason(after[0], build: version)
                 scheduleRetryIfIdle(after)
                 return
             }
-            UpdateActivity.shared.phase = .installing
-            guard spawn(kind: .automatic, zip: zip, expectBuild: version) else { return }
-            AppExit.perform(.quitCompletely)
+            switch await install(kind: .automatic, zip: zip, expectBuild: version) {
+            case .handedOver:
+                AppExit.perform(.quitCompletely)
+            case .inUse(let reasons):
+                logReason(reasons[0], build: version)
+                scheduleRetryIfIdle(reasons)
+            case .stopped:
+                logReason(.installFailed, build: version)
+                UpdateActivity.shared.failure = Updater.failedInstall()?.message
+            }
         }
     }
 
@@ -247,26 +274,68 @@ enum AutoUpdater {
     }
 
     /// After the user clicks Update. Window, dropdown, and the quiet period are consent.
-    /// Radar, in-flight, lock, and a bad build still refuse. Returns the reason to show, or nil after spawn.
-    static func commitManual(version: Int, zip: URL) async -> AutoUpdateReason? {
+    /// Radar, in-flight, lock, and a bad build still refuse. Returns what to tell the user, or nil once Skyline is quitting.
+    static func commitManual(version: Int, zip: URL) async -> String? {
         cancelPendingRetry()
         readinessBudget = .init()
         let code = await runInstaller(kind: .preflight, zip: zip, expectBuild: version, wait: true)
         guard code == 0 else {
-            logReason(.preflightFailed, build: version)
-            return .preflightFailed
+            let reason = InstallCommand.preflightRefusal(exitCode: code)
+            logReason(reason, build: version)
+            return ManualUpdateCopy.body(reason: reason, build: version)
         }
         if let reason = gate.refusal(currentState(consent: true)) {
             logReason(reason, build: version)
-            return reason
+            return ManualUpdateCopy.body(reason: reason, build: version)
         }
-        UpdateActivity.shared.phase = .installing
-        guard spawn(kind: .manual, zip: zip, expectBuild: version) else {
-            UpdateActivity.shared.phase = .idle
-            return .preflightFailed
+        guard case .handedOver = await install(kind: .manual, zip: zip, expectBuild: version) else {
+            logReason(.installFailed, build: version)
+            return Updater.takeManualFailure() ?? ManualUpdateCopy.body(reason: .installFailed, build: version)
         }
         AppExit.perform(.quitCompletely)
         return nil
+    }
+
+    private enum InstallOutcome {
+        /// The new copy is ready, and the installer is waiting for Skyline to quit.
+        case handedOver
+        /// Someone started using Skyline in the meantime. The installer stops, and nothing changes.
+        case inUse([AutoUpdateReason])
+        /// The installer gave up. Its log says why.
+        case stopped
+    }
+
+    /// Runs the installer. Skyline stays open while it checks the new copy, so a refused update doesn't leave Skyline closed.
+    private static func install(kind: InstallCommand.Kind, zip: URL, expectBuild: Int) async -> InstallOutcome {
+        UpdateActivity.shared.phase = .installing
+        refreshUpdateActivity()
+        let outcome = await handOver(kind, to: spawn(kind: kind, zip: zip, expectBuild: expectBuild))
+        if case .handedOver = outcome { return outcome }
+        UpdateActivity.shared.phase = .idle
+        ReleaseFeedIO.clearStaleMarker()
+        refreshUpdateActivity()
+        return outcome
+    }
+
+    private static func handOver(_ kind: InstallCommand.Kind, to installer: Process?) async -> InstallOutcome {
+        guard let installer else { return .stopped }
+        let deadline = Date().addingTimeInterval(AutoUpdateSchedule.installerLimit)
+        while installer.isRunning, Date() < deadline {
+            // Turning automatic updates off cancels this. The installer gets no answer then, and stops.
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return .inUse([.disabled]) }
+            guard InstallHandoff.isReady(lock: ReleaseFeedIO.lockURL, pid: ProcessInfo.processInfo.processIdentifier) else { continue }
+            // A click on Update was the go-ahead. An automatic update looks again at whether anyone is using Skyline.
+            let reasons = kind == .manual ? [] : gate.reasonsToStayOpen(currentState(consent: false))
+            if InstallHandoff.answer(reasons.isEmpty ? .go : .wait, lock: ReleaseFeedIO.lockURL) {
+                return reasons.isEmpty ? .handedOver : .inUse(reasons)
+            }
+        }
+        return .stopped
+    }
+
+    private static func clearFailure() {
+        Updater.clearFailedInstalls()
+        UpdateActivity.shared.failure = nil
     }
 
     static func removePreviousBackupsIfHealthy() {
@@ -288,13 +357,14 @@ enum AutoUpdater {
         armRetry(after: after)
     }
 
-    /// The sleeper stays armed across the whole delay. `runAutomatic` clears it when the check
-    /// actually starts, so a cancelled sleeper cannot nil a newer one.
+    /// The sleeper stays armed across the whole delay. It lets go of itself once the check starts: `runAutomatic`
+    /// cancels whatever is armed, and a cancelled check can't wait for a download or for the installer.
     private static func armRetry(after: TimeInterval) {
         retryTask?.cancel()
         retryTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(after))
             guard !Task.isCancelled else { return }
+            retryTask = nil
             await runAutomatic()
         }
         refreshUpdateActivity()
@@ -307,12 +377,12 @@ enum AutoUpdater {
     }
 
     private static func refreshUpdateActivity() {
-        let needed = retryTask != nil || !downloads.isEmpty
+        let needed = retryTask != nil || !downloads.isEmpty || UpdateActivity.shared.phase == .installing
         if needed {
             if updateActivity == nil {
                 updateActivity = ProcessInfo.processInfo.beginActivity(
                     options: [.userInitiatedAllowingIdleSystemSleep],
-                    reason: "Skyline is downloading an update")
+                    reason: "Skyline is updating")
             }
         } else if let updateActivity {
             ProcessInfo.processInfo.endActivity(updateActivity)
@@ -568,9 +638,8 @@ enum AutoUpdater {
         return (main, settings, alert)
     }
 
-    @discardableResult
-    private static func spawn(kind: InstallCommand.Kind, zip: URL, expectBuild: Int) -> Bool {
-        guard let invocation = invocation(kind: kind, zip: zip, expectBuild: expectBuild) else { return false }
+    private static func spawn(kind: InstallCommand.Kind, zip: URL, expectBuild: Int) -> Process? {
+        guard let invocation = invocation(kind: kind, zip: zip, expectBuild: expectBuild) else { return nil }
         let marker = SkylineIdentity.updateMarkerURL(identity: SkylineIdentity.bundleID,
                                                     home: FileManager.default.homeDirectoryForCurrentUser)
         try? FileManager.default.createDirectory(at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -583,9 +652,9 @@ enum AutoUpdater {
         process.standardError = FileHandle.nullDevice
         do {
             try process.run()
-            return true
+            return process
         } catch {
-            return false
+            return nil
         }
     }
 
@@ -612,16 +681,15 @@ enum AutoUpdater {
         guard let dest = destination(logFailure: false),
               let installer = Bundle.main.path(forResource: "install-verified", ofType: "sh") else { return nil }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let tmp = ProcessInfo.processInfo.environment["TMPDIR"] ?? NSTemporaryDirectory()
         let identity = SkylineIdentity.bundleID
-        let prefix = kind == .automatic
-            ? InstallCommand.autoLogPrefix(identity: identity)
-            : InstallCommand.manualLogPrefix(identity: identity)
-        let logURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/\(prefix)\(UUID().uuidString).txt")
+        let token = UUID().uuidString
+        let logName = kind == .automatic
+            ? InstallCommand.autoLogFileName(build: expectBuild, token: token, identity: identity)
+            : InstallCommand.manualLogFileName(token: token, identity: identity)
         return InstallCommand.make(
             kind: kind, installer: installer, zip: zip.path, expectBuild: expectBuild,
-            newerThan: Updater.installedBuild, dest: dest, home: home, tmpdir: tmp, resultLog: logURL.path)
+            newerThan: Updater.installedBuild, dest: dest, home: home, tmpdir: ReleaseFeedIO.temporaryDirectory,
+            resultLog: "\(home)/Library/Logs/\(logName)")
     }
 
     private static func logReason(_ reason: AutoUpdateReason, build: Int) {
@@ -960,13 +1028,18 @@ enum ReleaseFeedIO {
         return kill(pid, 0) == 0
     }
 
+    static var temporaryDirectory: String { ProcessInfo.processInfo.environment["TMPDIR"] ?? NSTemporaryDirectory() }
+
+    /// The installer's lock folder, in the TMPDIR that `invocation` gives it.
+    static var lockURL: URL {
+        URL(fileURLWithPath: temporaryDirectory, isDirectory: true)
+            .appendingPathComponent(InstallCommand.lockName(identity: SkylineIdentity.bundleID))
+    }
+
     static func lockExists() -> Bool {
-        let base = ProcessInfo.processInfo.environment["TMPDIR"] ?? "/tmp"
-        let name = InstallCommand.lockName(identity: SkylineIdentity.bundleID)
-        let url = URL(fileURLWithPath: base, isDirectory: true).appendingPathComponent(name)
-        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        guard FileManager.default.fileExists(atPath: lockURL.path) else { return false }
         // A power cut or a forced restart leaves the folder behind. The installer clears one whose owner is gone, so let it start.
-        guard let pid = readPID(url.appendingPathComponent("pid")) else { return false }
+        guard let pid = readPID(lockURL.appendingPathComponent("pid")) else { return false }
         return processAlive(pid)
     }
 }

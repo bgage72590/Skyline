@@ -43,10 +43,11 @@ final class FeedSignals: NSObject, NSFilePresenter {
         running = true
         NSFileCoordinator.addFilePresenter(self)
         query.searchScopes = [folder]
-        query.predicate = NSPredicate(
-            format: "%K IN %@",
-            NSMetadataItemFSNameKey,
-            FeedWatch.monitoredNames() as NSArray)
+        // Match each feed file name with its own equality predicate, joined with OR.
+        query.predicate = NSCompoundPredicate(
+            orPredicateWithSubpredicates: FeedWatch.monitoredNames().map {
+                NSPredicate(format: "%K == %@", NSMetadataItemFSNameKey, $0)
+            })
         query.notificationBatchingInterval = FeedWatch.coalesce
         let center = NotificationCenter.default
         for name in Self.queryNotificationNames {

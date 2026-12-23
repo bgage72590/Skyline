@@ -32,6 +32,10 @@ public actor WeatherService {
         /// A point NWS answered 404 for (outside its grids: Canadian border towns, offshore) isn't asked
         /// again for a day. Before, a failure wasn't cached, so it was re-requested on every refresh.
         public static let nwsMissing: TimeInterval = 24 * 3600 // a day: a one-off NWS hiccup heals soon (CR batch 6)
+        /// How long a model Open-Meteo refused by name is left out, and how long the search for the name rests when
+        /// it found none.
+        public static let refusedModels: TimeInterval = 6 * 3600
+        public static let modelSearchPause: TimeInterval = 3600
         /// SPC updates its outlooks a handful of times a day; one file serves every US city.
         public static let spcOutlook: TimeInterval = 30 * 60
         public static let hrrrRun: TimeInterval = 10 * 60
@@ -120,6 +124,8 @@ public actor WeatherService {
     private var backoffSleep: @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
     /// One Open-Meteo forecast GET at a time, so a shared back-off ending doesn't stampede the host.
     private var openMeteoBusy = false
+    /// No search for a refused model name before this: the last one found nothing Open-Meteo would answer.
+    private var nextModelSearchAt = Date.distantPast
     /// Item 2: interactive turns (a city with nothing on screen yet, a forced Retry) go ahead of
     /// queued background refreshes; FIFO within each class. Still one GET at a time.
     private var openMeteoWaiters: [(priority: FetchPriority, key: String?, cont: CheckedContinuation<Void, Never>)] = []
@@ -576,25 +582,35 @@ public actor WeatherService {
         RainAmountAgreement.apply(hourly: &hourly)
         // NWS sky wording on top of the blend, after calibration and after rawHourly is captured.
         applyNWSSkyOverride(&hourly, current: &current, nws: nws, location: location, currentOnly: false)
+        // The hours are final now, so the days can agree with them.
+        ForecastBlender.raiseDailyChances(&daily, hourly: hourly, timeZone: tz, now: issuedNow)
         let totalsOn = winterSettings.totalsEnabled
         let gateMet = WinterTotals.gate(openMeteo: om, now: issuedNow)
         if totalsOn { winterGateMemory[key] = gateMet }
         let winterOverride = winterSettings.gateOverride
         let winterGate = totalsOn && (gateMet || winterOverride) && !testForceWinterGateClosed && !stripStaleSnow
         let winterURL = Endpoints.openMeteoWinter(coord, inCONUS: location.isInCONUS)
+        let displayOn = totalsOn && winterSettings.displayEnabled
         var winterReady: Fetched?
+        var winterGrid: WinterGridOverlay?
         if winterGate {
-            if let held = winterCReady[winterURL.absoluteString],
-               issuedNow.timeIntervalSince(held.storedAt) <= WinterConstants.staleMax {
-                winterReady = held
-            } else if let entry = await cache.entry(winterURL.absoluteString, maxAge: WinterConstants.staleMax) {
-                let age = issuedNow.timeIntervalSince(entry.storedAt)
-                winterReady = Fetched(data: entry.data, storedAt: entry.storedAt,
-                                      isFallback: age > WinterConstants.cacheTTL)
-            }
+            winterReady = await savedWinterC(winterURL, at: issuedNow)
             let fresh = winterReady.map { issuedNow.timeIntervalSince($0.storedAt) <= WinterConstants.cacheTTL } ?? false
-            if !fresh && winterCTasks[winterURL.absoluteString] == nil {
-                startWinterC(winterURL)
+            if !fresh { startWinterC(winterURL) }
+            var missing = winterReady == nil ? [winterCTasks[winterURL.absoluteString]] : []
+            if displayOn {
+                winterGrid = await savedWinterGrid(key, at: issuedNow)
+                if let gridURL = nws?.point.forecastGridData, gridURL.host == "api.weather.gov" {
+                    let refresh = startWinterGrid(gridURL, key: key, timeZone: tz)
+                    if winterGrid == nil { missing.append(refresh) }
+                }
+            }
+            // The first look after launch or a long sleep has no snow or ice in hand, and the next one can be hours
+            // away. So these get a moment to arrive; the saved forecast that a launch paints first doesn't wait.
+            if allowNetwork != false, !missing.isEmpty {
+                await Self.wait(for: missing.compactMap { $0 }, atMost: WinterConstants.firstLookWait)
+                if winterReady == nil { winterReady = await savedWinterC(winterURL, at: issuedNow) }
+                if winterGrid == nil { winterGrid = await savedWinterGrid(key, at: issuedNow) }
             }
         }
         let winterOutcomes: [String: WinterDayOutcome]
@@ -630,7 +646,8 @@ public actor WeatherService {
         // The header's "Rain" agrees with the 15-minute nowcast (dropdown review S3).
         // reconcileCurrent sees the corrected temperature (B8 knock-on).
         current.weatherCode = Nowcast.reconcileCurrent(code: current.weatherCode, minutely: minutely, now: now(),
-                                                       temperature: current.temperature)
+                                                       temperature: current.temperature,
+                                                       hours: hourly.map { ($0.time, $0.weatherCode) })
         // After nowcast, so a nowcast rain code stays and a nowcast-demoted cloudy code can follow NWS sky.
         applyNWSSkyOverride(&hourly, current: &current, nws: nws, location: location, currentOnly: true)
 
@@ -706,23 +723,13 @@ public actor WeatherService {
             }
         }
 
-        let displayOn = totalsOn && winterSettings.displayEnabled
         var winterStormForReport: WinterStormTotal?
         if displayOn && winterGate {
             let assembled = WinterDisplay.assemble(daily: daily, hourly: hourly, candidates: winterCandidates,
-                                                   nwsHourly: nws?.hourly ?? [],
-                                                   overlay: gridProvider.overlayIfFresh(key: key, now: issuedNow),
+                                                   nwsHourly: nws?.hourly ?? [], overlay: winterGrid,
                                                    timeZone: tz, factory: winterSettings.factory)
             daily = assembled.daily
             winterStormForReport = assembled.storm
-            if let gridURL = nws?.point.forecastGridData, gridURL.host == "api.weather.gov" {
-                let provider = gridProvider
-                let zone = tz
-                let cityKey = key
-                winterDisplayTask = Task.detached(priority: .utility) {
-                    _ = await provider.ensure(url: gridURL, key: cityKey, timeZone: zone)
-                }
-            }
         }
 
         var sources = om.modelsWithData.map(\.displayName)
@@ -1087,7 +1094,7 @@ public actor WeatherService {
 
         let dataA: Data
         do {
-            dataA = try await rawGet(urlA)
+            dataA = try await getForecastA(urlA)
         } catch HTTPError.dailyLimit(let h) {
             await noteDailyLimit(host: h)
             // Already have B — show single-model B; no further GET (never after a 429).
@@ -1110,7 +1117,7 @@ public actor WeatherService {
                                     maxStale: TimeInterval) async throws -> OpenMeteoPairResult {
         let dataA: Data
         do {
-            dataA = try await rawGet(urlA)
+            dataA = try await getForecastA(urlA)
         } catch HTTPError.dailyLimit(let h) {
             await noteDailyLimit(host: h)
             if let cached = await readCachedPair(keyA: keyA, keyB: keyB, maxAge: maxStale) {
@@ -1279,6 +1286,40 @@ public actor WeatherService {
 
         // B older than A by > slack → reject (unchanged).
         return nil
+    }
+
+    static let refusedModelsKey = "om-refused-models"
+
+    /// Models left out because Open-Meteo refused them by name. On disk, so a relaunch doesn't search again.
+    private func refusedModels() async -> Set<ForecastModel> {
+        guard let saved = await cache.entry(Self.refusedModelsKey, maxAge: TTL.refusedModels) else { return [] }
+        return Set(String(decoding: saved.data, as: UTF8.self).split(separator: ",").compactMap { ForecastModel(rawValue: String($0)) })
+    }
+
+    /// The multi-model half. One model name Open-Meteo no longer knows is a 400 for the whole request, which sent
+    /// every US city to the backup source. So after a 400 it's asked again with fewer models until it answers, and
+    /// the ones that had to go are left out for every city for a while. The caller holds the Open-Meteo turn, so
+    /// these go one at a time. Any other error, a quota reply above all, ends the search.
+    private func getForecastA(_ url: URL) async throws -> Data {
+        let refused = await refusedModels()
+        let models = Endpoints.models(in: url).filter { !refused.contains($0) }
+        do {
+            return try await rawGet(Endpoints.forecast(url, models: models))
+        } catch HTTPError.status(400, let refusedURL) where now() >= nextModelSearchAt {
+            for fewer in ForecastModel.smallerRequests(than: models) {
+                do {
+                    let data = try await rawGet(Endpoints.forecast(url, models: fewer))
+                    let left = refused.union(models).subtracting(fewer).map(\.rawValue).sorted().joined(separator: ",")
+                    SkylineLog.quotaRefusedModels(left)
+                    await cache.store(Data(left.utf8), for: Self.refusedModelsKey)
+                    return data
+                } catch HTTPError.status(400, _) {
+                    continue
+                }
+            }
+            nextModelSearchAt = now().addingTimeInterval(TTL.modelSearchPause)
+            throw HTTPError.status(400, refusedURL)
+        }
     }
 
     /// Direct GET with one transient retry; no cache, no Open-Meteo turn (caller holds the turn).
@@ -1590,9 +1631,9 @@ public actor WeatherService {
         for i in openMeteoWaiters.indices where openMeteoWaiters[i].key == key { openMeteoWaiters[i].priority = .interactive }
     }
 
-    /// Request C. Not awaited by the forecast. An 8 s cap lives inside this task; the report returns with the
-    /// legacy total when C has not landed yet (A1). C does not take the Open-Meteo turn and does not probe a
-    /// daily limit (A2).
+    /// Request C. An 8 s cap lives inside this task. The forecast waits for it only with no copy to show, and then
+    /// `WinterConstants.firstLookWait` at most: the report returns with the legacy total when C has not landed yet
+    /// (A1). C does not take the Open-Meteo turn and does not probe a daily limit (A2).
     private func startWinterC(_ url: URL) {
         let key = url.absoluteString
         if winterCTasks[key] != nil { return }
@@ -1617,6 +1658,56 @@ public actor WeatherService {
             return first ?? nil
         }
         if let fetched { winterCReady[key] = fetched }
+    }
+
+    /// The last request C that may still fill a total.
+    private func savedWinterC(_ url: URL, at time: Date) async -> Fetched? {
+        if let held = winterCReady[url.absoluteString], time.timeIntervalSince(held.storedAt) <= WinterConstants.staleMax {
+            return held
+        }
+        guard let entry = await cache.entry(url.absoluteString, maxAge: WinterConstants.staleMax) else { return nil }
+        return Fetched(data: entry.data, storedAt: entry.storedAt,
+                       isFallback: time.timeIntervalSince(entry.storedAt) > WinterConstants.cacheTTL)
+    }
+
+    static func winterGridKey(_ key: String) -> String { "winter-grid:" + key }
+
+    /// The last ice and precipitation types from the NWS grid. A launch starts with the copy on disk.
+    private func savedWinterGrid(_ key: String, at time: Date) async -> WinterGridOverlay? {
+        if let overlay = gridProvider.overlayIfFresh(key: key, now: time) { return overlay }
+        guard let entry = await cache.entry(Self.winterGridKey(key), maxAge: WinterConstants.overlayMaxAge),
+              let overlay = try? JSONDecoder().decode(WinterGridOverlay.self, from: entry.data),
+              time.timeIntervalSince(overlay.fetchedAt) <= WinterConstants.overlayMaxAge else { return nil }
+        return overlay
+    }
+
+    /// Refreshes the NWS grid (at most hourly) and saves what the display needs from it.
+    private func startWinterGrid(_ url: URL, key: String, timeZone: TimeZone) -> Task<Void, Never> {
+        let provider = gridProvider, cache = cache, now = now
+        let before = provider.overlayIfFresh(key: key, now: now())
+        let task = Task.detached(priority: .utility) {
+            _ = await provider.ensure(url: url, key: key, timeZone: timeZone)
+            guard let overlay = provider.overlayIfFresh(key: key, now: now()), overlay != before,
+                  let data = try? JSONEncoder().encode(overlay) else { return }
+            await cache.store(data, for: Self.winterGridKey(key))
+        }
+        winterDisplayTask = task
+        return task
+    }
+
+    /// Waits for background work, but not past `seconds`. What isn't done by then goes on by itself.
+    private static func wait(for tasks: [Task<Void, Never>], atMost seconds: TimeInterval) async {
+        let (done, signal) = AsyncStream<Void>.makeStream()
+        Task {
+            for task in tasks { await task.value }
+            signal.finish()
+        }
+        let timer = Task {
+            try? await Task.sleep(for: .seconds(seconds))
+            signal.finish()
+        }
+        for await _ in done {}
+        timer.cancel()
     }
 
     /// Tests that need C or the collector to finish. The hung-C test must not call this.

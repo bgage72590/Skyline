@@ -849,9 +849,9 @@ final class RadarDrawState: @unchecked Sendable {
     func set(_ new: [TileKey: RadarTile], zoom: Int, token: AnyHashable, prebuilt: [TileKey: CGImage]? = nil,
              expandMissing: Bool = true, nearest: Bool? = nil) -> [TileKey: RadarTile] {
         lock.lock()
-        let keepSweep = new.isEmpty && sweepImage != nil
+        let keepSweep = RadarPolicy.keepsScan(tiles: new.count, scanShown: sweepImage != nil, sameFrame: token == frameToken)
         lock.unlock()
-        // A failed refresh has no tiles. Leave the sweep that is already on screen.
+        // A late pass over this frame's tiles, which were dropped when its sweep arrived.
         if keepSweep { return [:] }
         if token != frameToken { expanded = prebuilt ?? [:]; frameToken = token }
         else if let prebuilt { expanded.merge(prebuilt) { old, _ in old } }
@@ -1454,6 +1454,11 @@ final class RadarLayerView: NSView {
         guard let painted = paint.picture else {
             if active === g, shownFrame == i {
                 SkylineLog.radarLevel2("radar level2 site=\(site) index=\(i) source=\(source == .mrms ? "mrms" : "level2") draw=failed")
+                // This frame has nothing to put up. An older picture of it can stay; another frame's can't.
+                if states[0].token != Self.token(g, i) {
+                    states[0].clear()
+                    renderers[0]?.setNeedsDisplay()
+                }
             }
             return
         }
@@ -1942,10 +1947,20 @@ final class RadarLayerView: NSView {
         return removed > 0
     }
 
+    /// Whether a refreshed set can take over the screen: its frame has loaded, and it is a picture. A dry one
+    /// counts, so the old rain goes when the rain does.
+    private func canTakeOver(_ p: Generation) -> Bool {
+        let i = shownIndex(p)
+        guard p.frames.indices.contains(i), p.isComplete(i, desired: desired) else { return false }
+        let frame = p.frames[i]
+        let knownEmpty = !desired.isEmpty && desired.allSatisfy { key in
+            frame.url(z: key.z, x: key.x, y: key.y).map { RadarImageCache.shared.isKnownEmpty($0) } ?? false
+        }
+        return RadarPolicy.hasDrawable(tiles: p.tiles[i].count, grid: p.hasGrid(i), knownEmpty: knownEmpty)
+    }
+
     private func promotePendingIfReady() {
-        guard let p = pending, p.isComplete(shownIndex(p), desired: desired) else { return }
-        let shown = shownIndex(p)
-        guard RadarPolicy.hasDrawable(tiles: p.tiles[shown].count, grid: p.hasGrid(shown)) else { return }
+        guard let p = pending, canTakeOver(p) else { return }
         // Swap: the old set is released here, then the new one fills the rest of its loop.
         // A1b: a new scan or newest-frame upgrade bypasses `RadarPlayback.crossfade`. While the
         // loop is playing the swap is a hard cut; when it is not, one fade then the hand-back.
@@ -2011,7 +2026,8 @@ final class RadarLayerView: NSView {
                 resolved += desired.reduce(0) { $0 + ((g.tiles[i][$1] != nil || g.missing[i].contains($1)) ? 1 : 0) }
             }
         }
-        return Double(resolved) / Double(needed.count * desired.count)
+        return RadarPolicy.reportedProgress(Double(resolved) / Double(needed.count * desired.count),
+                                            oldPictureUp: g === pending && !canTakeOver(g))
     }
 
     // MARK: Measurement (pan test, memory log)

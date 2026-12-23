@@ -22,6 +22,9 @@ struct WetSpell: Equatable, Sendable {
     /// False when the forecast leaves out how much, as the National Weather Service's hourly one does. The zeros above
     /// then mean "not said", never "hardly any".
     var isSized = true
+    /// Some of it falls as snow. An hour of freezing drizzle makes a whole snowstorm `.ice`, because one icy hour is what
+    /// matters on the roads, and it's still a snowstorm.
+    var hasSnow = false
 
     var isFrozen: Bool { kind == .snow || kind == .mix || kind == .ice }
     /// A person would call it off, or at least pack for it.
@@ -35,7 +38,7 @@ struct WetSpell: Equatable, Sendable {
         case .storms: "thunderstorms"
         case .snow: "snow"
         case .mix: "a mix of rain and snow"
-        case .ice: "freezing rain or sleet"
+        case .ice: hasSnow ? "snow mixed with freezing rain or sleet" : "freezing rain or sleet"
         }
     }
 
@@ -131,9 +134,11 @@ struct ForecastVoice: Sendable {
 
     func start(ofDay offset: Int) -> Date { calendar.date(byAdding: .day, value: offset, to: today) ?? today }
 
-    func time(day offset: Int, hour: Int) -> Date {
-        calendar.date(byAdding: .hour, value: hour, to: start(ofDay: offset)) ?? today
-    }
+    /// The midnight a day ends at. A day the clocks change has 23 hours, or 25.
+    func end(of day: DailyForecast) -> Date { start(ofDay: offset(day.date) + 1) }
+
+    /// An hour on the clock. 30 is 6 AM the next day.
+    func time(day offset: Int, hour: Int) -> Date { ForecastGrounding.time(hour, on: start(ofDay: offset), calendar) ?? today }
 
     /// "today", "tomorrow", "Thursday". A week or more out also gets the date.
     func day(_ date: Date) -> String {
@@ -247,8 +252,8 @@ struct ForecastVoice: Sendable {
             // A column is named for the hour that ends at it, so the last one to pass stands for now.
             if hour.time <= now, hour.time > now.addingTimeInterval(-3600) {
                 hour.temperature = current.temperature; hour.apparentTemperature = current.apparentTemperature
-                hour.humidity = current.humidity; hour.dewPoint = current.dewPoint ?? hour.dewPoint
-                hour.windSpeed = current.windSpeed; hour.windGust = current.windGust ?? hour.windGust; hour.windDirection = current.windDirection ?? hour.windDirection
+                hour.humidity = current.humidity ?? hour.humidity; hour.dewPoint = current.dewPoint ?? hour.dewPoint
+                hour.windSpeed = current.windSpeed ?? hour.windSpeed; hour.windGust = current.windGust ?? hour.windGust; hour.windDirection = current.windDirection ?? hour.windDirection
                 hour.visibility = current.visibility ?? hour.visibility; hour.uvIndex = current.uvIndex ?? hour.uvIndex
                 hour.weatherCode = current.weatherCode; hour.isDay = current.isDay
                 hour.precipitationProbability = isWetNow ? 100 : nil
@@ -303,6 +308,8 @@ struct ForecastVoice: Sendable {
     }
 
     private static let heavyCodes: Set<Int> = [65, 67, 75, 82, 86]
+    /// Freezing drizzle and freezing rain. Sleet comes with the same codes.
+    private static let icyCodes: Set<Int> = [56, 57, 66, 67]
     static func isHeavy(_ hour: HourlyForecast) -> Bool {
         heavyCodes.contains(hour.weatherCode) || (hour.precipitation ?? 0) >= 4 || (hour.snowfall ?? 0) >= 2.5
     }
@@ -323,9 +330,9 @@ struct ForecastVoice: Sendable {
         guard let first = wet.first, let last = wet.last else { return nil }
         let codes = Set(wet.map(\.weatherCode))
         let sky = Set(wet.map(\.condition.category))
-        let ice = !codes.isDisjoint(with: [56, 57, 66, 67])
+        let ice = !codes.isDisjoint(with: icyCodes)
         let snow = sky.contains(.snow) || wet.contains { ($0.snowfall ?? 0) >= 0.1 }
-        let rain = sky.contains(.rain) || sky.contains(.drizzle) || sky.contains(.thunderstorm)
+        let rain = sky.contains(.rain) || sky.contains(.drizzle) || sky.contains(.thunderstorm) || wet.contains(where: \.condition.isSleet)
         let kind: WetSpell.Kind
         if ice { kind = .ice } else if snow { kind = rain ? .mix : .snow } else if sky.contains(.thunderstorm) { kind = .storms }
         else if !codes.isDisjoint(with: [61, 63, 65]) { kind = .rain }
@@ -336,7 +343,7 @@ struct ForecastVoice: Sendable {
                         chance: Int((wet.compactMap(\.precipitationProbability).max() ?? 0).rounded()),
                         rainMM: wet.compactMap(\.precipitation).reduce(0, +), snowCM: wet.compactMap(\.snowfall).reduce(0, +),
                         heavyStart: heavy.first?.time, heavyEnd: heavy.last?.time,
-                        isSized: wet.allSatisfy { kind == .snow ? $0.snowfall != nil : $0.precipitation != nil })
+                        isSized: wet.allSatisfy { kind == .snow || $0.condition.category == .snow ? $0.snowfall != nil : $0.precipitation != nil }, hasSnow: snow)
     }
 
     /// The day card can show a higher chance than any one hour (60% over hours of 40%), or a slightly different
@@ -353,7 +360,7 @@ struct ForecastVoice: Sendable {
                 spell.chance = max(spell.chance, Int((day.precipitationProbability ?? 0).rounded()))
                 if from <= day.date, end > spell.end, spell.start >= day.date, spell.end < next {
                     if let rain = day.precipitationSum, rain > 0 { spell.rainMM = rain; spell.isSized = spell.isSized || spell.kind != .snow }
-                    if let snow = day.snowfallSum, snow > 0, spell.isFrozen { spell.snowCM = snow; spell.isSized = true }
+                    if let snow = day.snowfallSum, snow > 0, spell.isFrozen { spell.snowCM = snow; spell.isSized = true; spell.hasSnow = spell.hasSnow || day.hasSnow }
                 }
             }
             return spell
@@ -392,7 +399,7 @@ struct ForecastVoice: Sendable {
         case .storms: "It's storming"
         case .drizzle: "It's drizzling"
         case .mix: "Rain and snow are falling"
-        case .ice: "It's icy rain"
+        case .ice: report.current.condition.category == .snow ? "It's snowing" : "It's icy rain"
         case .rain, .showers: "It's raining"
         }
     }
@@ -412,7 +419,9 @@ struct ForecastVoice: Sendable {
 
     /// "from 4 PM tomorrow to 2 PM Thursday", "around 3 PM today", "until 2 PM today", "Monday".
     func when(_ spell: WetSpell) -> String {
-        if spell.end.timeIntervalSince(spell.start) >= 22.5 * 3600, offset(spell.start) == offset(spell.end) {
+        // From the day's first hour to its last, however many hours the day has.
+        let first = offset(spell.start)
+        if offset(spell.end) == first, spell.start.timeIntervalSince(start(ofDay: first)) < 3600, start(ofDay: first + 1).timeIntervalSince(spell.end) <= 3600 {
             return "all day \(day(spell.start))"
         }
         if spell.isWholeDay { return day(spell.start) }
@@ -461,12 +470,12 @@ struct ForecastVoice: Sendable {
         return Wind(steady: steady, gust: max(steady, peak?.windGust ?? days.compactMap(\.windGustMax).max() ?? steady), gustAt: peak?.time)
     }
 
-    /// The stretches when gusts top `kmh`. A lull of an hour or two doesn't end one.
-    func windySpells(_ from: Date, _ end: Date, over kmh: Double) -> [(from: Date, to: Date, gust: Double)] {
+    /// The stretches when gusts top `kmh`, or the steady wind does. A lull of an hour or two doesn't end one.
+    func windySpells(_ from: Date, _ end: Date, over kmh: Double, isSteady: Bool = false) -> [(from: Date, to: Date, gust: Double)] {
         var found: [(from: Date, to: Date, gust: Double)] = []
         for hour in hours(from, end) {
             let gust = max(hour.windGust ?? 0, hour.windSpeed ?? 0)
-            guard gust >= kmh else { continue }
+            guard isSteady ? (hour.windSpeed ?? 0) >= kmh : gust >= kmh else { continue }
             if let last = found.last, hour.time.timeIntervalSince(last.to) <= 3 * 3600 { found[found.count - 1] = (last.from, hour.time, max(last.gust, gust)) } else { found.append((hour.time, hour.time, gust)) }
         }
         return found
@@ -557,21 +566,23 @@ struct ForecastVoice: Sendable {
     private func daySpell(_ day: DailyForecast) -> WetSpell? {
         let chance = Int((day.precipitationProbability ?? 0).rounded())
         guard day.condition.isPrecipitation || chance >= Self.possible else { return nil }
-        let end = calendar.date(byAdding: .hour, value: 23, to: day.date) ?? day.date
+        let hasSnow = day.hasSnow || day.condition.category == .snow || day.winter.map { $0.kind == .snow || $0.kind == .rainSnow || $0.includesSnow } ?? false
         let kind: WetSpell.Kind = switch day.winter?.kind {
         case .freezingRain?, .sleet?: .ice
         case .rainSnow?: .mix
         case .snow?: .snow
-        default:
+        case nil:
             switch day.condition.category {
-            case .snow: .snow
+            case _ where Self.icyCodes.contains(day.weatherCode): .ice
+            case .snow: day.condition.isSleet ? .mix : .snow
+            case _ where hasSnow: .mix
             case .thunderstorm: .storms
             case .drizzle: .drizzle
             default: .rain
             }
         }
-        return WetSpell(kind: kind, start: day.date, end: end, chance: chance, rainMM: day.precipitationSum ?? 0,
+        return WetSpell(kind: kind, start: day.date, end: end(of: day).addingTimeInterval(-3600), chance: chance, rainMM: day.precipitationSum ?? 0,
                         snowCM: day.snowfallSum ?? 0, heavyStart: nil, heavyEnd: nil, isWholeDay: true,
-                        isSized: kind == .snow ? day.snowfallSum != nil : day.precipitationSum != nil)
+                        isSized: hasSnow ? day.snowfallSum != nil : day.precipitationSum != nil, hasSnow: hasSnow)
     }
 }

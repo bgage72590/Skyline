@@ -176,6 +176,11 @@ struct MenuBarContentView: View {
             } else {
                 Text("Open Skyline to add a location.").frame(maxWidth: .infinity, minHeight: 80)
             }
+            if updates.failure != nil {
+                Label("Skyline couldn’t install its last update. Settings says why.", systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Rectangle().fill(.white.opacity(0.25)).frame(height: 0.5)
             // Build 35 footer (UI/UX spec "Footer layout fix"): seven controls no longer fit 316 pt, so the
             // daily ones stay visible as 28 pt icons and the rare ones move into a "…" menu.
@@ -206,7 +211,7 @@ struct MenuBarContentView: View {
                         // SettingsLink is inert in the ⌃⌥W HotkeyPanel, so Settings opens the AppKit way (QA #3).
                         // Each item also closes the ⌃⌥W hotkey panel (QA build-41 F1).
                         Button("Settings…") { GlobalHotkey.closePanel(); AppExit.openSettings() }
-                        Button(updates.downloadingTitle ?? "Check for Updates…") {
+                        Button(updates.busyTitle ?? "Check for Updates…") {
                             GlobalHotkey.closePanel()
                             UpdateAlerts.check()
                         }
@@ -295,7 +300,7 @@ struct MenuBarContentView: View {
         let text = MenuSummary.rainTiming(report, now: now, hourLabel: { Fmt.hour($0, report.timeZone) })
         return VStack(alignment: .leading, spacing: 6) {
             if let text {
-                Label(text, systemImage: soon || report.current.condition.isPrecipitation ? "cloud.rain.fill" : "umbrella")
+                Label(text, systemImage: MenuSummary.rainSymbol(report, now: now))
                     .font(.callout.weight(.medium))
                     .symbolRenderingMode(.multicolor)
                     .fixedSize(horizontal: false, vertical: true)
@@ -396,8 +401,10 @@ struct MenuBarContentView: View {
                       // The gust is the highest in the next 24 h, and says so (it read as the current gust).
                       c.windDirection.map { "from \(Compass.abbreviation($0))" + (gust.map { " · " + MenuSummary.gustCaption(store.units.speedString($0.value)) } ?? "") }
                         ?? (gust.map { MenuSummary.gustCaption(store.units.speedString($0.value)) } ?? "")))
-        tiles.append(("humidity.fill", "Humidity", "\(Int(c.humidity.rounded()))%",
-                      MenuSummary.comfort(dewPointC: c.dewPoint).map { "\($0) · dew \(store.units.temperatureString(c.dewPoint))" } ?? ""))
+        if let humidity = c.humidity {
+            tiles.append(("humidity.fill", "Humidity", "\(Int(humidity.rounded()))%",
+                          MenuSummary.comfort(dewPointC: c.dewPoint).map { "\($0) · dew \(store.units.temperatureString(c.dewPoint))" } ?? ""))
+        }
         if let uv = c.uvIndex {
             let peak = report.today?.uvIndexMax.map { " · max \(Int($0.rounded()))" } ?? ""
             tiles.append(("sun.max.fill", "UV", "\(Int(uv.rounded()))", UVScale.category(uv) + peak))
@@ -410,11 +417,11 @@ struct MenuBarContentView: View {
                           Fmt.time(sun.time, tz), { var cal = Calendar(identifier: .gregorian); cal.timeZone = tz
                             return cal.isDate(sun.time, inSameDayAs: now) ? "today" : "tomorrow" }()))
         }
-        if tiles.count < 6, let p = c.pressure {
+        if tiles.count < 6, let p = report.pressure(at: now) {
             tiles.append(("gauge.with.dots.needle.50percent", "Pressure", store.units.pressureString(p), ""))
         }
-        if tiles.count < 6, let rainToday = report.today?.precipitationProbability {
-            tiles.append(("drop.fill", "Rain today", "\(Int(rainToday.rounded()))%", ""))
+        if tiles.count < 6, let today = report.today, let chance = today.precipitationProbability {
+            tiles.append(("drop.fill", MenuSummary.chanceTitle(today), "\(Int(chance.rounded()))%", ""))
         }
         let columns = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
         return LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
@@ -509,7 +516,7 @@ struct MenuBarContentView: View {
             parts.append(store.units.temperatureString(day.high, withUnit: true))
             return parts.joined(separator: ", ")
         }
-        let days = Array(report.daily.prefix(5))
+        let days = Array(report.upcomingDays().prefix(5))
         let low = days.map(\.low).min() ?? 0
         let high = days.map(\.high).max() ?? 1
         let now = Date()

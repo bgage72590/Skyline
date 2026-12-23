@@ -19,7 +19,7 @@ extension ForecastReplies {
             if gap >= 2 {
                 return say(nil, "Humidity\(now.isDay ? " and sun" : ""). Sweat dries more slowly in damp air, so \(both)", now.dewPoint.map { "The dew point is \(v.temp($0))\(MenuSummary.comfort(dewPointC: $0).map { ", which feels \($0.lowercased())" } ?? "")" })
             }
-            if gap <= -2 { return say(nil, "Mostly wind. It carries heat away from your skin, so \(both)", "The wind is \(v.speed(now.windSpeed))\(now.windGust.map { $0 > now.windSpeed + 5 ? ", with gusts to \(v.speed($0))" : "" } ?? "")") }
+            if gap <= -2 { return say(nil, "Mostly wind. It carries heat away from your skin, so \(both)", now.windSpeed.map { wind in "The wind is \(v.speed(wind))\(now.windGust.map { $0 > wind + 5 ? ", with gusts to \(v.speed($0))" : "" } ?? "")" }) }
             return say(nil, "It feels about the same as the thermometer says right now, \(v.temp(now.temperature))")
         }
         if q.has(#"\b(phone|iphone|apple|google|siri|alexa|tv|news|weather (channel|app)|accuweather|(other|another|different) (app|forecast|site|website)s?)\b"#), q.has(#"\b(differen\w*|disagree\w*|differ|match\w*|same|else|wrong|right)\b"#), q.has(#"\b(you|your|yours|skyline|this app|here)\b"#),

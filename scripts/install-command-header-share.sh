@@ -38,5 +38,6 @@ zipinfo -1 "$ZIPFILE" >/dev/null 2>&1 || { echo "Skyline.zip didn't download fro
 SKYLINE_INSTALL_DEST="$(choose_share_install_dest /Applications "$HOME")"
 export SKYLINE_INSTALL_DEST
 echo "  Installing to $SKYLINE_INSTALL_DEST"
-set -- "$ZIPFILE"
+# "Install Skyline.command" --allow-downgrade puts an older build back without asking.
+set -- "$@" "$ZIPFILE"
 # ---- verified install (scripts/install-verified.sh) ----

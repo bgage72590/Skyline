@@ -295,9 +295,9 @@ struct AutomaticUpdateRow: View {
     var body: some View {
         Toggle("Install updates automatically", isOn: $automatic)
             .onChange(of: automatic) { _, on in AutoUpdater.setEnabled(on) }
-        Text(AutoUpdater.statusLine)
-            .font(.caption).foregroundStyle(.secondary)
-        Button(updates.downloadingTitle ?? "Update Skyline…") { UpdateAlerts.check() }
+        Text(updates.failure ?? AutoUpdater.statusLine)
+            .font(.caption).foregroundStyle(updates.failure == nil ? Color.secondary : Color.orange)
+        Button(updates.busyTitle ?? "Update Skyline…") { UpdateAlerts.check() }
             .disabled(updates.isPending)
     }
 }

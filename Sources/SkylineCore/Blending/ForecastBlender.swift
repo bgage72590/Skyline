@@ -142,6 +142,67 @@ public enum ForecastBlender {
         return total > 0 ? sum / total : nil
     }
 
+    // MARK: Numbers that can't be right
+
+    /// Where a variable's values can lie. `range` is what's physically possible, with some room past the records
+    /// (−89 to 57 °C, 305 mm in an hour, a 408 km/h gust, 870 to 1085 hPa); a hair below zero is a model's rounding.
+    /// `reach` is how far from the middle source another can be and still be a forecast: far past the widest gaps in
+    /// real replies (5 °C, 14 °C of dew point, 6 mm in an hour, 39 km/h of gusts), so one model's storm stays in and
+    /// its weight decides how much it counts. Nil where sources may disagree completely, as on a rain chance.
+    struct Limits: Sendable {
+        var range: ClosedRange<Double>
+        var reach: Double?
+    }
+
+    static func limits(_ variable: String) -> Limits? {
+        switch variable {
+        case "temperature_2m", "temperature_2m_max", "temperature_2m_min": Limits(range: -95...60, reach: 25)
+        case "apparent_temperature": Limits(range: -120...90, reach: 30)
+        case "dew_point_2m": Limits(range: -110...40, reach: 30)
+        case "precipitation": Limits(range: -1...400, reach: 100)
+        case "precipitation_sum": Limits(range: -1...1900, reach: 300)
+        case "snowfall": Limits(range: -1...50, reach: 20)
+        case "snowfall_sum": Limits(range: -1...300, reach: 75)
+        case "wind_speed_10m", "wind_speed_10m_max": Limits(range: 0...350, reach: 100)
+        case "wind_gusts_10m", "wind_gusts_10m_max": Limits(range: 0...450, reach: 120)
+        case "pressure_msl": Limits(range: 850...1100, reach: 60)
+        case "precipitation_probability", "precipitation_probability_max", "relative_humidity_2m", "cloud_cover": Limits(range: 0...100)
+        case "wind_direction_10m", "wind_direction_10m_dominant": Limits(range: 0...360)
+        case "visibility": Limits(range: 0...400_000)
+        case "uv_index", "uv_index_max": Limits(range: 0...45)
+        case "weather_code": Limits(range: 0...99)
+        default: nil
+        }
+    }
+
+    /// `value`, or nil when it's physically impossible: a broken number counts as a missing one.
+    static func possible(_ value: Double?, _ variable: String) -> Double? {
+        guard let value, let range = limits(variable)?.range else { return value }
+        return range.contains(value) ? value : nil
+    }
+
+    /// One hour's or day's values without the ones that can't be right, so one model's 50 °C on a 10 °C day can't
+    /// move the average. Out go impossible values, and any out of `reach` of the middle source when at least three
+    /// sources have a number of their own and most of them agree: with fewer, or a split, nobody can say which is
+    /// wrong. A copy isn't a number of its own: the NOAA models repeat each other in the US, and best_match
+    /// repeats the model it picked anywhere.
+    static func believable(_ variable: String, _ models: [(model: ForecastModel, value: Double?)],
+                           nws: Double? = nil) -> (models: [ForecastModel: Double], nws: Double?) {
+        let values = Dictionary(uniqueKeysWithValues: models.compactMap { row in possible(row.value, variable).map { (row.model, $0) } })
+        let nws = possible(nws, variable)
+        guard let reach = limits(variable)?.reach else { return (values, nws) }
+        var own = Array(Set(values.filter { noaaFamily.contains($0.key) && $0.key != .bestMatch }.values))
+        own += values.filter { !noaaFamily.contains($0.key) }.values
+        if let nws { own.append(nws) }
+        if let best = values[.bestMatch], !own.contains(best) { own.append(best) }
+        guard own.count >= 3 else { return (values, nws) }
+        own.sort()
+        let middle = (own[(own.count - 1) / 2] + own[own.count / 2]) / 2
+        func isNear(_ value: Double) -> Bool { abs(value - middle) <= reach }
+        guard own.filter(isNear).count * 2 > own.count else { return (values, nws) }
+        return (values.filter { isNear($0.value) }, nws.flatMap { isNear($0) ? $0 : nil })
+    }
+
     /// Direction of Σ weight·speed·(sin θ, cos θ), θ clockwise from north.
     /// Same samples and weights as the wind-speed blend (`dedupedFamily`, then NWS).
     /// Under 0.5 km/h, or fewer than two directional samples, returns `fallback` (best_match).
@@ -232,7 +293,7 @@ public enum ForecastBlender {
         // wind, humidity) pair with the period starting at T as before.
         let nwsByEndHour = Dictionary(nwsHourly.map { (hourKey($0.endTime), $0) }, uniquingKeysWith: { a, _ in a })
 
-        func col(_ v: String, _ m: ForecastModel) -> [Double?] { om.hourlyColumn(v, model: m) ?? [] }
+        func col(_ v: String, _ m: ForecastModel) -> [Double?] { (om.hourlyColumn(v, model: m) ?? []).map { possible($0, v) } }
         func at(_ c: [Double?], _ i: Int) -> Double? { i < c.count ? c[i] : nil }
         func modelValue(_ c: [Double?], _ i: Int, _ m: ForecastModel, _ variable: String) -> Double? {
             ignores(m, variable) ? nil : at(c, i)
@@ -263,11 +324,16 @@ public enum ForecastBlender {
                 weight(source, variable: variable, leadHours: lead, coordinate: coordinate)
                     * learned.multiplier(variable: variable, VerificationSource(source), leadHours: lead)
             }
+            func isCopy(_ variable: String) -> Bool { (bestMatchCopy[variable] ?? false) && (bestMatchCopy["temperature_2m"] ?? false) }
+            /// Every source's value for this hour, a missing one in place of a number that can't be right.
+            func inputs(_ variable: String, nwsValue: Double?) -> (models: [(model: ForecastModel, value: Double?, weight: Double)], nws: Double?) {
+                let kept = believable(variable, models.map { ($0, modelValue(columns[$0]?[variable] ?? [], i, $0, variable)) }, nws: nwsValue)
+                return (models.map { ($0, kept.models[$0], w(.model($0), variable)) }, kept.nws)
+            }
             func samples(_ variable: String, nwsValue: Double? = nil) -> [(value: Double?, weight: Double)] {
-                var s = dedupedFamily(models.map { m in
-                    (model: m, value: modelValue(columns[m]?[variable] ?? [], i, m, variable), weight: w(.model(m), variable))
-                }, bestMatchIsCopy: (bestMatchCopy[variable] ?? false) && (bestMatchCopy["temperature_2m"] ?? false))
-                if let nwsValue { s.append((nwsValue, w(.nws, variable))) }
+                let input = inputs(variable, nwsValue: nwsValue)
+                var s = dedupedFamily(input.models, bestMatchIsCopy: isCopy(variable))
+                if let nws = input.nws { s.append((nws, w(.nws, variable))) }
                 return s
             }
 
@@ -312,16 +378,13 @@ public enum ForecastBlender {
             // NWS, when the hour has one, is the second sample.
             func blendedWindDirection() -> Double? {
                 let variable = "wind_speed_10m"
-                let copy = (bestMatchCopy[variable] ?? false) && (bestMatchCopy["temperature_2m"] ?? false)
-                let speeds = models.map { m in
-                    (model: m, value: modelValue(columns[m]?[variable] ?? [], i, m, variable), weight: w(.model(m), variable))
-                }
+                let input = inputs(variable, nwsValue: nws?.windSpeedKmh)
                 let bestMatchDirection = at(columns[.bestMatch]?["wind_direction_10m"] ?? [], i)
                 var directions: [ForecastModel: Double?] = [:]
                 directions[.bestMatch] = bestMatchDirection
                 return Self.vectorWindDirection(
-                    speeds: speeds, directions: directions, bestMatchIsCopy: copy,
-                    nwsSpeed: nws?.windSpeedKmh, nwsDirection: nws?.windDirection,
+                    speeds: input.models, directions: directions, bestMatchIsCopy: isCopy(variable),
+                    nwsSpeed: input.nws, nwsDirection: nws?.windDirection,
                     nwsWeight: w(.nws, variable), fallback: bestMatchDirection)
             }
 
@@ -501,7 +564,7 @@ public enum ForecastBlender {
         }
         let coordinate = Coordinate(latitude: om.latitude, longitude: om.longitude)
 
-        func col(_ v: String, _ m: ForecastModel) -> [Double?] { om.dailyColumn(v, model: m) ?? [] }
+        func col(_ v: String, _ m: ForecastModel) -> [Double?] { (om.dailyColumn(v, model: m) ?? []).map { possible($0, v) } }
         func at(_ c: [Double?], _ i: Int) -> Double? { i < c.count ? c[i] : nil }
         func modelValue(_ v: String, _ m: ForecastModel, _ i: Int) -> Double? { ignores(m, v) ? nil : at(col(v, m), i) }
         // Model rain chance for D from the hourly data for 6 AM → midnight: Open-Meteo's daily maximum
@@ -512,7 +575,7 @@ public enum ForecastBlender {
             guard let first = hourTimes.firstIndex(where: { $0 > start }) else { return nil }
             var best: Double?
             for k in first..<min(hourTimes.count, column.count) where hourTimes[k] <= end {
-                if let v = column[k] { best = max(best ?? v, v) }
+                if let v = possible(column[k], "precipitation_probability") { best = max(best ?? v, v) }
             }
             return best
         }
@@ -580,14 +643,16 @@ public enum ForecastBlender {
             let nwsW = weight(.nws, leadHours: Double(i) * 24) * learned.multiplier(.temperature, .nws, leadHours: learnedLead(i))
             let nwsRainW = weight(.nws, leadHours: Double(i) * 24) * learned.multiplier(.rain, .nws, leadHours: learnedLead(i))
 
-            func modelSamples(_ v: String, _ kind: BlendWeights.Kind = .temperature) -> [(value: Double?, weight: Double)] {
-                dedupedFamily(models.map { (model: $0, value: modelValue(v, $0, i), weight: dailyWeight($0, i, kind)) },
-                              bestMatchIsCopy: bmCopy(v))
+            func samples(_ v: String, _ from: [ForecastModel], _ values: [ForecastModel: Double],
+                         _ kind: BlendWeights.Kind) -> [(value: Double?, weight: Double)] {
+                dedupedFamily(from.map { (model: $0, value: values[$0], weight: dailyWeight($0, i, kind)) }, bestMatchIsCopy: bmCopy(v))
             }
-            var highs = modelSamples("temperature_2m_max")
-            if let h = highP?.temperatureC { highs.append((h, nwsW)) }
-            var lows = modelSamples("temperature_2m_min")
-            if let l = lowP?.temperatureC { lows.append((l, nwsW)) }
+            let highOf = believable("temperature_2m_max", models.map { ($0, modelValue("temperature_2m_max", $0, i)) }, nws: highP?.temperatureC)
+            let lowOf = believable("temperature_2m_min", models.map { ($0, modelValue("temperature_2m_min", $0, i)) }, nws: lowP?.temperatureC)
+            var highs = samples("temperature_2m_max", models, highOf.models, .temperature)
+            if let h = highOf.nws { highs.append((h, nwsW)) }
+            var lows = samples("temperature_2m_min", models, lowOf.models, .temperature)
+            if let l = lowOf.nws { lows.append((l, nwsW)) }
             var pops = dedupedFamily(models.map { m in
                 (model: m, value: daytimePoP(m, day) ?? modelValue("precipitation_probability_max", m, i),
                  weight: dailyWeight(m, i, .rain))
@@ -598,13 +663,12 @@ public enum ForecastBlender {
             if let nwsPop { pops.append((nwsPop, nwsRainW)) }
             // HRRR's daily sum covers only part of the day (its run ends at ~48 h). RRFS overpredicts
             // heavy rain, and an 84 h run can end mid-day, so neither sum is used.
-            let dailySumModels = models.filter { $0 != .hrrr && $0 != .rrfs }
-            let sums = dedupedFamily(dailySumModels
-                .map { (model: $0, value: at(col("precipitation_sum", $0), i), weight: dailyWeight($0, i, .rain)) },
-                bestMatchIsCopy: bmCopy("precipitation_sum"))
-            let snowSums = dedupedFamily(dailySumModels
-                .map { (model: $0, value: at(col("snowfall_sum", $0), i), weight: dailyWeight($0, i, .rain)) },
-                bestMatchIsCopy: bmCopy("snowfall_sum"))
+            func daySamples(_ v: String, _ kind: BlendWeights.Kind, without left: Set<ForecastModel>) -> [(value: Double?, weight: Double)] {
+                let from = models.filter { !left.contains($0) }
+                return samples(v, from, believable(v, from.map { ($0, modelValue(v, $0, i)) }).models, kind)
+            }
+            let sums = daySamples("precipitation_sum", .rain, without: [.hrrr, .rrfs])
+            let snowSums = daySamples("snowfall_sum", .rain, without: [.hrrr, .rrfs])
 
             guard var high = weightedMean(highs), var low = weightedMean(lows) else { continue }
             if low > high { swap(&low, &high) }
@@ -664,7 +728,7 @@ public enum ForecastBlender {
                 // A best_match that is GFS/HRRR carries no weight of its own (it's listed with the model it is).
                 let copy = m == .bestMatch && bmIsCopy
                 let w = copy ? 0 : dailyWeight(m, i)
-                let h = at(col("temperature_2m_max", m), i), l = at(col("temperature_2m_min", m), i)
+                let h = highOf.models[m], l = lowOf.models[m]
                 guard w > 0 || copy, h != nil || l != nil else { continue }
                 let inFamily = noaaFamily.contains(m) && (m != .bestMatch || bmIsCopy)
                 if inFamily,
@@ -680,8 +744,8 @@ public enum ForecastBlender {
                 family.append(inFamily)
             }
             if highP != nil || lowP != nil {
-                readings.append(SourceReading(name: "National Weather Service", high: highP?.temperatureC,
-                                              low: lowP?.temperatureC, weight: nwsW))
+                readings.append(SourceReading(name: "National Weather Service", high: highOf.nws,
+                                              low: lowOf.nws, weight: nwsW))
                 family.append(false)
             }
             readings = SourceReading.withShares(readings, family: family)
@@ -695,12 +759,8 @@ public enum ForecastBlender {
                 uvIndexMax: firstValue("uv_index_max", i),
                 // Same NOAA de-dup as highs, and HRRR left out: its daily wind only covers part of the day
                 // (the same reason `precipitation_sum` skips it). NWS wind is not a daily input.
-                windSpeedMax: weightedMean(dedupedFamily(models.filter { $0 != .hrrr }.map {
-                    (model: $0, value: at(col("wind_speed_10m_max", $0), i), weight: dailyWeight($0, i, .wind))
-                }, bestMatchIsCopy: bmCopy("wind_speed_10m_max"))),
-                windGustMax: weightedMean(dedupedFamily(models.filter { $0 != .hrrr }.map {
-                    (model: $0, value: at(col("wind_gusts_10m_max", $0), i), weight: dailyWeight($0, i, .wind))
-                }, bestMatchIsCopy: bmCopy("wind_gusts_10m_max"))),
+                windSpeedMax: weightedMean(daySamples("wind_speed_10m_max", .wind, without: [.hrrr])),
+                windGustMax: weightedMean(daySamples("wind_gusts_10m_max", .wind, without: [.hrrr])),
                 windDirectionDominant: firstValue("wind_direction_10m_dominant", i),
                 summary: (highP ?? lowP).map { $0.detailedForecast.isEmpty ? $0.shortForecast : $0.detailedForecast },
                 highSpread: highValues.count > 1 ? highValues.max()! - highValues.min()! : nil)
@@ -709,6 +769,26 @@ public enum ForecastBlender {
             result.append(forecast)
         }
         return result
+    }
+
+    /// Raises a day's rain chance to its wettest hour's. The two are blended apart, and only the hours get the
+    /// nowcast and what the app has learned about the city's rain, so a day could say 50% over hours at 82%.
+    /// A day is 6 AM to midnight here, as in `blendDaily`: Sunday night's rain mustn't make a dry Monday wet.
+    /// Today is every hour still ahead. The icon stays: it goes by the forecaster's words and the hours' icons.
+    public static func raiseDailyChances(_ daily: inout [DailyForecast], hourly: [HourlyForecast], timeZone: TimeZone, now: Date) {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        for i in daily.indices {
+            let day = daily[i].date
+            guard let six = calendar.date(bySettingHour: 6, minute: 0, second: 0, of: day),
+                  let midnight = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: day)) else { continue }
+            let start = calendar.isDate(day, inSameDayAs: now) ? now : six
+            // An hour's chance covers the hour that ends then, so the day's last one is midnight's.
+            let chances = hourly.filter { $0.time > start && $0.time <= midnight }.compactMap(\.precipitationProbability)
+            if let wettest = chances.max(), wettest > daily[i].precipitationProbability ?? 0 {
+                daily[i].precipitationProbability = wettest
+            }
+        }
     }
 
     // MARK: Duplicate NOAA columns
@@ -877,17 +957,35 @@ public enum Nowcast {
     /// The header's condition ("Rain"), checked against the nowcast (dropdown review S3). Open-Meteo's
     /// `current.weather_code` is a model value for the last quarter; when the quarter under way and the
     /// next one are both dry, it isn't raining now (precipitation icon → cloudy), and when both are wet a
-    /// dry icon becomes rain. Without nowcast quarters ahead the code is left alone.
-    public static func reconcileCurrent(code: Int, minutely: [MinutelyPrecipitation], now: Date, temperature: Double) -> Int {
+    /// dry icon becomes rain, or whatever the next hours' icons show. Without nowcast quarters ahead the code is
+    /// left alone.
+    public static func reconcileCurrent(code: Int, minutely: [MinutelyPrecipitation], now: Date, temperature: Double,
+                                        hours: [(time: Date, code: Int)] = []) -> Int {
         let q = quarters(minutely, now: now)
         guard q.count >= 2 else { return code }
         let condition = WeatherCondition(wmoCode: code)
         if condition.isPrecipitation, !isWet(q[0]), !isWet(q[1]) { return 3 }
         if !condition.isPrecipitation, condition.category != .fog, isWet(q[0]), isWet(q[1]) {
-            if temperature <= 0 { return 71 }
+            let falling = WeatherCondition(wmoCode: wetCode(current: code, hours: hours, temperature: temperature, now: now))
+            if falling.category == .snow { return falling.isSleet ? 68 : 71 }
+            if falling.precipitationWord == "freezing rain" { return 66 }
             return q[0].precipitation >= 1 ? 63 : 61
         }
         return code
+    }
+
+    /// The code of what falls: the first wet one from now on, so the words and the symbol agree with the icons
+    /// (at 1 °C the temperature alone called snow "rain"). It decides only when no code is wet.
+    static func wetCode(current: Int, hours: [(time: Date, code: Int)], temperature: Double, now: Date) -> Int {
+        let ahead = hours.filter { $0.time > now && $0.time <= now.addingTimeInterval(3 * 3600) }.map(\.code)
+        return ([current] + ahead).first { WeatherCondition(wmoCode: $0).isPrecipitation } ?? (temperature <= 0 ? 73 : 63)
+    }
+
+    /// "Rain", "Snow", "Sleet" or "Freezing rain", for the nowcast line and the rain notification. A
+    /// thunderstorm's is still rain here.
+    static func kind(_ code: Int) -> String {
+        let word = WeatherCondition(wmoCode: code).precipitationWord ?? "rain"
+        return RainTiming.capitalized(word == "storms" ? "rain" : word)
     }
 
     /// Minutes from `now`, to the nearest 5 (at least 5).
@@ -895,10 +993,11 @@ public enum Nowcast {
         max(5, Int((date.timeIntervalSince(now) / 60 / 5).rounded()) * 5)
     }
 
-    public static func summary(_ minutely: [MinutelyPrecipitation], now: Date, temperature: Double) -> String? {
+    /// - Parameter kind: what falls (`kind(_:)`). Nil goes by the temperature.
+    public static func summary(_ minutely: [MinutelyPrecipitation], now: Date, temperature: Double, kind: String? = nil) -> String? {
         let q = quarters(minutely, now: now)
         guard let first = q.first else { return nil }
-        let kind = temperature <= 0 ? "Snow" : "Rain"
+        let kind = kind ?? (temperature <= 0 ? "Snow" : "Rain")
         if isWet(first) {
             if let end = rainEnd(minutely, now: now) {
                 return "\(kind) stopping in about \(minutes(until: end, now: now)) min"

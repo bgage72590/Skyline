@@ -259,7 +259,9 @@ final class NWSSkyOverrideTests: XCTestCase {
                 XCTAssertTrue((0...3).contains(raw.weatherCode) && (0...3).contains(shown.weatherCode))
             }
         }
-        XCTAssertEqual(try enc.encode(report.daily), try enc.encode(pre.daily))
+        var daily = pre.daily
+        ForecastBlender.raiseDailyChances(&daily, hourly: overridden, timeZone: report.timeZone, now: clock.now)
+        XCTAssertEqual(try enc.encode(report.daily), try enc.encode(daily))
         XCTAssertEqual(try enc.encode(report.modelSeries), try enc.encode(pre.modelSeries))
         let issued = report.current.time
         let fromAgreed = ForecastSampler.records(location: "fairfield", issued: issued, openMeteo: pre.om,

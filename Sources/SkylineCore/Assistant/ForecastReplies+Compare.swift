@@ -99,7 +99,7 @@ extension ForecastReplies {
             let word = MenuSummary.comfort(dewPointC: dew).map { " (\($0.lowercased()))" } ?? ""
             return (v.units.temperature(dew).rounded(), "\(v.temp(dew))\(word)")
         case .wind:
-            guard let wind = isNow ? ForecastVoice.Wind(steady: now.windSpeed, gust: max(now.windGust ?? 0, now.windSpeed), gustAt: v.now) : v.wind(p.start, p.end) else { return nil }
+            guard let wind = isNow ? now.windSpeed.map({ ForecastVoice.Wind(steady: $0, gust: max(now.windGust ?? 0, $0), gustAt: v.now) }) : v.wind(p.start, p.end) else { return nil }
             return (v.units.speed(wind.gust).rounded(), v.speed(wind.gust))
         case .rain:
             guard !isNow, let wet = spells(in: p).max(by: { strength($0) < strength($1) }) else { return (0, "dry") }
@@ -214,14 +214,16 @@ extension ForecastReplies {
         }
         if q.has(#"\b(nice|good|decent|pleasant|beautiful|gorgeous|lovely)\b"#) { return pleasant }
         if q.has(#"\b(sun|sunny|sunshine|clear|blue sk(y|ies))\b"#) { return sunny }
-        if q.has(#"\b(windy|gusty|blustery|windier)\b"#) {
-            func wind(_ day: DailyForecast) -> ForecastVoice.Wind? { v.wind(day.date, day.date.addingTimeInterval(86_400)) }
-            return Trait(are: "look windy", fits: { (wind($0)?.gust ?? 0) >= 48 }, detail: { wind($0).map(v.windWords) }, day: dayName,
+        // "Which days will gusts be over 30 mph?"
+        let limit = windLimit
+        if limit != nil || q.has(#"\b(windy|gusty|blustery|windier)\b"#) {
+            func wind(_ day: DailyForecast) -> ForecastVoice.Wind? { v.wind(day.date, v.end(of: day)) }
+            return Trait(are: limit == nil ? "look windy" : "are \(limit?.isBelow == true ? "under" : "over") that", fits: { day in let gust = wind(day)?.gust ?? 0; return limit?.holds(gust) ?? (gust >= 48) }, detail: { wind($0).map(v.windWords) }, day: dayName,
                          none: { days in days.max { (wind($0)?.gust ?? 0) < (wind($1)?.gust ?? 0) }.flatMap { day in wind(day).map { "The windiest is \(dayName(day)), with \(v.windWords($0))" } } })
         }
         if q.has(#"\b(humid|muggy|sticky|comfortable|swampy)\b"#) {
             let wantsDry = q.has(#"\b(comfortable|less|not)\b"#)
-            func dew(_ day: DailyForecast) -> Double? { v.hours(day.date, day.date.addingTimeInterval(86_400)).compactMap(\.dewPoint).max() }
+            func dew(_ day: DailyForecast) -> Double? { v.hours(day.date, v.end(of: day)).compactMap(\.dewPoint).max() }
             return Trait(are: wantsDry ? "look comfortable" : "look humid", fits: { day in dew(day).map { wantsDry ? $0 < 16 : $0 >= 18.3 } ?? false }, detail: { dew($0).map { "dew point \(v.temp($0))" } }, day: dayName,
                          none: { days in days.filter { dew($0) != nil }.max { (dew($0) ?? 0) * (wantsDry ? -1 : 1) < (dew($1) ?? 0) * (wantsDry ? -1 : 1) }.flatMap { day in dew(day).map { "The \(wantsDry ? "lowest" : "highest") dew point is \(v.temp($0)), \(dayName(day))" } } })
         }
@@ -233,12 +235,12 @@ extension ForecastReplies {
         func sky(_ day: DailyForecast) -> String { story(AskQuestion.day(v.offset(day.date), v)).sky }
         func chance(_ day: DailyForecast) -> Int { topChance(AskQuestion.day(v.offset(day.date), v)) }
         func feel(_ day: DailyForecast) -> Double {
-            let feels = v.hours(day.date, day.date.addingTimeInterval(86_400)).filter(\.isDay).map { $0.apparentTemperature ?? $0.temperature }.sorted()
+            let feels = v.hours(day.date, v.end(of: day)).filter(\.isDay).map { $0.apparentTemperature ?? $0.temperature }.sorted()
             return f(feels.isEmpty ? day.high : feels[feels.count * 2 / 3])
         }
         func about(_ day: DailyForecast) -> String { "\(sky(day)), \(v.temp(day.high))" }
         func isBright(_ day: DailyForecast) -> Bool {
-            chance(day) < ForecastVoice.possible && ["sunny", "mostly sunny", "partly cloudy", "clear", "mostly clear"].contains(sky(day)) && (v.wind(day.date, day.date.addingTimeInterval(86_400))?.gust ?? 0) < 56
+            chance(day) < ForecastVoice.possible && ["sunny", "mostly sunny", "partly cloudy", "clear", "mostly clear"].contains(sky(day)) && (v.wind(day.date, v.end(of: day))?.gust ?? 0) < 56
         }
         return Trait(are: "look nice", fits: { isBright($0) && (45...93).contains(feel($0)) }, detail: about, day: dayName, none: { days in
             let close = days.filter(isBright)

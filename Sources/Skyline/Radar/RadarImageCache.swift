@@ -265,6 +265,12 @@ final class RadarImageCache {
         return false
     }
 
+    /// True when the server answered and there is nothing in this tile. A failed download doesn't say that.
+    func isKnownEmpty(_ url: URL) -> Bool {
+        guard let at = failures[url.absoluteString] else { return false }
+        return Date().timeIntervalSince(at) < Self.missingTTL
+    }
+
     func load(_ url: URL, style: RadarMapStyle = .dark, wanted: @escaping () -> Bool = { true },
               cancelled: @escaping () -> Void = {}, completion: @escaping (RadarTile?) -> Void) {
         let key = Self.paintedKey(url, style)

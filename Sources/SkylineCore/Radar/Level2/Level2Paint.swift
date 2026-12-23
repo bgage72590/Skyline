@@ -36,6 +36,43 @@ public struct Level2MaskTile: Sendable, Equatable {
 }
 
 public enum Level2QC {
+    /// Takes birds, insects and ground clutter out of a scan, using the mask its frame carries.
+    ///
+    /// A new frame borrows the newest mask NOAA has until its own is published, and a mask tile can fail to
+    /// load. Either way the scan keeps its gates as received, so the next list of frames cleans it again. A
+    /// storm that a borrowed mask was too old to know about comes back then.
+    public static func filtered(_ sweep: Level2Sweep, for frame: RadarFrame, store: RadarQCMaskStore) async -> Level2Sweep {
+        guard let template = RadarQC.maskTemplate(in: frame.urlTemplate), sweep.mask != template else { return sweep }
+        var raw = sweep
+        if let received = sweep.received {
+            raw.gates = received
+            raw.received = nil
+            raw.mask = nil
+        } else if sweep.mask != nil {
+            return sweep // already cleaned with the frame's own mask
+        }
+        let tiles = tilesCovering(latitude: raw.latitude, longitude: raw.longitude,
+                                  rangeMeters: Level2Geometry.maxRangeMeters, zoom: RadarQCMask.maxMaskZoom)
+        let masks = await withTaskGroup(of: Level2MaskTile?.self) { group in
+            for tile in tiles {
+                group.addTask {
+                    let id = RadarQCMask.TileID(z: tile.z, x: tile.x, y: tile.y)
+                    guard let alpha = await store.mask(template: template, tile: id) else { return nil }
+                    return Level2MaskTile(z: tile.z, x: tile.x, y: tile.y, alpha: alpha)
+                }
+            }
+            var arrived: [Level2MaskTile] = []
+            for await tile in group { if let tile { arrived.append(tile) } }
+            return arrived
+        }
+        // Fail-open: gates under a mask tile that didn't arrive are left alone.
+        var clean = suppress(raw, masks: masks)
+        let hasAll = masks.count == tiles.count
+        if hasAll { clean.mask = template }
+        if !hasAll || !RadarQC.isOwnMask(template, at: frame.time) { clean.received = raw.gates }
+        return clean
+    }
+
     /// Zeros gates whose centres fall in a mask pixel with no echo. Gates outside every provided tile
     /// are kept, matching the tile path's fail-open when a mask can't be fetched.
     public static func suppress(_ sweep: Level2Sweep, masks: [Level2MaskTile]) -> Level2Sweep {

@@ -36,6 +36,43 @@ public enum RadarProvider: String, CaseIterable, Codable, Sendable, Identifiable
     public static func resolved(saved: RadarProvider, inCONUS: Bool) -> RadarProvider {
         inCONUS ? saved : .rainViewer
     }
+
+    /// The saved pick, NEXRAD when there is none. Never "whatever is showing now": after a city abroad that
+    /// is RainViewer, which nobody picked.
+    public init(stored: String?) { self = stored.flatMap(RadarProvider.init(rawValue:)) ?? .nexrad }
+
+    /// Whether picking a source here says what the user wants for US cities. Abroad only RainViewer shows
+    /// anything, so going back to it there isn't a choice about home.
+    public static func remembersPick(inCONUS: Bool) -> Bool { inCONUS }
+}
+
+/// What a place's radar shows. Source, site and layer are settled together, so a city abroad can't end up
+/// with the US source and no site, which is an empty map.
+public struct RadarSelection: Equatable, Sendable {
+    public var provider: RadarProvider
+    /// The single site. Nil for the national composite and outside the lower 48.
+    public var station: NexradStation?
+    public var layer: RadarLayer
+
+    public init(provider: RadarProvider, station: NexradStation?, layer: RadarLayer) {
+        self.provider = provider
+        self.station = station
+        self.layer = layer
+    }
+
+    /// `saved` is the user's pick for US places. `layer` is the one showing now.
+    public static func resolved(saved: RadarProvider, site: RadarSiteChoice, layer: RadarLayer,
+                                coordinate: Coordinate, inCONUS: Bool) -> RadarSelection {
+        let provider = RadarProvider.resolved(saved: saved, inCONUS: inCONUS)
+        return RadarSelection(provider: provider, station: site.resolvedStation(for: coordinate, inCONUS: inCONUS),
+                              layer: provider == .nexrad ? layer : .reflectivity) // totals are US only
+    }
+
+    /// Whether the frames loaded for `old` are the wrong ones now. A site matters only to the NEXRAD loop.
+    public func needsNewFrames(after old: RadarSelection) -> Bool {
+        if provider != old.provider || layer != old.layer { return true }
+        return provider == .nexrad && layer == .reflectivity && station != old.station
+    }
 }
 
 /// What the map actually painted for the frame on screen. The provider string stays the IEM line,

@@ -35,22 +35,23 @@ public enum QuestionTime {
         for (range, words) in dateRanges(in: text, today: today, calendar: cal, timeZone).reversed() { text.replaceSubrange(range, with: words) }
 
         func offset(_ day: Date) -> Int { cal.dateComponents([.day], from: today, to: cal.startOfDay(for: day)).day ?? 0 }
-        /// Replaces the phrase with the day in the parser's words and remembers it.
-        func use(_ day: Date, name: String, at range: Range<String.Index>) {
+        /// Replaces the phrase with the day in the parser's words and remembers it. `time` is a clock time on that day, " at 9 am".
+        func use(_ day: Date, name: String, at range: Range<String.Index>, time: String = "") {
             let days = offset(day)
             out.dayOffset = days
             out.name = name
-            out.isDeadline = match(#"\b(?:(?:between )?now (?:and|until|till|through|to)|(?<!day )before|until|till|by) (?:the )?$"#, String(text[..<range.lowerBound])) != nil
+            out.isDeadline = time.isEmpty && match(#"\b(?:(?:between )?now (?:and|until|till|through|to)|(?<!day )before|until|till|by) (?:the )?$"#, String(text[..<range.lowerBound])) != nil
             if let lastDay, !out.isDeadline, cal.startOfDay(for: day) > cal.startOfDay(for: lastDay) { out.isPastForecast = true }
             let word = days == 0 ? "today" : days == 1 ? "tomorrow" : ForecastClock.weekdayLong(day, timeZone)
-            text.replaceSubrange(range, with: " \(word) ")
+            text.replaceSubrange(range, with: " \(word)\(time) ")
         }
 
         if match(#"\b(yesterday|last night|last week|last weekend|last month|earlier today|when was the last time|when (?:was|were|did) the last|the last time (?:it|we|there|new york))\b"#, text) != nil { out.isHistory = true }
         // "How much rain have we had?" and "did it snow?" are over too. "Did they say it would?" isn't.
         if match(#"\bhow (?:much|many)\b.*\b(?:rain|snow|inches|precipitation|rainfall|snowfall)\b.*\b(?:have|has|had|did (?:it|we)|was|were|fell|fallen)\b|\bdid (?:it|we) (?:rain|snow|freeze|get|have)\b|\b(?:what|how \w+) (?:was|were) (?:the |our |it )(?:highs?|lows?|temp\w*|weather|rain\w*|snow\w*|wind\w*|heat|on|over|last)\b(?!.*\b(?:again|supposed|today|tomorrow|tonight|this week\w*|next|rest of)\b)|\bwas (?:it|there)\b(?! (?:supposed|going|meant))|\bhas it (?:rained|snowed|been)\b"#, text) != nil,
            match(#"\b(?:will|expect|expected|coming|going to|supposed)\b"#, text) == nil { out.isHistory = true }
-        if match(#"\b(right now|just now|now|currently|at the moment|this minute)\b"#, text) != nil { out.isNow = true }
+        // "Three days from now" isn't now, and neither is "from now on".
+        if match(#"\b(right now|just now|(?<!from )now|currently|at the moment|this minute)\b"#, text) != nil { out.isNow = true }
 
         // Holidays first: "Christmas Eve" must not be read as Christmas. A day named outright wins, unless the two are compared.
         let isDayNamed = match(#"\b(today|tonight|tomorrow|(?:mon|tues|wednes|thurs|satur)day|(?<!black )friday|(?<!easter )sunday)\b"#, text) != nil && match(#"\b(or|than|vs|versus|and|through)\b"#, text) == nil
@@ -77,9 +78,15 @@ public enum QuestionTime {
            let day = cal.date(byAdding: .day, value: 2, to: today) {
             use(day, name: ForecastClock.weekdayLong(day, timeZone), at: hit.range)
         }
-        if out.dayOffset == nil, let hit = match(#"\bin (\d+|a|one|two|three|four|five|six|seven|a couple(?: of)?) days?\b"#, text),
-           let days = count(hit.groups.first ?? ""), let day = cal.date(byAdding: .day, value: days, to: today) {
-            use(day, name: ForecastClock.weekdayLong(day, timeZone), at: hit.range)
+        // "In a few days" isn't one day.
+        if out.dayOffset == nil, let hit = ahead("days?", some: "a few|several", in: text), let first = cal.date(byAdding: .day, value: 2, to: today), let last = cal.date(byAdding: .day, value: 4, to: today) {
+            text.replaceSubrange(hit.range, with: " \(ForecastClock.weekdayLong(first, timeZone)) through \(ForecastClock.weekdayLong(last, timeZone)) ".lowercased())
+        }
+        // "In 3 days", "5 days from now", "two weeks from today".
+        for (unit, component, size) in [("days?", Calendar.Component.day, 1), ("weeks?", .day, 7), ("months?", .month, 1), ("years?", .year, 1)] where out.dayOffset == nil {
+            guard let hit = ahead(unit, in: text), let day = cal.date(byAdding: component, value: hit.count * size, to: today) else { continue }
+            // "A year from now" has today's date, so it needs the year.
+            use(day, name: offset(day) < 7 ? ForecastClock.weekdayLong(day, timeZone) : dateName(day, cal) + (offset(day) < 365 ? "" : ", \(cal.component(.year, from: day))"), at: hit.range)
         }
         if out.dayOffset == nil, let found = calendarDate(in: text, today: today, calendar: cal) {
             use(found.day, name: found.name, at: found.range)
@@ -93,16 +100,16 @@ public enum QuestionTime {
             if let day = cal.date(byAdding: .day, value: ahead + 7, to: today) { use(day, name: dateName(day, cal), at: hit.range) }
         }
 
-        // "In 45 minutes", "in half an hour".
-        if let hit = match(#"\bin (?:about |like )?(?:(\d+) min\w*|half an hour|a half hour|a few minutes|a bit|a minute)\b"#, text) {
-            let then = now.addingTimeInterval(Double(Int(hit.groups[0]) ?? 30) * 60)
+        // "In 45 minutes", "half an hour from now".
+        let soon = #"(?:(\d+) min\w*|half an hour|a half hour|a few minutes"#
+        if let hit = match("\\bin (?:about |like )?\(soon)|a bit|a minute)\\b(?: from now\\b)?|\\b\(soon)) from now\\b", text) {
+            let then = now.addingTimeInterval(Double(hit.groups.compactMap { Int($0) }.first ?? 30) * 60)
             text.replaceSubrange(hit.range, with: cal.component(.hour, from: then) == cal.component(.hour, from: now) ? " in the next hour " : " \(offset(then) == 0 ? "today" : "tomorrow") at \(clock(cal.component(.hour, from: then))) ")
         }
-        // "In two hours" is a clock time today, or tomorrow when it crosses midnight.
-        if let hit = match(#"\bin (?:about )?(\d+|an|a|one|two|three|four|five|six|a couple(?: of)?|a few) hours?\b"#, text),
-           let hours = count(hit.groups.first ?? ""), let then = cal.date(byAdding: .hour, value: hours, to: now) {
-            let day = offset(then) == 0 ? "today" : "tomorrow"
-            text.replaceSubrange(hit.range, with: " \(day) at \(clock(cal.component(.hour, from: then))) ")
+        // "In two hours" and "48 hours from now" are clock times on whatever day they land.
+        if let hit = ahead("(?:and a half )?hours?(?: and a half)?", in: text),
+           let then = cal.date(byAdding: .minute, value: hit.count * 60 + (text[hit.range].contains("half") ? 30 : 0), to: now) {
+            use(then, name: offset(then) < 7 ? ForecastClock.weekdayLong(then, timeZone) : dateName(then, cal), at: hit.range, time: " at \(clock(cal.component(.hour, from: then)))")
         }
         // "Dinner at 7:30" has its own time.
         let hasClock = match(#"\b\d{1,2}(?::\d{2})? ?(?:am|pm)\b|\b(?:at|around|by|for) \d{1,2}(?::\d{2})?\b(?! ?(?:people|of|degrees|°|%|inch|mph|miles?|days?|hours?|minutes?))"#, text) != nil
@@ -162,10 +169,18 @@ public enum QuestionTime {
         return Hit(range: range, text: String(text[range]), groups: groups)
     }
 
-    private static func count(_ word: String) -> Int? {
+    static func count(_ word: String) -> Int? {
         if let n = Int(word) { return (0...240).contains(n) ? n : nil }
         if word.hasPrefix("a couple") { return 2 }
-        return ["a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "a few": 3][word]
+        return ["a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "a few": 3, "several": 3][word]
+    }
+
+    /// How far ahead "in 3 days", "3 days from now" or "in three days' time" is, in the unit given.
+    private static func ahead(_ unit: String, some: String = #"\d+|an?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|a couple(?: of)?|a few|several"#, in text: String) -> (count: Int, range: Range<String.Index>)? {
+        let much = "(\(some)) \(unit)(?:(?:'s?)? time)?"
+        guard let hit = match("\\bin (?:about |like )?\(much)\\b(?: from (?:now|today)\\b)?|\\b\(much) from (?:now|today)\\b", text),
+              let count = hit.groups.first(where: { !$0.isEmpty }).flatMap(count) else { return nil }
+        return (count, hit.range)
     }
 
     private static func clock(_ hour: Int) -> String { "\(hour % 12 == 0 ? 12 : hour % 12) \(hour < 12 ? "am" : "pm")" }
@@ -208,7 +223,7 @@ public enum QuestionTime {
            let day = next(month: month + 1, day: number) {
             return (day, name(day), hit.range)
         }
-        if let hit = match(#"\b(\d{1,2})/(\d{1,2})\b"#, text), let month = Int(hit.groups[0]), (1...12).contains(month),
+        if let hit = match(#"\b(\d{1,2})/(\d{1,2})\b(?! ?(?:an? |of an? )?(?:inch|foot|mile|hour))"#, text), let month = Int(hit.groups[0]), (1...12).contains(month),
            let number = Int(hit.groups[1]), let day = next(month: month, day: number) {
             return (day, name(day), hit.range)
         }

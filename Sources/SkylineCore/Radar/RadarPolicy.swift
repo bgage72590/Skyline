@@ -61,9 +61,35 @@ public enum RadarPolicy {
     }
 
     /// A refresh may replace the picture on screen only when the new frame has a decoded grid or at
-    /// least one tile. An all-missing frame (a reset connection) is not a picture.
-    public static func hasDrawable(tiles: Int, grid: Bool) -> Bool {
-        grid || tiles > 0
+    /// least one tile. An all-missing frame (a reset connection) is not a picture. `knownEmpty` is
+    /// different: the server answered for every tile in view and there is no rain. That is a picture, and
+    /// holding on to the old one would leave its rain under the new time.
+    public static func hasDrawable(tiles: Int, grid: Bool, knownEmpty: Bool = false) -> Bool {
+        grid || tiles > 0 || knownEmpty
+    }
+
+    /// Whether the scan on screen stays when a frame is handed over with no tiles. Only for that same frame,
+    /// whose tiles were dropped when its scan arrived. For any other frame, no tiles means nothing to draw,
+    /// and the last frame's rain would sit under a new time, or under "Forecast".
+    public static func keepsScan(tiles: Int, scanShown: Bool, sameFrame: Bool) -> Bool {
+        tiles == 0 && scanShown && sameFrame
+    }
+
+    /// Frames to fetch scans for, the one on screen first. Never a forecast frame: a scan is what was
+    /// observed, and the last one can be only minutes older than the first forecast.
+    public static func scanOrder(_ frames: [RadarFrame], shown: Int) -> [Int] {
+        let observed = frames.indices.filter { !frames[$0].isForecast }
+        return observed.filter { $0 == shown } + observed.filter { $0 != shown }
+    }
+
+    /// Loading progress at which the time label and the play clock go by the new frames.
+    public static let readyProgress = 0.98
+
+    /// What a map reports while a refreshed set of frames loads. Until that set can be shown (its tiles
+    /// may all have failed) the old picture is still up, so it is never reported ready: the label would
+    /// put the new time on it.
+    public static func reportedProgress(_ loaded: Double, oldPictureUp: Bool) -> Double {
+        oldPictureUp ? min(loaded, 0.9) : loaded
     }
 }
 
