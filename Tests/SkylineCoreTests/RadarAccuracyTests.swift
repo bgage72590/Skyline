@@ -140,7 +140,7 @@ struct RadarClutterFilterTests {
 
 /// Which radar a place gets, going between US cities and cities abroad.
 struct RadarSourceTests {
-    private static let newYork = Coordinate(latitude: 40.71, longitude: -74.01)
+    private static let islip = Coordinate(latitude: 40.79, longitude: -73.13)
     private static let miami = Coordinate(latitude: 25.7617, longitude: -80.1918)
     private static let paris = Coordinate(latitude: 48.8566, longitude: 2.3522)
 
@@ -153,7 +153,7 @@ struct RadarSourceTests {
     /// Leaving a US city used to change the site and stop there: NEXRAD with no site, an empty US map.
     @Test(arguments: [RadarSiteChoice.auto, .composite, .site("OKX")])
     func aCityAbroadGetsTheWorldwideRadar(site: RadarSiteChoice) {
-        let home = radar(Self.newYork, site: site)
+        let home = radar(Self.islip, site: site)
         #expect(home.provider == .nexrad)
         let abroad = radar(Self.paris, after: home, site: site)
         #expect(abroad == RadarSelection(provider: .rainViewer, station: nil, layer: .reflectivity))
@@ -162,9 +162,9 @@ struct RadarSourceTests {
 
     /// With nothing saved, "the source showing now" was taken for the user's pick: RainViewer, after Paris.
     @Test func aUSCityGetsNexradBack() {
-        let home = radar(Self.newYork)
+        let home = radar(Self.islip)
         let abroad = radar(Self.paris, after: home)
-        let back = radar(Self.newYork, after: abroad)
+        let back = radar(Self.islip, after: abroad)
         #expect(back == home)
         #expect(back.provider == .nexrad && back.station?.icao == "KOKX")
         #expect(back.needsNewFrames(after: abroad))
@@ -173,29 +173,29 @@ struct RadarSourceTests {
     }
 
     @Test func aSavedPickIsKeptForUSCities() {
-        #expect(radar(Self.newYork, saved: .rainViewer).provider == .rainViewer)
+        #expect(radar(Self.islip, saved: .rainViewer).provider == .rainViewer)
         #expect(radar(Self.paris, saved: .nexrad).provider == .rainViewer)
-        #expect(radar(Self.newYork, saved: .nexrad).provider == .nexrad)
+        #expect(radar(Self.islip, saved: .nexrad).provider == .nexrad)
         // Switching back to RainViewer in Paris only undoes an empty map. It isn't a choice about home.
         #expect(!RadarProvider.remembersPick(inCONUS: false))
         #expect(RadarProvider.remembersPick(inCONUS: true))
     }
 
     @Test func rainfallTotalsStayInTheUS() {
-        var home = radar(Self.newYork)
+        var home = radar(Self.islip)
         home.layer = .rain24h
         #expect(radar(Self.miami, after: home).layer == .rain24h)
         #expect(radar(Self.paris, after: home).layer == .reflectivity)
     }
 
     @Test func framesAreReplacedOnlyWhenTheyAreWrong() {
-        let home = radar(Self.newYork)
+        let home = radar(Self.islip)
         #expect(!home.needsNewFrames(after: home))
         #expect(radar(Self.miami, after: home).needsNewFrames(after: home), "another site")
         // These cover both cities.
-        let worldwide = radar(Self.newYork, saved: .rainViewer)
+        let worldwide = radar(Self.islip, saved: .rainViewer)
         #expect(!radar(Self.miami, after: worldwide, saved: .rainViewer).needsNewFrames(after: worldwide))
-        let national = radar(Self.newYork, site: .composite)
+        let national = radar(Self.islip, site: .composite)
         #expect(!radar(Self.miami, after: national, site: .composite).needsNewFrames(after: national))
         var totals = home
         totals.layer = .rain1h
