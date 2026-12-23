@@ -37,7 +37,6 @@ struct AlertBanner: View {
     let timeZone: TimeZone
     @Environment(WeatherStore.self) private var store
     @Environment(\.isWideLayout) private var isWide
-    @State private var detail: WeatherAlert?
 
     var body: some View {
         let top = alerts[0]
@@ -68,11 +67,11 @@ struct AlertBanner: View {
                         Label("Show on Map", systemImage: "map")
                     }
                 }
-                Button { detail = top } label: { Label("Full Alert", systemImage: "doc.text") }
+                Button { store.alertDetail = top } label: { Label("Full Alert", systemImage: "doc.text") }
                 if alerts.count > 1 {
                     Menu("Others") {
                         ForEach(alerts.dropFirst()) { a in
-                            Button(a.event) { detail = a }
+                            Button(a.event) { store.alertDetail = a }
                         }
                     }
                     .fixedSize()
@@ -95,20 +94,6 @@ struct AlertBanner: View {
                 .fill(color).frame(width: 5)
         }
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(color.opacity(0.7), lineWidth: 1))
-        .sheet(item: $detail) { alert in
-            AlertDetailView(alert: alert, timeZone: timeZone) {
-                store.showAlertOnMap(alert, wideLayout: isWide)
-            }
-        }
-        // The dropdown's alert line asks for this alert's full text (UI/UX #19). Deferred a turn so no
-        // observed state is written during the view update.
-        .onChange(of: store.pendingAlertID, initial: true) { _, id in
-            guard let id, let alert = alerts.first(where: { $0.id == id }) else { return }
-            DispatchQueue.main.async {
-                detail = alert
-                store.pendingAlertID = nil
-            }
-        }
     }
 }
 

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import SkylineCore
 
@@ -102,5 +103,30 @@ struct AlertDetailView: View {
             }
         }
         .frame(minWidth: 520, idealWidth: 600, minHeight: 420, idealHeight: 560)
+        .modifier(SheetLetsAppQuit())
+    }
+}
+
+/// By default macOS won't quit, log out or restart past an open sheet. This one is only text to read.
+private struct SheetLetsAppQuit: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 15.4, *) {
+            content.presentationPreventsAppTermination(false)
+        } else {
+            content.background(WindowSetting())
+        }
+    }
+
+    /// The same setting in AppKit: SwiftUI's modifier starts with macOS 15.4.
+    private struct WindowSetting: NSViewRepresentable {
+        final class Probe: NSView {
+            override func viewDidMoveToWindow() {
+                super.viewDidMoveToWindow()
+                window?.preventsApplicationTerminationWhenModal = false
+            }
+        }
+
+        func makeNSView(context: Context) -> Probe { Probe() }
+        func updateNSView(_ view: Probe, context: Context) {}
     }
 }

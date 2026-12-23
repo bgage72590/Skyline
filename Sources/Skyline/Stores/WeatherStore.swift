@@ -30,6 +30,7 @@ final class WeatherStore {
                 if radarExpanded { radarExpanded = false }
                 if activeModule != nil { activeModule = nil }
                 if focusedAlertID != nil { focusedAlertID = nil }
+                if alertDetail != nil { alertDetail = nil }
             }
         }
     }
@@ -48,7 +49,7 @@ final class WeatherStore {
     var clockStyle: ClockStyle { didSet { defaults.set(clockStyle.rawValue, forKey: Keys.clock); Fmt.clock = clockStyle } }
     /// City the menu bar shows (nil = My Location, else the first saved city), chosen in Settings (T10).
     var menuBarPinID: String? { didSet { defaults.set(menuBarPinID, forKey: Keys.menuBarPin) } }
-    /// Set by the dropdown's alert line; the main window's alert banner opens that alert and clears it.
+    /// Set by the dropdown's alert line or a clicked notification; the city page opens that alert and clears it.
     var pendingAlertID: String?
     var refreshMinutes: Int { didSet { defaults.set(refreshMinutes, forKey: Keys.refresh); startRefreshLoop() } }
     var locationDenied = false
@@ -84,6 +85,8 @@ final class WeatherStore {
     var accuracy: [String: AccuracyReport] = [:]
     /// Alert whose outline the radar map should frame and highlight ("Show on Map").
     var focusedAlertID: String?
+    /// Alert whose full text is open. A copy, so it stays up when a refresh drops or replaces that alert.
+    var alertDetail: WeatherAlert?
     /// True while the user drags a chart or radar scrubber (the living background pauses).
     var isScrubbing = false
     /// Menu-bar dropdown is on screen. Read by the share auto-update gate.
@@ -1001,6 +1004,7 @@ final class WeatherStore {
             setMainWindowVisible(false)
             radar.setPlaying(false)
             isScrubbing = false
+            alertDetail = nil
             RadarImageCache.shared.trim()
             MemoryRelief.soon(after: 5) // after SwiftUI has deallocated the window content
             // MapKit/VectorKit tear their engine down asynchronously; relieve again once that is done.

@@ -6,6 +6,7 @@ struct ContentView: View {
     @Environment(WeatherStore.self) private var store
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.dismissWindow) private var dismissWindow
 
     var body: some View {
         Group {
@@ -23,6 +24,7 @@ struct ContentView: View {
                                            onOpenChange: { open in store.setMainWindowOpen(open) }))
         .onAppear {
             AppActions.register(openWindow, openSettings)
+            AppActions.register(dismissWindow)
             AppActions.installSpaceShortcut(store: store)
         }
     }

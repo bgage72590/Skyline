@@ -468,6 +468,12 @@ public struct WeatherReport: Codable, Hashable, Sendable {
     /// Alerts that haven't ended yet at `now` (display-time filter; the parser already drops ended ones).
     public func activeAlerts(at now: Date = Date()) -> [WeatherAlert] { alerts.filter { $0.isActive(at: now) } }
 
+    /// The alert the dropdown or a notification asked to open. Nil once it has ended, or while nothing is asked for.
+    public func activeAlert(id: String?, at now: Date = Date()) -> WeatherAlert? {
+        guard let id else { return nil }
+        return activeAlerts(at: now).first { $0.id == id }
+    }
+
     /// Hourly entries from the current hour onward.
     public func upcomingHours(from now: Date = Date(), count: Int = 24) -> [HourlyForecast] {
         let start = now.addingTimeInterval(-3600)

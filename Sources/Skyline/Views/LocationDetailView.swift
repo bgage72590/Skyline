@@ -79,6 +79,22 @@ struct LocationDetailView: View {
                 if column != columnWidth { columnWidth = column }
             }
         }
+        // Here, not on the alert banner: the lazy stack drops the banner once it scrolls away, and the wide/narrow
+        // switch rebuilds it. A sheet can't open, or stay open, from a view that isn't there.
+        .sheet(item: Bindable(store).alertDetail) { alert in
+            AlertDetailView(alert: alert, timeZone: report?.timeZone ?? location.timeZone) {
+                store.showAlertOnMap(alert, wideLayout: isWide)
+            }
+        }
+        // The dropdown's alert line or a clicked notification asks for this alert's full text (UI/UX #19).
+        // Deferred a turn so no observed state is written during the view update.
+        .onChange(of: report?.activeAlert(id: store.pendingAlertID), initial: true) { _, alert in
+            guard let alert else { return }
+            DispatchQueue.main.async {
+                store.alertDetail = alert
+                store.pendingAlertID = nil
+            }
+        }
         .environment(\.colorScheme, .dark)
         .environment(\.isWideLayout, isWide)
         .navigationTitle(location.isCurrentLocation ? "My Location" : location.name)
