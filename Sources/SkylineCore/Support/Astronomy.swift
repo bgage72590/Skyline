@@ -1,7 +1,7 @@
 import Foundation
 
 /// Civil sunrise / sunset for a lat/lon on a local calendar day (NOAA solar approximation).
-/// Accurate to a few minutes — enough for NWS-only daily rows when Open-Meteo is unavailable.
+/// Accurate to a few minutes — enough for the backup sources' daily rows when Open-Meteo is unavailable.
 public enum Astronomy {
     public struct SunTimes: Hashable, Sendable {
         public var sunrise: Date?
@@ -9,30 +9,58 @@ public enum Astronomy {
         public init(sunrise: Date?, sunset: Date?) { self.sunrise = sunrise; self.sunset = sunset }
     }
 
-    /// Sunrise and sunset for the local calendar day of `day` at `coordinate` in `timeZone`.
+    /// Sunrise and sunset for the local calendar day of `day` at `coordinate` in `timeZone`. Both nil when
+    /// the sun stays up, or stays down, all day.
+    ///
+    /// The events are placed around that day's solar noon, never by their UTC hour alone: a summer sunset in
+    /// New York is already tomorrow in UTC, and a sunrise in Tokyo is still yesterday.
     public static func sunTimes(on day: Date, coordinate: Coordinate, timeZone: TimeZone) -> SunTimes {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = timeZone
-        let start = cal.startOfDay(for: day)
-        let noon = start.addingTimeInterval(12 * 3600)
-        return SunTimes(sunrise: event(.rise, around: noon, latitude: coordinate.latitude,
-                                       longitude: coordinate.longitude),
-                        sunset: event(.set, around: noon, latitude: coordinate.latitude,
-                                      longitude: coordinate.longitude))
+        let civilNoon = cal.startOfDay(for: day).addingTimeInterval(12 * 3600)
+        let noon = solarNoon(nearest: civilNoon, longitude: coordinate.longitude)
+        guard case .risesAndSets(let rise, let set) = sun(around: noon, latitude: coordinate.latitude) else {
+            return SunTimes(sunrise: nil, sunset: nil)
+        }
+        return SunTimes(sunrise: rise, sunset: set)
     }
 
+    /// True while the sun is up at `time`. It needs no time zone: it looks at the solar noon nearest `time`,
+    /// so a sunset after midnight (Fairbanks in June) still counts as that evening's.
+    public static func isDaylight(at time: Date, coordinate: Coordinate) -> Bool {
+        switch sun(around: solarNoon(nearest: time, longitude: coordinate.longitude), latitude: coordinate.latitude) {
+        case .risesAndSets(let rise, let set): time >= rise && time < set
+        case .upAllDay: true
+        case .downAllDay: false
+        }
+    }
+
+    private enum Sun { case risesAndSets(rise: Date, set: Date), upAllDay, downAllDay }
     private enum Kind { case rise, set }
 
-    private static func event(_ kind: Kind, around date: Date, latitude: Double, longitude: Double) -> Date? {
-        // NOAA SPA-lite: zenith 90.833° (civil), one-pass from day-of-year at solar noon.
+    /// Mean solar noon at `longitude`, the one within 12 hours of `date`. Clocks stay within about 4 hours of
+    /// the sun, so near a local civil noon it's always that date's, on either side of the date line.
+    private static func solarNoon(nearest date: Date, longitude: Double) -> Date {
+        let first = (12 - longitude / 15) * 3600
+        let days = ((date.timeIntervalSince1970 - first) / 86_400).rounded()
+        return Date(timeIntervalSince1970: first + days * 86_400)
+    }
+
+    private static func sun(around noon: Date, latitude: Double) -> Sun {
+        switch (event(.rise, around: noon, latitude: latitude), event(.set, around: noon, latitude: latitude)) {
+        case let (.success(rise), .success(set)): .risesAndSets(rise: rise, set: set)
+        case (.failure(.upAllDay), _), (_, .failure(.upAllDay)): .upAllDay
+        default: .downAllDay
+        }
+    }
+
+    private enum NoEvent: Error { case upAllDay, downAllDay }
+
+    private static func event(_ kind: Kind, around noon: Date, latitude: Double) -> Result<Date, NoEvent> {
+        // NOAA SPA-lite: zenith 90.833° (civil), one-pass from the UTC day of the year, about six hours either
+        // side of solar noon.
         let zenith = 90.833
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 0)!
-        let dayOfYear = Double(cal.ordinality(of: .day, in: .year, for: date) ?? 1)
-        let lngHour = longitude / 15
-        let t: Double = kind == .rise
-            ? dayOfYear + ((6 - lngHour) / 24)
-            : dayOfYear + ((18 - lngHour) / 24)
+        let t = dayOfYear(noon.addingTimeInterval(kind == .rise ? -6 * 3600 : 6 * 3600))
         let M = (0.9856 * t) - 3.289
         var L = M + (1.916 * sin(rad(M))) + (0.020 * sin(rad(2 * M))) + 282.634
         L = norm360(L)
@@ -45,15 +73,24 @@ public enum Astronomy {
         let sinDec = 0.39782 * sin(rad(L))
         let cosDec = cos(asin(sinDec))
         let cosH = (cos(rad(zenith)) - (sinDec * sin(rad(latitude)))) / (cosDec * cos(rad(latitude)))
-        if cosH > 1 || cosH < -1 { return nil } // polar day/night
+        if cosH > 1 { return .failure(.downAllDay) }
+        if cosH < -1 { return .failure(.upAllDay) }
         var H = kind == .rise ? 360 - deg(acos(cosH)) : deg(acos(cosH))
         H /= 15
+        // T is the event's local solar time without a day, so measure it from noon: before it for a sunrise,
+        // after it for a sunset.
         let T = H + RA - (0.06571 * t) - 6.622
-        var UT = T - lngHour
-        UT = UT.truncatingRemainder(dividingBy: 24)
-        if UT < 0 { UT += 24 }
-        let start = cal.startOfDay(for: date)
-        return start.addingTimeInterval(UT * 3600)
+        let middle = kind == .rise ? -6.0 : 6.0
+        let hoursFromNoon = middle + (T - 12 - middle).remainder(dividingBy: 24)
+        return .success(noon.addingTimeInterval(hoursFromNoon * 3600))
+    }
+
+    /// Days into the UTC year, counting from 1.0 at midnight on January 1.
+    private static func dayOfYear(_ date: Date) -> Double {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let start = cal.dateInterval(of: .year, for: date)?.start ?? date
+        return 1 + date.timeIntervalSince(start) / 86_400
     }
 
     private static func rad(_ d: Double) -> Double { d * .pi / 180 }

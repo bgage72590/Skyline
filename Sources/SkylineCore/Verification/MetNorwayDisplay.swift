@@ -95,14 +95,14 @@ public enum MetNorwayDisplay {
             time: currentHour.time,
             temperature: temp,
             apparentTemperature: FeelsLike.celsius(temp, humidity: nil, windKmh: currentHour.windKmh),
-            humidity: 0,
+            humidity: nil,
             dewPoint: nil,
             weatherCode: weatherCode(symbol: currentHour.symbolCode),
-            isDay: isDay(symbol: currentHour.symbolCode, time: currentHour.time, coordinate: coordinate, timeZone: timeZone),
-            precipitation: currentHour.precipMM ?? 0,
+            isDay: isDay(symbol: currentHour.symbolCode, time: currentHour.time, coordinate: coordinate),
+            precipitation: currentHour.precipMM,
             cloudCover: nil,
             pressure: nil,
-            windSpeed: currentHour.windKmh ?? 0,
+            windSpeed: currentHour.windKmh,
             windDirection: nil,
             windGust: nil,
             visibility: nil,
@@ -117,7 +117,7 @@ public enum MetNorwayDisplay {
                 precipitationProbability: nil,
                 precipitation: hour.precipMM,
                 weatherCode: weatherCode(symbol: hour.symbolCode),
-                isDay: isDay(symbol: hour.symbolCode, time: hour.time, coordinate: coordinate, timeZone: timeZone),
+                isDay: isDay(symbol: hour.symbolCode, time: hour.time, coordinate: coordinate),
                 windSpeed: hour.windKmh)
         }
         let daily = dailyForecasts(hours: sorted, coordinate: coordinate, timeZone: timeZone)
@@ -133,8 +133,9 @@ public enum MetNorwayDisplay {
             .replacingOccurrences(of: "_night", with: "")
             .replacingOccurrences(of: "_polartwilight", with: "")
         if base.contains("thunder") { return 95 }
-        if base.contains("sleet") { return 68 }
-        if base.contains("snowshowers") { return 85 }
+        if base.contains("sleetshowers") { return base.contains("light") ? 83 : 84 }
+        if base.contains("sleet") { return base.contains("light") ? 68 : 69 }
+        if base.contains("snowshowers") { return base.contains("heavy") ? 86 : 85 }
         if base.contains("heavysnow") { return 75 }
         if base.contains("lightsnow") { return 71 }
         if base.contains("snow") { return 73 }
@@ -151,16 +152,13 @@ public enum MetNorwayDisplay {
         }
     }
 
-    public static func isDay(symbol: String?, time: Date, coordinate: Coordinate, timeZone: TimeZone) -> Bool {
+    /// Only the clear and shower symbols say day or night. For the rest ("cloudy", "rain") the sun does.
+    public static func isDay(symbol: String?, time: Date, coordinate: Coordinate) -> Bool {
         if let symbol {
             if symbol.hasSuffix("_night") { return false }
             if symbol.hasSuffix("_day") { return true }
         }
-        let sun = Astronomy.sunTimes(on: time, coordinate: coordinate, timeZone: timeZone)
-        if let rise = sun.sunrise, let set = sun.sunset {
-            return time >= rise && time < set
-        }
-        return true
+        return Astronomy.isDaylight(at: time, coordinate: coordinate)
     }
 
     private static func covering(_ hours: [Hour], now: Date) -> Hour? {

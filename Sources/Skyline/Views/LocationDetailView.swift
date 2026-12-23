@@ -323,7 +323,7 @@ enum ScrollProbe {
         proxy.scrollTo(dailyID, anchor: .top)
         try? await Task.sleep(for: .seconds(1.5))
         let before = heroMinY
-        store.activeModule = ModuleSelection(module: .conditions, day: report.daily.dropFirst().first?.date)
+        store.activeModule = ModuleSelection(module: .conditions, day: report.tomorrow(at: Date())?.date)
         try? await Task.sleep(for: .seconds(2))
         log(String(format: "duringDetail=%.0f", heroMinY))
         store.activeModule = nil
@@ -397,39 +397,21 @@ struct HeroView: View {
     }
 }
 
-/// An hourly-strip item: a forecast hour or a sunrise/sunset marker (as Apple Weather shows).
-private enum HourItem: Identifiable {
-    case hour(HourlyForecast, isNow: Bool)
-    case sun(Date, sunrise: Bool)
-
-    var id: String {
-        switch self {
-        case .hour(let h, _): "h\(h.time.timeIntervalSince1970)"
-        case .sun(let d, let rise): "\(rise ? "r" : "s")\(d.timeIntervalSince1970)"
-        }
-    }
-    var time: Date {
-        switch self {
-        case .hour(let h, _): h.time
-        case .sun(let d, _): d
-        }
-    }
-}
-
+/// The hourly strip, with sunrise and sunset markers among the hours (as Apple Weather shows).
 struct HourlyCard: View {
     let report: WeatherReport
     let units: DisplayUnits
     var onOpen: () -> Void = {}
 
     var body: some View {
-        let items = makeItems()
+        let columns = report.hourlyColumns(at: Date())
         Button(action: onOpen) {
             // Always labelled; the summary is whole sentences or nothing (UI/UX #18).
             Card(title: "Hourly Forecast", systemImage: "clock", subtitle: headline) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 2) {
-                        ForEach(items) { item in
-                            cell(item).frame(width: 64)
+                        ForEach(columns) { column in
+                            cell(column).frame(width: 64)
                         }
                     }
                     .padding(.vertical, 2)
@@ -440,50 +422,46 @@ struct HourlyCard: View {
     }
 
     @ViewBuilder
-    private func cell(_ item: HourItem) -> some View {
-        switch item {
-        case .hour(let hour, let isNow):
-            VStack(spacing: 8) {
-                Text(isNow ? "Now" : Fmt.hour(hour.time, report.timeZone))
-                    .font(.callout.weight(.semibold))
-                VStack(spacing: 1) {
-                    WeatherSymbol(condition: isNow ? report.current.condition : hour.condition,
-                                  isDay: isNow ? report.current.isDay : hour.isDay)
-                    Text(HourlyDisplay.popText(hour) ?? " ")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(Color(red: 0.55, green: 0.82, blue: 1.0))
-                }
-                Text(units.temperatureString(isNow ? report.current.temperature : hour.temperature, withUnit: true))
-                    .font(.title3.weight(.medium))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-            }
-        case .sun(let time, let sunrise):
-            VStack(spacing: 8) {
-                Text(Fmt.time(time, report.timeZone))
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                Image(systemName: sunrise ? "sunrise.fill" : "sunset.fill")
-                    .symbolRenderingMode(.multicolor)
-                    .font(.system(size: 22))
-                    .frame(height: 27.5)
-                Text(" ").font(.caption2)
-                Text(sunrise ? "Sunrise" : "Sunset")
-                    .font(.callout.weight(.medium))
-            }
+    private func cell(_ column: HourlyColumn) -> some View {
+        switch column {
+        case .now(let hour): hourCell(hour, title: "Now")
+        case .hour(let hour): hourCell(hour, title: Fmt.hour(hour.time, report.timeZone))
+        case .sunrise(let time): sunCell(time, title: "Sunrise", symbol: "sunrise.fill")
+        case .sunset(let time): sunCell(time, title: "Sunset", symbol: "sunset.fill")
         }
     }
 
-    private func makeItems() -> [HourItem] {
-        let hours = report.upcomingHours(count: 25)
-        guard let first = hours.first, let last = hours.last else { return [] }
-        var items: [HourItem] = hours.enumerated().map { .hour($0.element, isNow: $0.offset == 0) }
-        for day in report.daily.prefix(3) {
-            if let r = day.sunrise, r > first.time, r < last.time { items.append(.sun(r, sunrise: true)) }
-            if let s = day.sunset, s > first.time, s < last.time { items.append(.sun(s, sunrise: false)) }
+    private func hourCell(_ hour: HourlyForecast, title: String) -> some View {
+        VStack(spacing: 8) {
+            Text(title)
+                .font(.callout.weight(.semibold))
+            VStack(spacing: 1) {
+                WeatherSymbol(condition: hour.condition, isDay: hour.isDay)
+                Text(HourlyDisplay.popText(hour) ?? " ")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(Color(red: 0.55, green: 0.82, blue: 1.0))
+            }
+            Text(units.temperatureString(hour.temperature, withUnit: true))
+                .font(.title3.weight(.medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
         }
-        return items.sorted { $0.time < $1.time }
+    }
+
+    private func sunCell(_ time: Date, title: String, symbol: String) -> some View {
+        VStack(spacing: 8) {
+            Text(Fmt.time(time, report.timeZone))
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            Image(systemName: symbol)
+                .symbolRenderingMode(.multicolor)
+                .font(.system(size: 22))
+                .frame(height: 27.5)
+            Text(" ").font(.caption2)
+            Text(title)
+                .font(.callout.weight(.medium))
+        }
     }
 
     /// The day's forecast text (first two whole sentences), or nothing.
@@ -521,7 +499,7 @@ struct DailyCard: View {
     var onOpenDay: (Date) -> Void = { _ in }
 
     var body: some View {
-        let days = report.daily
+        let days = report.upcomingDays()
         let low = days.map(\.low).min() ?? 0
         let high = days.map(\.high).max() ?? 1
         Card(title: "\(days.count)-Day Forecast", systemImage: "calendar") {

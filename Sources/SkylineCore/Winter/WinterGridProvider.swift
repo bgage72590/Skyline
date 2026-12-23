@@ -1,7 +1,8 @@
 import Foundation
 
-/// NWS grid fetch shared by the scorecard and the display. The forecast path never awaits this actor:
-/// it reads `overlayIfFresh` and starts `ensure` on a detached task.
+/// NWS grid fetch shared by the scorecard and the display. The forecast path never awaits this actor itself: it reads
+/// `overlayIfFresh`, starts `ensure` on a detached task, and with no overlay in hand gives that task
+/// `WinterConstants.firstLookWait` at most.
 public actor WinterGridProvider {
     private struct Flight {
         var id: UUID

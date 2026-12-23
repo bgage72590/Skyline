@@ -24,9 +24,9 @@ struct OutlookCard: View {
     var onOpen: () -> Void = {}
 
     var body: some View {
-        let days = Array(report.daily.prefix(2))
-        let changes = InsightFormat.changes(report, units: units)
         let now = Date()
+        let days = Array(report.upcomingDays(from: now).prefix(2))
+        let changes = InsightFormat.changes(report, units: units)
         if !days.isEmpty {
             Button(action: onOpen) {
             Card(title: "Forecast Confidence", systemImage: "gauge.with.dots.needle.50percent") {

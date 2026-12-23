@@ -11,6 +11,11 @@ import Foundation
 ///   inside those 2 hours are not used: the nowcast is the better source there.
 /// * An hour is wet when its chance is at least `wetPoP` or its icon is precipitation; rain "ends" only
 ///   when `dryHoursToEnd` dry hours follow in a row (a one-hour lull before 50 % isn't the end).
+/// * MET Norway gives no chances, so there an hour with a precipitation icon or a measurable amount is a
+///   likely one, with no number to print.
+/// * "No rain expected" needs a chance or an amount for every hour it speaks for, and no precipitation icon
+///   among them. Without one the line says the chance is unavailable.
+/// * The word is what falls: snow, sleet and freezing rain are never called rain.
 /// * Hours are named by their END time, the same as the hourly row's columns (Brian, Oct 17): an hourly
 ///   value at T covers the hour ending at T, so "ending around 11 PM" means the 11 PM column is the last
 ///   wet one, and "likely around 10 PM" names the 10 PM column.
@@ -27,12 +32,14 @@ public enum RainTiming {
         /// Raining now, but the hour under way is already dry by the hourly forecast.
         case endingSoon
         case continuing
-        /// Not raining now; `at` is the end of the first likely hour.
-        case starting(at: Date, pop: Int, kind: String)
+        /// Not raining now; `at` is the end of the first likely hour. `pop` is nil when the source has no chances.
+        case starting(at: Date, pop: Int?, kind: String)
         /// The hour under way is already likely.
-        case likelyNow(pop: Int, kind: String)
-        case chance(peak: Int)
-        case none
+        case likelyNow(pop: Int?, kind: String)
+        case chance(peak: Int, kind: String)
+        case none(kind: String)
+        /// Some of the hours ahead have neither a chance nor an amount, so there's no telling.
+        case unavailable(kind: String)
     }
 
     public struct Result: Equatable, Sendable {
@@ -43,14 +50,35 @@ public enum RainTiming {
         /// "small chance" / "no rain" lines, which the headline replaces with its sky-change sentence.
         public var isRain: Bool {
             switch kind {
-            case .chance, .none: false
+            case .chance, .none, .unavailable: false
             default: true
             }
         }
     }
 
     static func isWet(_ h: HourlyForecast) -> Bool {
-        (h.precipitationProbability ?? 0) >= wetPoP || h.condition.isPrecipitation
+        (h.precipitationProbability ?? 0) >= wetPoP || h.condition.isPrecipitation || isMeasurableWithoutAChance(h)
+    }
+
+    static func isLikely(_ h: HourlyForecast) -> Bool {
+        h.precipitationProbability.map { $0 >= likelyPoP } ?? (h.condition.isPrecipitation || isMeasurableWithoutAChance(h))
+    }
+
+    private static func isMeasurableWithoutAChance(_ h: HourlyForecast) -> Bool {
+        h.precipitationProbability == nil && (h.precipitation ?? 0) >= ForecastRainRules.amountMillimetres
+    }
+
+    /// What falls in this hour, for a sentence. The icon says; a chance beside a dry icon goes by temperature.
+    static func word(_ h: HourlyForecast) -> String {
+        h.condition.precipitationWord ?? word(temperatures: [h.temperature])
+    }
+
+    /// What could fall at these temperatures: snow when it stays at or below freezing, rain when it stays too
+    /// warm for snow, and either one in between.
+    static func word(temperatures: [Double]) -> String {
+        guard let low = temperatures.min(), let high = temperatures.max(),
+              low <= ForecastBlender.snowToRainAbove else { return "rain" }
+        return high <= 0 ? "snow" : "rain or snow"
     }
 
     /// True when the nowcast has at least 2 hours of quarters ahead of `now`.
@@ -78,16 +106,29 @@ public enum RainTiming {
             return Result(kind: .continuing, condition: condition)
         }
         let usable = horizon > now ? ahead.filter { $0.time.addingTimeInterval(-3600) >= horizon.addingTimeInterval(-1) } : ahead
-        if let wet = usable.first(where: { ($0.precipitationProbability ?? 0) >= likelyPoP }) {
-            let pop = Int((wet.precipitationProbability ?? 0).rounded())
-            let c = wet.condition
-            let kind = c.category == .snow ? "Snow" : (c.category == .thunderstorm ? "Storms" : "Rain")
-            if wet.time.addingTimeInterval(-3600) <= now { return Result(kind: .likelyNow(pop: pop, kind: kind), condition: condition) }
-            return Result(kind: .starting(at: wet.time, pop: pop, kind: kind), condition: condition)
-        }
-        let peak = Int((usable.compactMap(\.precipitationProbability).max() ?? 0).rounded())
-        return Result(kind: peak >= HourlyDisplay.popCutoff ? .chance(peak: peak) : .none, condition: condition)
+        guard let wet = usable.first(where: isLikely) else { return Result(kind: unlikely(usable), condition: condition) }
+        let pop = wet.precipitationProbability.map { Int($0.rounded()) }
+        let kind = capitalized(word(wet))
+        // The backup sources name hours by their start, so there the hour under way is never one of these.
+        let isNow = wet.time == report.hourUnderWay(at: now)?.time
+        return Result(kind: isNow ? .likelyNow(pop: pop, kind: kind) : .starting(at: wet.time, pop: pop, kind: kind),
+                      condition: condition)
     }
+
+    /// No hour is likely to be wet: a small chance, none, or no telling.
+    private static func unlikely(_ hours: [HourlyForecast]) -> Kind {
+        let icon = hours.first { $0.condition.isPrecipitation }
+        let highest = hours.max { ($0.precipitationProbability ?? -1) < ($1.precipitationProbability ?? -1) }
+        if let highest, let peak = highest.precipitationProbability.map({ Int($0.rounded()) }),
+           peak >= HourlyDisplay.popCutoff || icon != nil {
+            return .chance(peak: peak, kind: word(icon ?? highest))
+        }
+        let kind = word(temperatures: hours.map(\.temperature))
+        let isKnown = !hours.isEmpty && hours.allSatisfy { $0.precipitationProbability != nil || $0.precipitation != nil }
+        return isKnown ? .none(kind: kind) : .unavailable(kind: kind)
+    }
+
+    static func capitalized(_ word: String) -> String { word.prefix(1).uppercased() + word.dropFirst() }
 
     /// The one sentence (no final period), e.g. "Rain ending around 11 PM".
     public static func sentence(_ r: Result, hourLabel: (Date) -> String) -> String {
@@ -96,12 +137,15 @@ public enum RainTiming {
         case .ending(let at): "\(r.condition) ending around \(hourLabel(at))"
         case .endingSoon: "\(r.condition) ending soon"
         case .continuing: "\(r.condition) continuing for the next 12 hours"
-        case let .starting(at, pop, kind): "\(kind) likely around \(hourLabel(at)) (\(pop)%)"
-        case let .likelyNow(pop, kind): "\(kind) likely now (\(pop)%)"
-        case .chance(let peak): "Small chance of rain (\(peak)%) in the next 12 hours"
-        case .none: "No rain expected in the next 12 hours"
+        case let .starting(at, pop, kind): "\(kind) likely around \(hourLabel(at))" + percent(pop)
+        case let .likelyNow(pop, kind): "\(kind) likely now" + percent(pop)
+        case let .chance(peak, kind): "Small chance of \(kind)\(percent(peak)) in the next 12 hours"
+        case .none(let kind): "No \(kind) expected in the next 12 hours"
+        case .unavailable(let kind): "Chance of \(kind) unavailable right now"
         }
     }
+
+    private static func percent(_ pop: Int?) -> String { pop.map { " (\($0)%)" } ?? "" }
 
     public static func text(_ report: WeatherReport, now: Date, hourLabel: (Date) -> String) -> String? {
         next(report, now: now).map { sentence($0, hourLabel: hourLabel) }
