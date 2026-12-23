@@ -118,10 +118,18 @@ enum AppActions {
     static var openMainWindow: (() -> Void)?
     /// `showSettingsWindow:` does not present Settings when Skyline has no window.
     static var openSettings: (() -> Void)?
+    /// Closes the main window even with a sheet on it. Set by the main window.
+    static var dismissMainWindow: (() -> Void)?
 
     static func register(_ openWindow: OpenWindowAction, _ openSettings: OpenSettingsAction) {
         openMainWindow = { openWindow(id: SceneID.main) }
         self.openSettings = { openSettings() }
+    }
+
+    static func register(_ dismissWindow: DismissWindowAction) {
+        dismissMainWindow = {
+            withTransaction(\.dismissBehavior, .destructive) { dismissWindow(id: SceneID.main) }
+        }
     }
 
     /// Regular policy first, then the registered opener. An accessory app will not show a reused
@@ -143,7 +151,7 @@ enum AppActions {
         }
     }
 
-    private static var mainWindowIsOnScreen: Bool {
+    static var mainWindowIsOnScreen: Bool {
         NSApp.windows.contains { window in
             guard window.isVisible else { return false }
             let id = window.identifier?.rawValue ?? ""
