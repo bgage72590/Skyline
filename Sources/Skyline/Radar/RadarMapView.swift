@@ -1492,8 +1492,14 @@ final class RadarLayerView: NSView {
         let smooth = !filterIsRaw(g.frames[i])
         let centre = MKMapPoint(x: visible.x + visible.width / 2, y: visible.y + visible.height / 2).coordinate
         let pointMeters = visible.width / viewWidth * RadarRenderRequest.metersPerMapPoint(latitude: centre.latitude)
-        let dataMeters = g.scans[i]?.sweep?.gateSpacingMeters
-            ?? (g.scans[i]?.field.map { $0.spec.delta * 111_000 * cos(centre.latitude * .pi / 180) } ?? 1_000)
+        // Split into typed steps: the one-line form timed out the macOS type checker.
+        let scan = g.scans[i]
+        let sweepMeters: Double? = scan?.sweep?.gateSpacingMeters
+        var fieldMeters: Double = 1_000
+        if let field = scan?.field {
+            fieldMeters = field.spec.delta * 111_000 * cos(centre.latitude * .pi / 180)
+        }
+        let dataMeters = sweepMeters ?? fieldMeters
         let scale = Double(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
         // A moving loop paints at most one pixel per point and under the playback cap. Pausing or
         // finishing a scrub paints the frame on screen at the still-frame scale. Play pressed while
