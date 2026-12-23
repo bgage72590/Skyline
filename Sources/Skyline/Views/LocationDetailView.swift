@@ -9,6 +9,9 @@ import SkylineCore
 /// * Narrow windows: one scrolling column with the inline radar card (expand button) and module
 ///   detail as a sheet-style panel.
 ///
+/// The view stays when the city changes, and so does the wide layout's map: it moves to the new city. What has to
+/// start fresh (the column and its scroll position, a question, the loading text) resets by `location.id`.
+///
 /// The width breakpoint is applied on the next main-queue turn and only when it actually flips, so a
 /// geometry change can never write observed state inside a layout pass.
 struct LocationDetailView: View {
@@ -22,8 +25,10 @@ struct LocationDetailView: View {
     @State private var widthBox = WidthBox()
     @FocusState private var contentFocused: Bool
     /// Lives on this view, not in the lazy forecast stack, so a scroll doesn't drop the answer.
-    /// The view's identity includes the location, so switching cities starts a fresh question.
+    /// Replaced when the city changes: a fresh question.
     @State private var askSkyline = AskSkylineModel()
+    /// The wide layout's map exists, so it is worth keeping for a city whose forecast is still loading.
+    @State private var hasMap = false
 
     static let wideOn: CGFloat = 1000
     static let wideOff: CGFloat = 960
@@ -32,24 +37,30 @@ struct LocationDetailView: View {
         let report = store.reports[location.id]
         ZStack {
             LivingBackground(report: report)
-            if let report {
-                if isWide { wideLayout(report) } else { narrowLayout(report) }
-            } else if let error = store.errors[location.id] {
-                VStack(spacing: 12) {
-                    Image(systemName: error.hasPrefix("You’re offline") ? "wifi.slash" : "exclamationmark.icloud")
-                        .font(.system(size: 44))
-                    Text("Couldn’t load weather for \(location.name)").font(.title3)
-                    Text(error).font(.callout)
-                    Text("Skyline will try again automatically.").font(.caption).foregroundStyle(Glass.secondaryText)
-                    Button("Try Again") { Task { await store.load(location, force: true) } }
-                        .disabled(store.isLoading(location))
+            if isWide, report != nil || hasMap {
+                wideLayout(report)
+            } else if let report {
+                narrowLayout(report)
+            }
+            if report == nil {
+                if let error = store.errors[location.id] {
+                    VStack(spacing: 12) {
+                        Image(systemName: error.hasPrefix("You’re offline") ? "wifi.slash" : "exclamationmark.icloud")
+                            .font(.system(size: 44))
+                        Text("Couldn’t load weather for \(location.name)").font(.title3)
+                        Text(error).font(.callout)
+                        Text("Skyline will try again automatically.").font(.caption).foregroundStyle(Glass.secondaryText)
+                        Button("Try Again") { Task { await store.load(location, force: true) } }
+                            .disabled(store.isLoading(location))
+                    }
+                    .multilineTextAlignment(.center)
+                    .padding(24)
+                    .glassCard(cornerRadius: 18)
+                    .foregroundStyle(.white)
+                } else {
+                    LoadingStateView(location: location)
+                        .id(location.id)
                 }
-                .multilineTextAlignment(.center)
-                .padding(24)
-                .glassCard(cornerRadius: 18)
-                .foregroundStyle(.white)
-            } else {
-                LoadingStateView(location: location)
             }
         }
         // Old or offline data says so (overlay: never resizes the forecast column or the map).
@@ -99,6 +110,7 @@ struct LocationDetailView: View {
         .environment(\.isWideLayout, isWide)
         .navigationTitle(location.isCurrentLocation ? "My Location" : location.name)
         .task(id: location.id) { await store.load(location) }
+        .onChange(of: location.id) { askSkyline = AskSkylineModel() }
         // Keyboard: the detail area can take focus (⌘⇧F). Space (play/pause radar) is handled by an
         // in-app key monitor (AppActions.installSpaceShortcut) so it works without focus but never
         // while typing in the search field.
@@ -119,26 +131,30 @@ struct LocationDetailView: View {
 
     // MARK: Wide
 
-    private func wideLayout(_ report: WeatherReport) -> some View {
-        let pin = store.units.temperatureString(report.current.temperature, withUnit: true)
+    /// Without a report only the map is there, unseen behind the loading text: taking it down would build another one a
+    /// moment later.
+    private func wideLayout(_ report: WeatherReport?) -> some View {
+        let pin = report.map { store.units.temperatureString($0.current.temperature, withUnit: true) }
         let showColumn = !store.radarExpanded
         // Forecast column next to the sidebar, the large radar on the far right.
-        // The forecast column is ALWAYS in the view tree (same identity), so opening/closing a module
+        // With a forecast, the column is ALWAYS in the view tree (same identity), so opening/closing a module
         // detail or expanding the radar never rebuilds its ScrollView and the scroll position survives:
         // the detail is laid over it, and "expanded radar" collapses the slot to zero width (clipped)
         // while the column keeps its own fixed 420 pt layout inside.
         let detailOpen = store.activeModule != nil
         return HStack(spacing: 0) {
             ZStack(alignment: .top) {
-                ForecastColumn(report: report, location: location, radarNamespace: radarNamespace,
-                               showsRadarCard: false, onOpen: open, ask: askSkyline)
-                    .opacity(detailOpen ? 0 : 1)
-                    .allowsHitTesting(!detailOpen)
-                    .accessibilityHidden(detailOpen)
-                if let selection = store.activeModule {
-                    ModuleDetailView(report: report, selection: selection, inspector: true)
-                        .id(selection.id + (selection.day.map { "\($0.timeIntervalSince1970)" } ?? ""))
-                        .transition(.move(edge: .leading).combined(with: .opacity))
+                if let report {
+                    ForecastColumn(report: report, location: location, radarNamespace: radarNamespace,
+                                   showsRadarCard: false, onOpen: open, ask: askSkyline)
+                        .opacity(detailOpen ? 0 : 1)
+                        .allowsHitTesting(!detailOpen)
+                        .accessibilityHidden(detailOpen)
+                    if let selection = store.activeModule {
+                        ModuleDetailView(report: report, selection: selection, inspector: true)
+                            .id(selection.id + (selection.day.map { "\($0.timeIntervalSince1970)" } ?? ""))
+                            .transition(.move(edge: .leading).combined(with: .opacity))
+                    }
                 }
             }
             .frame(width: columnWidth)
@@ -152,13 +168,24 @@ struct LocationDetailView: View {
             .transaction(value: showColumn) { $0.animation = nil }
             .opacity(showColumn ? 1 : 0)
             .allowsHitTesting(showColumn)
-            RadarPanel(location: location, pinText: pin, alerts: report.activeAlerts(),
+            RadarPanel(location: location, pinText: pin, alerts: report?.activeAlerts() ?? [],
                        mapOverscan: 0)
                 .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
                 .transaction(value: showColumn) { $0.animation = nil }
+                .onAppear { hasMap = true }
+                .onDisappear { hasMap = false }
+                // The map asked for its pictures when the city changed. If that failed as well (offline), ask again now
+                // that the forecast got through; the next regular try can be a minute away.
+                .onChange(of: report == nil) {
+                    let radar = store.radar
+                    if report != nil, radar.frames.isEmpty, !radar.isLoadingIndex { Task { await radar.loadFrames() } }
+                }
         }
         .padding(14)
         .foregroundStyle(.white)
+        .opacity(report == nil ? 0 : 1)
+        .allowsHitTesting(report != nil)
+        .accessibilityHidden(report == nil)
     }
 
     // MARK: Narrow
@@ -309,6 +336,7 @@ struct ForecastColumn: View {
         }
         }
         .foregroundStyle(.white)
+        .id(location.id) // a new city starts at the top, with nothing left open
     }
 }
 
@@ -339,7 +367,7 @@ enum ScrollProbe {
         proxy.scrollTo(dailyID, anchor: .top)
         try? await Task.sleep(for: .seconds(1.5))
         let before = heroMinY
-        store.activeModule = ModuleSelection(module: .conditions, day: report.daily.dropFirst().first?.date)
+        store.activeModule = ModuleSelection(module: .conditions, day: report.tomorrow(at: Date())?.date)
         try? await Task.sleep(for: .seconds(2))
         log(String(format: "duringDetail=%.0f", heroMinY))
         store.activeModule = nil
@@ -413,39 +441,21 @@ struct HeroView: View {
     }
 }
 
-/// An hourly-strip item: a forecast hour or a sunrise/sunset marker (as Apple Weather shows).
-private enum HourItem: Identifiable {
-    case hour(HourlyForecast, isNow: Bool)
-    case sun(Date, sunrise: Bool)
-
-    var id: String {
-        switch self {
-        case .hour(let h, _): "h\(h.time.timeIntervalSince1970)"
-        case .sun(let d, let rise): "\(rise ? "r" : "s")\(d.timeIntervalSince1970)"
-        }
-    }
-    var time: Date {
-        switch self {
-        case .hour(let h, _): h.time
-        case .sun(let d, _): d
-        }
-    }
-}
-
+/// The hourly strip, with sunrise and sunset markers among the hours (as Apple Weather shows).
 struct HourlyCard: View {
     let report: WeatherReport
     let units: DisplayUnits
     var onOpen: () -> Void = {}
 
     var body: some View {
-        let items = makeItems()
+        let columns = report.hourlyColumns(at: Date())
         Button(action: onOpen) {
             // Always labelled; the summary is whole sentences or nothing (UI/UX #18).
             Card(title: "Hourly Forecast", systemImage: "clock", subtitle: headline) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 2) {
-                        ForEach(items) { item in
-                            cell(item).frame(width: 64)
+                        ForEach(columns) { column in
+                            cell(column).frame(width: 64)
                         }
                     }
                     .padding(.vertical, 2)
@@ -456,50 +466,46 @@ struct HourlyCard: View {
     }
 
     @ViewBuilder
-    private func cell(_ item: HourItem) -> some View {
-        switch item {
-        case .hour(let hour, let isNow):
-            VStack(spacing: 8) {
-                Text(isNow ? "Now" : Fmt.hour(hour.time, report.timeZone))
-                    .font(.callout.weight(.semibold))
-                VStack(spacing: 1) {
-                    WeatherSymbol(condition: isNow ? report.current.condition : hour.condition,
-                                  isDay: isNow ? report.current.isDay : hour.isDay)
-                    Text(HourlyDisplay.popText(hour) ?? " ")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(Color(red: 0.55, green: 0.82, blue: 1.0))
-                }
-                Text(units.temperatureString(isNow ? report.current.temperature : hour.temperature, withUnit: true))
-                    .font(.title3.weight(.medium))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-            }
-        case .sun(let time, let sunrise):
-            VStack(spacing: 8) {
-                Text(Fmt.time(time, report.timeZone))
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                Image(systemName: sunrise ? "sunrise.fill" : "sunset.fill")
-                    .symbolRenderingMode(.multicolor)
-                    .font(.system(size: 22))
-                    .frame(height: 27.5)
-                Text(" ").font(.caption2)
-                Text(sunrise ? "Sunrise" : "Sunset")
-                    .font(.callout.weight(.medium))
-            }
+    private func cell(_ column: HourlyColumn) -> some View {
+        switch column {
+        case .now(let hour): hourCell(hour, title: "Now")
+        case .hour(let hour): hourCell(hour, title: Fmt.hour(hour.time, report.timeZone))
+        case .sunrise(let time): sunCell(time, title: "Sunrise", symbol: "sunrise.fill")
+        case .sunset(let time): sunCell(time, title: "Sunset", symbol: "sunset.fill")
         }
     }
 
-    private func makeItems() -> [HourItem] {
-        let hours = report.upcomingHours(count: 25)
-        guard let first = hours.first, let last = hours.last else { return [] }
-        var items: [HourItem] = hours.enumerated().map { .hour($0.element, isNow: $0.offset == 0) }
-        for day in report.daily.prefix(3) {
-            if let r = day.sunrise, r > first.time, r < last.time { items.append(.sun(r, sunrise: true)) }
-            if let s = day.sunset, s > first.time, s < last.time { items.append(.sun(s, sunrise: false)) }
+    private func hourCell(_ hour: HourlyForecast, title: String) -> some View {
+        VStack(spacing: 8) {
+            Text(title)
+                .font(.callout.weight(.semibold))
+            VStack(spacing: 1) {
+                WeatherSymbol(condition: hour.condition, isDay: hour.isDay)
+                Text(HourlyDisplay.popText(hour) ?? " ")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(Color(red: 0.55, green: 0.82, blue: 1.0))
+            }
+            Text(units.temperatureString(hour.temperature, withUnit: true))
+                .font(.title3.weight(.medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
         }
-        return items.sorted { $0.time < $1.time }
+    }
+
+    private func sunCell(_ time: Date, title: String, symbol: String) -> some View {
+        VStack(spacing: 8) {
+            Text(Fmt.time(time, report.timeZone))
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            Image(systemName: symbol)
+                .symbolRenderingMode(.multicolor)
+                .font(.system(size: 22))
+                .frame(height: 27.5)
+            Text(" ").font(.caption2)
+            Text(title)
+                .font(.callout.weight(.medium))
+        }
     }
 
     /// The day's forecast text (first two whole sentences), or nothing.
@@ -537,7 +543,7 @@ struct DailyCard: View {
     var onOpenDay: (Date) -> Void = { _ in }
 
     var body: some View {
-        let days = report.daily
+        let days = report.upcomingDays()
         let low = days.map(\.low).min() ?? 0
         let high = days.map(\.high).max() ?? 1
         Card(title: "\(days.count)-Day Forecast", systemImage: "calendar") {

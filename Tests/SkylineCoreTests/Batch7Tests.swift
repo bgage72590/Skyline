@@ -38,7 +38,7 @@ final class Batch7Tests: XCTestCase {
     // MARK: L4 My Location
 
     func testOnlyResultsForTheCurrentFixApply() {
-        let a = Coordinate(latitude: 41.14, longitude: -73.26), b = Coordinate(latitude: 41.30, longitude: -73.00)
+        let a = Coordinate(latitude: 39.95, longitude: -75.17), b = Coordinate(latitude: 40.11, longitude: -74.91)
         XCTAssertTrue(CurrentLocationGuard.isCurrent(a, current: a))
         XCTAssertFalse(CurrentLocationGuard.isCurrent(a, current: b), "moved meanwhile: the old answer is dropped")
         XCTAssertFalse(CurrentLocationGuard.isCurrent(a, current: nil))

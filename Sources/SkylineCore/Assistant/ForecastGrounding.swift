@@ -43,6 +43,13 @@ public enum ForecastGrounding {
         cal.timeZone = timeZone
         return cal
     }
+
+    /// An hour on the clock: 9 is 9 AM, even on a day the clocks change, when it isn't nine hours after midnight.
+    /// Hours past 23 run into the next day, so 30 is 6 AM, and -6 is 6 PM the day before.
+    static func time(_ hour: Int, on day: Date, _ cal: Calendar) -> Date? {
+        let clock = (hour % 24 + 24) % 24
+        return cal.date(byAdding: .day, value: (hour - clock) / 24, to: day).flatMap { cal.date(bySettingHour: clock, minute: 0, second: 0, of: $0) }
+    }
 }
 
 /// Hour and weekday labels with a fixed English clock, so an answer does not depend on the Mac's locale.

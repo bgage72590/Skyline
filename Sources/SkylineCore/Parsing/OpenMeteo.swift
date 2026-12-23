@@ -28,6 +28,16 @@ public enum ForecastModel: String, CaseIterable, Codable, Sendable {
     public static func models(inCONUS: Bool) -> [ForecastModel] {
         inCONUS ? [.bestMatch, .hrrr, .rrfs, .ecmwf, .gfs, .icon] : [.bestMatch, .ecmwf, .gfs, .icon]
     }
+
+    /// What to ask for, in order, once Open-Meteo has refused a request for `models`. It refuses all of it over one
+    /// name it no longer knows, and the status doesn't say which. So each model is left out by turns (the newest and
+    /// most local first, as the likeliest to be renamed), then both regional ones, then everything but best_match.
+    static func smallerRequests(than models: [ForecastModel]) -> [[ForecastModel]] {
+        let suspects: [Set<ForecastModel>] = [[.rrfs], [.hrrr], [.icon], [.ecmwf], [.gfs], [.rrfs, .hrrr]]
+        let others = Set(models).subtracting([.bestMatch])
+        return (suspects.filter { $0.isStrictSubset(of: others) } + [others]).filter { !$0.isEmpty }
+            .map { left in models.filter { !left.contains($0) } }
+    }
 }
 
 /// Raw Open-Meteo `/v1/forecast` response with `timeformat=unixtime` and one or more `models`.
@@ -138,31 +148,44 @@ public struct OpenMeteoResponse: Codable, Sendable {
         }
     }
 
+    /// Without the numbers that can't be right (`ForecastBlender.limits`). One of those, or a gap, in the
+    /// temperature is no reason to lose the whole forecast: the blend has its own for now, so the nearest hour's
+    /// stands in.
     public func currentConditions() -> CurrentConditions? {
-        guard let c = current, let t = c.temperature_2m else { return nil }
+        guard let c = current else { return nil }
+        func possible(_ value: Double?, _ variable: String) -> Double? { ForecastBlender.possible(value, variable) }
+        guard let t = possible(c.temperature_2m, "temperature_2m") ?? hourlyTemperature(near: c.time) else { return nil }
         return CurrentConditions(
             time: Date(timeIntervalSince1970: c.time),
             temperature: t,
-            apparentTemperature: c.apparent_temperature ?? t,
-            humidity: c.relative_humidity_2m ?? 0,
-            dewPoint: c.dew_point_2m,
-            weatherCode: Int(c.weather_code ?? 3),
+            apparentTemperature: possible(c.apparent_temperature, "apparent_temperature") ?? t,
+            humidity: possible(c.relative_humidity_2m, "relative_humidity_2m"),
+            dewPoint: possible(c.dew_point_2m, "dew_point_2m"),
+            weatherCode: Int(possible(c.weather_code, "weather_code") ?? 3),
             isDay: (c.is_day ?? 1) >= 1,
-            precipitation: c.precipitation ?? 0,
-            cloudCover: c.cloud_cover,
-            pressure: c.pressure_msl,
-            windSpeed: c.wind_speed_10m ?? 0,
-            windDirection: c.wind_direction_10m,
-            windGust: c.wind_gusts_10m,
-            visibility: c.visibility,
-            uvIndex: c.uv_index)
+            precipitation: possible(c.precipitation, "precipitation"),
+            cloudCover: possible(c.cloud_cover, "cloud_cover"),
+            pressure: possible(c.pressure_msl, "pressure_msl"),
+            windSpeed: possible(c.wind_speed_10m, "wind_speed_10m"),
+            windDirection: possible(c.wind_direction_10m, "wind_direction_10m"),
+            windGust: possible(c.wind_gusts_10m, "wind_gusts_10m"),
+            visibility: possible(c.visibility, "visibility"),
+            uvIndex: possible(c.uv_index, "uv_index"))
+    }
+
+    /// best_match's temperature at the hour nearest `time`, at most an hour away.
+    private func hourlyTemperature(near time: Double) -> Double? {
+        let gaps = hourlyTimes.map { abs($0.timeIntervalSince1970 - time) }
+        guard let gap = gaps.min(), gap <= 3600, let i = gaps.firstIndex(of: gap),
+              let column = hourlyColumn("temperature_2m", model: .bestMatch), i < column.count else { return nil }
+        return ForecastBlender.possible(column[i], "temperature_2m")
     }
 
     public func minutelyPrecipitation() -> [MinutelyPrecipitation] {
         guard let times = minutely15?["time"],
               let values = Self.column(minutely15, "precipitation", .bestMatch) else { return [] }
         return zip(times, values).compactMap { t, v in
-            guard let t, let v else { return nil }
+            guard let t, let v = ForecastBlender.possible(v, "precipitation") else { return nil }
             return MinutelyPrecipitation(time: Date(timeIntervalSince1970: t), precipitation: v)
         }
     }

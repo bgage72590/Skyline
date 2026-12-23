@@ -11,7 +11,7 @@ import Foundation
 /// scoring, by `collapsedForScoring`, from the full set every time, so the result never depends on merge
 /// order either. A reset ("Reset Accuracy Data") drops records issued before it everywhere.
 public enum AccuracySync {
-    /// Only the most recent pairs travel (each Mac keeps its own 90-day history locally).
+    /// Only the most recent pairs travel (each Mac keeps its own 45-day history locally).
     public static let windowDays = 30.0
     /// Hard cap on synced pairs (~470 bytes each), newest kept.
     public static let maxRecords = 15_000

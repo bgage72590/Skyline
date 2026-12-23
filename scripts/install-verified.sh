@@ -14,8 +14,15 @@
 #   ~/bin/skyline-install                 # installs from iCloud Drive/Skyline/Skyline.zip
 #   ~/bin/skyline-install path/to/Skyline.zip | path/to/Skyline.app
 #   ~/bin/skyline-install --verify-only path/to/Skyline.app   # check only, install nothing
+#   ~/bin/skyline-install --allow-downgrade [zip]   # put an older build back without being asked
 #   ~/bin/skyline-install --newer-than 123 [zip]   # used by Skyline's "Update Skyline…": refuse to downgrade
 #   ~/bin/skyline-install --no-relaunch ...        # unsupported: exits 2, destination untouched
+# Skyline adds these to its own updates (InstallCommand in AutoUpdate.swift):
+#   --app-pid 123        that process stays open until the new copy is ready to go in, then quits
+#   --result-log FILE    why it failed, put there before Skyline opens again
+#   --quiet-relaunch     an automatic update: open Skyline again without its window
+# Exit codes: 0 installed, 1 refused or put back, 2 usage, 3 not newer, 4 another install is running,
+# 5 Skyline didn't close for this update.
 # Skyline.app also carries a baked copy (Contents/Resources/install-verified.sh), covered by its signature.
 # scripts/bake-installer.sh writes the bundle id and the Neo leaf for the main or share variant.
 #
@@ -35,7 +42,8 @@
 # SKYLINE_CODESIGN, SKYLINE_ZIPINFO, SKYLINE_BRCTL, SKYLINE_STAT, SKYLINE_SHASUM, SKYLINE_OSASCRIPT,
 # SKYLINE_PGREP, SKYLINE_PKILL, SKYLINE_OPEN, SKYLINE_DOWNLOAD_TIMEOUT, SKYLINE_POLL_INTERVAL,
 # SKYLINE_QUIT_TIMEOUT, SKYLINE_QUIT_POLLS, SKYLINE_QUIT_POLL_INTERVAL, SKYLINE_PS,
-# SKYLINE_START_PROBE, SKYLINE_PROBE_TIMEOUT, SKYLINE_HEALTH_TIMEOUT, SKYLINE_PLISTBUDDY.
+# SKYLINE_START_PROBE, SKYLINE_PROBE_TIMEOUT, SKYLINE_HEALTH_TIMEOUT, SKYLINE_PLISTBUDDY,
+# SKYLINE_HANDOFF_TIMEOUT, SKYLINE_CONFIRM_TIMEOUT.
 # SKYLINE_PGREP and SKYLINE_PKILL are accepted and ignored. The installer never matches by process name.
 
 plist_get() {
@@ -65,15 +73,16 @@ PY
 
 acquire_lock() {
   if [[ -z "${LOCK_BASENAME:-}" ]]; then
-    if [[ "${BUNDLE_ID:-}" == "com.briangage.Skyline.share" ]]; then
-      LOCK_BASENAME="skyline-share-install.lock"
-    else
-      LOCK_BASENAME="skyline-install.lock"
-    fi
+    # The same names as InstallCommand.lockName in the app, which looks in this folder.
+    case "${BUNDLE_ID:-}" in
+      com.briangage.Skyline.share) LOCK_BASENAME="skyline-share-install.lock" ;;
+      com.briangage.Skyline.qa) LOCK_BASENAME="skyline-qa-install.lock" ;;
+      *) LOCK_BASENAME="skyline-install.lock" ;;
+    esac
   fi
   LOCK="${SKYLINE_LOCK_DIR:-${TMPDIR:-/tmp}/$LOCK_BASENAME}"
   case "$LOCK" in
-    */skyline-install.lock|*/skyline-share-install.lock) ;;
+    */skyline-install.lock|*/skyline-share-install.lock|*/skyline-qa-install.lock) ;;
     *) echo "Refusing to lock $LOCK; nothing changed." >&2; exit 4 ;;
   esac
   local attempt=0
@@ -281,19 +290,118 @@ wait_for_health() {
   done
 }
 
+# True when build $1 is older than build $2. A build that can't be read counts as older.
+is_older_build() {
+  [[ "$1" =~ ^[0-9]+$ ]] || return 0
+  [[ "$2" =~ ^[0-9]+$ ]] || return 1
+  (( 10#$1 < 10#$2 ))
+}
 
-# One open of the destination path. Never `open -a`. Runs only after this attempt has quit the
-# running copy and has not swapped. A destination whose bundle id is not this one is left alone.
-reopen_preswap() {
-  [[ "${QUIT_STARTED:-0}" == 1 ]] || return 0
-  [[ "${NO_RELAUNCH:-0}" == 1 || "${PREFLIGHT:-0}" == 1 || "${VERIFY_ONLY:-0}" == 1 ]] && return 0
-  [[ "${SWAPPED:-0}" == 1 ]] && return 0
-  [[ -n "${DEST:-}" && -d "$DEST" ]] || return 0
-  local existing_id open_bin
-  existing_id="$(plist_get CFBundleIdentifier "$DEST/Contents/Info.plist")"
-  [[ "$existing_id" == "${BUNDLE_ID:-}" ]] || return 0
-  open_bin="${OPEN_CMD:-${SKYLINE_OPEN:-/usr/bin/open}}"
-  "$open_bin" "$DEST" || true
+# Skyline's own updates never go back a build. By hand it's allowed, but only when you say so.
+check_direction() {
+  local have answer=""
+  [[ -d "$DEST" ]] || return 0
+  have="$(plist_get CFBundleVersion "$DEST/Contents/Info.plist")"
+  have="${have:-unknown}"
+  if ! is_older_build "$NEW_BUILD" "$have"; then
+    [[ "$AUTO" == 1 ]] || echo "This Mac has build $have. Installing build $NEW_BUILD."
+    return 0
+  fi
+  if [[ "$AUTO" == 1 ]]; then
+    echo "Not newer: build ${NEW_BUILD:-missing} vs installed $have; nothing changed." >&2
+    exit 3
+  fi
+  echo "WARNING: this is an older Skyline. This Mac has build $have, and this is build ${NEW_BUILD:-unknown}." >&2
+  if [[ "$ALLOW_DOWNGRADE" == 1 ]]; then
+    echo "Going back to it, because of --allow-downgrade." >&2
+    return 0
+  fi
+  if [[ -t 0 ]]; then
+    # No answer means no. The question holds the install lock, so it can't wait for ever.
+    read -r -t "${SKYLINE_CONFIRM_TIMEOUT:-300}" -p "Install the older build anyway? Type y or n, then press Return: " answer \
+      || { answer=""; echo >&2; }
+    [[ "$answer" == [yY]* ]] && return 0
+  else
+    echo "To install it anyway, run this again with --allow-downgrade." >&2
+  fi
+  echo "Kept build $have; nothing changed." >&2
+  exit 3
+}
+
+# For a download that isn't what Brian's Mac published. Everything else in that folder came the same way, so
+# none of it is a way out. "syncing" is for a mismatch that iCloud can cause by itself.
+warn_untrusted() {
+  if [[ "${1:-}" == syncing ]]; then
+    echo "iCloud may still be bringing in the new version, so wait a few minutes and try again. If this keeps happening:" >&2
+  fi
+  echo "Don't open anything in the folder it came from, including Install Skyline.command. Someone may have changed it." >&2
+  if [[ "$IS_SHARE" == 1 ]]; then
+    echo "Ask Brian to publish Skyline again." >&2
+  else
+    echo "Use Update Skyline.command on the build Mac. It builds Skyline from GitHub and can publish it again." >&2
+  fi
+}
+
+# Opens the app at DEST by its path, never with `open -a`. macOS can refuse for a moment after the old copy
+# quits, so this tries again. After an automatic update the window stays shut: an open one stops the next update.
+open_dest() {
+  local open_bin="${OPEN_CMD:-${SKYLINE_OPEN:-/usr/bin/open}}" attempt
+  for attempt in 1 2 3; do
+    if (( attempt > 1 )); then
+      sleep "${SKYLINE_POLL_INTERVAL:-1}"
+      # It opened after all. Asking again would bring up its window.
+      [[ -z "$(app_pids)" ]] || return 0
+    fi
+    if [[ "${QUIET_RELAUNCH:-0}" == 1 ]]; then
+      "$open_bin" -g "$DEST" --args -SkylineLaunchKind update && return 0
+    else
+      "$open_bin" "$DEST" && return 0
+    fi
+  done
+  return 1
+}
+
+# This run closed Skyline and didn't open the new copy, so open the one that's there. Skyline reads the reason
+# as it opens, so the reason goes first. A destination whose bundle id is not this one is left alone.
+reopen_after_failure() {
+  [[ "${APP_CLOSED:-0}" == 1 && -d "${DEST:-}" ]] || return 0
+  [[ "$(plist_get CFBundleIdentifier "$DEST/Contents/Info.plist")" == "$BUNDLE_ID" ]] || return 0
+  if [[ -n "$RESULT_LOG" && -f "$RESULT_LOG.partial" ]]; then
+    mv -f "$RESULT_LOG.partial" "$RESULT_LOG"
+  fi
+  open_dest || echo "Skyline couldn't be opened again. Open it from $(dirname "$DEST")." >&2
+}
+
+# Skyline stays open until the new copy has passed every check. Then this puts `ready` in the lock folder, and
+# Skyline renames it: `go` means it is quitting, `wait` means it's in use. Only one rename can win, so Skyline
+# never quits for an update that has given up on it.
+hand_over() {
+  local limit=$(( ${SKYLINE_HANDOFF_TIMEOUT:-20} * 10 )) ticks=0
+  printf '%s\n' "$APP_PID" > "$LOCK/ready"
+  while [[ -e "$LOCK/ready" ]]; do
+    if (( ticks >= limit )) || ! kill -0 "$APP_PID" 2>/dev/null; then
+      mv "$LOCK/ready" "$LOCK/withdrawn" 2>/dev/null || true
+      break
+    fi
+    sleep 0.1
+    ticks=$((ticks + 1))
+  done
+  if [[ ! -e "$LOCK/go" ]]; then
+    if [[ -e "$LOCK/wait" ]]; then
+      echo "Skyline is in use, so the update will wait; nothing changed." >&2
+    elif kill -0 "$APP_PID" 2>/dev/null; then
+      echo "Skyline didn't answer in time, so the update stopped; nothing changed." >&2
+    else
+      echo "Skyline was closed before the update was ready; nothing changed." >&2
+    fi
+    exit 5
+  fi
+  APP_CLOSED=1
+  ticks=0
+  while kill -0 "$APP_PID" 2>/dev/null && (( ticks < limit )); do
+    sleep 0.1
+    ticks=$((ticks + 1))
+  done
 }
 
 cleanup() {
@@ -302,11 +410,7 @@ cleanup() {
   if [[ "${MOVED_ASIDE:-0}" == 1 && ! -e "$DEST" && -n "${BACKUP:-}" && -e "$BACKUP" ]]; then
     mv "$BACKUP" "$DEST"
   fi
-  # Quit happens only after the stage and the probe succeed. A failure after that quit, and before
-  # the swap, has to bring the app back. Rollback and the success path open on their own.
-  if [[ "$rc" -ne 0 && "$rc" -ne 4 ]]; then
-    reopen_preswap
-  fi
+  reopen_after_failure
   remove_owned_dir "${TMP:-}" tmp
   remove_owned_dir "${STAGE_PARENT:-}" stage
   release_lock
@@ -416,7 +520,7 @@ probe_stage() {
 }
 
 rollback() {
-  local why="$1" open_bin
+  local why="$1"
   echo "Install failed ($why); previous version restored." >&2
   quit_by_path || true
   if [[ -n "${BACKUP:-}" && -e "$BACKUP" ]]; then
@@ -426,10 +530,7 @@ rollback() {
   fi
   MOVED_ASIDE=0
   record_bad_build "${EXPECT_BUILD:-}"
-  open_bin="${OPEN_CMD:-${SKYLINE_OPEN:-/usr/bin/open}}"
-  if [[ "${NO_RELAUNCH:-0}" != 1 && -d "$DEST" ]]; then
-    "$open_bin" "$DEST" || true
-  fi
+  APP_CLOSED=1
 }
 
 # Sourcing stops here. Executing continues into the install.
@@ -456,11 +557,6 @@ SHARE_BUNDLE_ID="com.briangage.Skyline.share"
 IS_SHARE=0
 if [[ "$BUNDLE_ID" == "$SHARE_BUNDLE_ID" ]]; then
   IS_SHARE=1
-fi
-if [[ "$IS_SHARE" == 1 ]]; then
-  LOCK_BASENAME="skyline-share-install.lock"
-else
-  LOCK_BASENAME="skyline-install.lock"
 fi
 
 DITTO="${SKYLINE_DITTO:-/usr/bin/ditto}"
@@ -494,12 +590,17 @@ MATCHED_REQUIREMENT=""
 STAGE_PARENT=""
 BACKUP=""
 MOVED_ASIDE=0
-SWAPPED=0
 LOCK=""
+LOCK_BASENAME=""
 LOCK_HELD=0
 SWAP_AT=""
-QUIT_STARTED=0
 AUTO=0
+ALLOW_DOWNGRADE=0
+APP_PID=""
+RESULT_LOG=""
+QUIET_RELAUNCH=0
+# 1 from the moment this run closes Skyline until a copy is open again.
+APP_CLOSED=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -508,6 +609,10 @@ while [[ $# -gt 0 ]]; do
     --no-relaunch) NO_RELAUNCH=1; shift ;;
     --newer-than) NEWER_THAN="${2:-}"; shift 2 ;;
     --expect-build) EXPECT_BUILD="${2:-}"; shift 2 ;;
+    --allow-downgrade) ALLOW_DOWNGRADE=1; shift ;;
+    --app-pid) APP_PID="${2:-}"; shift 2 ;;
+    --result-log) RESULT_LOG="${2:-}"; shift 2 ;;
+    --quiet-relaunch) QUIET_RELAUNCH=1; shift ;;
     *) break ;;
   esac
 done
@@ -517,6 +622,11 @@ SRC="${1:-$DEFAULT_ZIP}"
 if [[ "$NO_RELAUNCH" == 1 ]]; then
   echo "unsupported" >&2
   exit 2
+fi
+
+# Skyline shows people what lands in its result log, so keep that to the reason for a failure.
+if [[ -n "$RESULT_LOG" ]]; then
+  exec >/dev/null
 fi
 
 # The auto path is how the app invokes this script: preflight, an expected build, or a
@@ -563,6 +673,7 @@ case "$SRC" in
       actual="$(file_sha256 "$LOCAL")"
       if [[ -z "$expected" || "$expected" != "$actual" ]]; then
         echo "REFUSING: $(basename "$SRC") does not match $(basename "$SIDECAR"); nothing changed." >&2
+        warn_untrusted syncing
         exit 1
       fi
       echo "SHA-256 OK"
@@ -573,8 +684,8 @@ case "$SRC" in
     # paths under Skyline.app/Contents/Frameworks/*.framework/ only — refuse every other symlink.
     LISTING="$("$ZIPINFO" -l "$LOCAL")" || { echo "Not a readable zip: $SRC" >&2; exit 1; }
     ZIP_NAMES="$("$ZIPINFO" -1 "$LOCAL" || true)"
-    if grep -qE '(^/|(^|/)\.\.(/|$))' <<< "$ZIP_NAMES"; then echo "REFUSING: unsafe path in $SRC" >&2; exit 1; fi
-    if grep -qE '^l' <<<"$LISTING"; then echo "REFUSING: symlink entry in $SRC" >&2; exit 1; fi
+    if grep -qE '(^/|(^|/)\.\.(/|$))' <<< "$ZIP_NAMES"; then echo "REFUSING: unsafe path in $SRC" >&2; warn_untrusted; exit 1; fi
+    if grep -qE '^l' <<<"$LISTING"; then echo "REFUSING: symlink entry in $SRC" >&2; warn_untrusted; exit 1; fi
     "$DITTO" -x -k "$LOCAL" "$TMP" || { echo "REFUSING: could not extract the update archive (ditto failed); nothing changed." >&2; exit 1; }
     NEW="$TMP/$APP_NAME.app" ;;
   *.app)
@@ -582,7 +693,7 @@ case "$SRC" in
     "$DITTO" "$SRC" "$NEW" || { echo "REFUSING: could not copy $APP_NAME.app (ditto failed); nothing changed." >&2; exit 1; } ;;
   *) echo "Expected a .zip or .app: $SRC" >&2; exit 2 ;;
 esac
-[[ -L "$NEW" ]] && { echo "REFUSING: $APP_NAME.app is a symlink" >&2; exit 1; }
+[[ -L "$NEW" ]] && { echo "REFUSING: $APP_NAME.app is a symlink" >&2; warn_untrusted; exit 1; }
 [[ -d "$NEW" ]] || { echo "No $APP_NAME.app in $SRC" >&2; exit 1; }
 require_bundle_contents "$NEW"
 
@@ -593,25 +704,25 @@ if ! verify_signed_bundle "$NEW"; then
   echo "  allowed leaf SHA-1: $ALLOWED_CERT_SHA1S" >&2
   sed 's/^/  /' "$TMP/verify.log" >&2
   "$CODESIGN" -dv "$NEW" 2>&1 | grep -E "^(Authority|Signature|Identifier)=" | sed 's/^/  found: /' >&2 || true
+  warn_untrusted
   exit 1
 fi
 echo "Signature OK: $MATCHED_REQUIREMENT"
-if [[ -n "$EXPECT_BUILD" ]]; then
-  INNER_BUILD="$(plist_get CFBundleVersion "$NEW/Contents/Info.plist")"
-  if [[ "$INNER_BUILD" != "$EXPECT_BUILD" ]]; then
-    echo "REFUSING: inner build ${INNER_BUILD:-missing} does not match expected $EXPECT_BUILD; nothing changed." >&2
-    exit 1
-  fi
+NEW_BUILD="$(plist_get CFBundleVersion "$NEW/Contents/Info.plist")"
+if [[ -n "$EXPECT_BUILD" && "$NEW_BUILD" != "$EXPECT_BUILD" ]]; then
+  echo "REFUSING: inner build ${NEW_BUILD:-missing} does not match expected $EXPECT_BUILD; nothing changed." >&2
+  warn_untrusted syncing
+  exit 1
 fi
 assert_lock_held
 [[ $VERIFY_ONLY -eq 1 ]] && exit 0
 if [[ -n "$NEWER_THAN" ]]; then
-  NEW_BUILD="$(${SKYLINE_PLISTBUDDY:-/usr/libexec/PlistBuddy} -c 'Print :CFBundleVersion' "$NEW/Contents/Info.plist" 2>/dev/null || echo 0)"
   if ! [[ "$NEW_BUILD" =~ ^[0-9]+$ ]] || (( NEW_BUILD <= NEWER_THAN )); then
-    echo "Not newer: build $NEW_BUILD vs installed $NEWER_THAN; nothing changed." >&2
+    echo "Not newer: build ${NEW_BUILD:-missing} vs installed $NEWER_THAN; nothing changed." >&2
     exit 3
   fi
 fi
+check_direction
 if [[ "$PREFLIGHT" -eq 1 ]]; then
   echo "Preflight OK"
   exit 0
@@ -634,13 +745,17 @@ if [[ -x /usr/bin/xattr ]]; then
 fi
 if ! probe_stage "$STAGE"; then
   record_bad_build "${EXPECT_BUILD:-}"
-  echo "REFUSING: start probe failed; nothing changed." >&2
+  echo "REFUSING: the new copy didn't start on this Mac (start probe failed); nothing changed." >&2
   exit 1
 fi
-rm -f "$HOME/Library/Caches/$BUNDLE_ID/update-health" 2>/dev/null || true
 assert_lock_held
-QUIT_STARTED=1
+if [[ -n "$APP_PID" ]]; then
+  hand_over
+fi
+APP_CLOSED=1
 quit_by_path
+# The old copy writes this as it quits. Only the new copy's counts.
+rm -f "$HOME/Library/Caches/$BUNDLE_ID/update-health" 2>/dev/null || true
 
 # The directory name is unique to this run. The old app is kept until the new one is in
 # place; any failure puts it back.
@@ -658,26 +773,26 @@ if [[ -e "$DEST" ]]; then
   # Set before the rename. Cleanup still requires the destination to be gone and the
   # backup to exist, so a failed `mv` does not restore over an app that is still there.
   MOVED_ASIDE=1
-  mv "$DEST" "$BACKUP"
+  mv "$DEST" "$BACKUP" || { echo "Install failed (the old copy couldn't be moved aside); nothing changed." >&2; exit 1; }
 fi
 if ! mv "$STAGE" "$DEST"; then
-  echo "Install failed; previous version restored." >&2
+  echo "Install failed (the new copy couldn't be moved into place); previous version restored." >&2
   exit 1
 fi
-SWAPPED=1
 MOVED_ASIDE=0
 trap - HUP INT TERM
 if ! "$CODESIGN" --verify --strict "$DEST"; then
-  rollback "post-swap signature check failed"
+  rollback "the new copy failed its signature check once it was in place"
   exit 1
 fi
 INSTALLED_BUILD="$(plist_get CFBundleVersion "$DEST/Contents/Info.plist")"
-if ! "$OPEN_CMD" "$DEST"; then
-  rollback "open failed"
+if ! open_dest; then
+  rollback "macOS couldn't open the new copy"
   exit 1
 fi
+APP_CLOSED=0
 if ! wait_for_health "$INSTALLED_BUILD" "$SWAP_AT"; then
-  rollback "health marker missing"
+  rollback "the new copy didn't report that it was running"
   exit 1
 fi
 if [[ -n "$BACKUP" && -e "$BACKUP" ]]; then

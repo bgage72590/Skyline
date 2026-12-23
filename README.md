@@ -10,6 +10,7 @@ interactive MapKit map with an animated timeline. No API keys, nothing paid.
 **The short way:** on the MacBook Neo, double-click **Update Skyline.command** (its first run puts a link to it
 on the Desktop). It gets the newest `main`, backs up your settings and the installed app to
 `~/SkylinePrefsBackup`, then builds and installs. Answer y and it publishes too, and the other Macs update themselves.
+Nothing is published until the new version has opened on this Mac with all of your cities.
 
 ```bash
 ./build-app.sh            # swift build (release) → build/Skyline.app → sign (Neo leaf only) →
@@ -50,8 +51,12 @@ repo touches the keychain or the private key.
 On any Mac: open iCloud Drive › Skyline in Finder and double-click **Install Skyline.command**. The first
 time on a Mac, if macOS says it can't be opened, right-click it › Open › Open (once). It downloads the
 zip from iCloud if needed, checks the signature (same check as `install-verified.sh`), quits Skyline,
-replaces /Applications/Skyline.app, relaunches it and prints the installed build. Later updates: the
-app's own "Update Skyline…", or the .command again.
+replaces /Applications/Skyline.app, relaunches it and prints the installed build. If the zip holds an older
+build than the Mac has, it says so and asks first. Later updates: the app's own "Update Skyline…", or the
+.command again.
+
+If it says the app isn't signed by the expected certificate, don't open anything in that folder. Someone may
+have changed it. Run **Update Skyline.command** on the build Mac instead: it builds from GitHub and can publish again.
 
 Note: the .command itself lives in iCloud, so whoever can edit that folder could change it (the zip's
 signature check can't protect a modified installer). It's Brian's own iCloud; for the strict path use
@@ -67,8 +72,13 @@ the command, so a swapped zip is refused), then runs the verified installer that
 After that, updates are a menu item: **Skyline › Update Skyline…** (also in Settings › Sync & updates).
 It reads `Skyline.version`, and when iCloud has a newer build it asks, then runs the installer bundled
 in the installed (signed) app: signature check, refuses anything not newer, replaces
-`/Applications/Skyline.app` and relaunches. Nothing checks in the background. Location permission
-carries over between builds signed by the same certificate.
+`/Applications/Skyline.app` and relaunches. Skyline also checks by itself, and installs a newer build when none of
+its windows are open. After that kind of update it opens without a window. Location permission carries over between
+builds signed by the same certificate.
+
+Skyline stays open until the new copy has passed every check. If something fails after it closes, the installer puts
+the old copy back, opens it, and Skyline says why: in an alert if you asked for the update, or in the dropdown and
+Settings if it was automatic. It doesn't try the same build again right away.
 
 ### Installing on other Macs (verified script, manual)
 
@@ -89,7 +99,11 @@ After each new build has synced:
 ```bash
 ~/bin/skyline-install                      # from iCloud Drive/Skyline/Skyline.zip
 ~/bin/skyline-install --verify-only ~/Downloads/Skyline.zip   # check only
+~/bin/skyline-install --allow-downgrade    # put an older build back without being asked
 ```
+
+It says which build this Mac has and which one it's installing. An older one goes in only if you answer y, or pass
+`--allow-downgrade` when there's nobody to ask. Skyline's own updates never go back to an older build.
 
 The trusted certificate hash is `CERT_SHA1_NEO` (`54F905943CCCFD406F9E8CE0089B192DCA6B7F30`, MacBook Neo)
 in `scripts/install-verified.sh`. `CERT_SHA1_M1` (`7e4d9f1dc62e5fc81f7d9c2b3f882a9eb15a28d6`) is still
@@ -168,6 +182,12 @@ is kept and shown as a "Confidence" tile and per-day "model spread".
   and only after every frame's tiles are prefetched. Frames cross-fade by animating CALayer opacity on
   the GPU; tiles are decoded once into memory (disk URLCache behind it) and never re-downloaded per frame.
   Collapsing the expanded map pauses playback, so the inline map tile is idle by default.
+* A paused map downloads and keeps one scan. Play, or a drag on the timeline, fetches the rest of the loop
+  two scans at a time. 45 s after the last of either, or after the window is hidden, only the scan on screen
+  stays. Scans are shared between maps and kept for the way back to a city (16 MB in memory, more on disk).
+* In a wide window one `MKMapView` (about 100 MB) is kept from city to city and moved.
+* The forecast-accuracy history (45 days) is read in the background after launch. Until it is there the
+  forecast uses the weights saved last time.
 
 ## Radar design
 
@@ -197,14 +217,14 @@ paint one bitmap for the visible map plus a 20 % margin:
 * **Level II noise is evened out before interpolation** (smooth only): each gate is averaged along the
   beam over about one azimuth-bin width, then 1-2-1 across radials, so gate noise doesn't stretch into
   streaks. A narrow beam blockage (a run of radials 15 dB+ under their neighbourhood, at most 4° wide;
-  KOKX loses about 305.5°–307.5°, straight over Fairfield County) is filled across from both sides.
+  KOKX loses about 305.5°–307.5°) is filled across from both sides.
 * **Resolution follows the zoom.** The bitmap uses the screen's backing scale while the data is finer
   than a point, and one pixel per point once a gate or cell is bigger than a point. A settled zoom
   that changes the needed resolution, or a pan past the margin, paints again; a pinch scales the
   current picture with linear filtering until it settles. While the loop is moving, the bitmap is
   also held to one pixel per point and 1.6 million pixels, and those frames are kept (about 80 MB
   for a full loop). Pausing paints the frame on screen at the full cap again. 45 s after the last play
-  or scrub, only the picture on screen is kept.
+  or scrub, only the scan and the picture on screen are kept.
 * **Off the main thread.** Rows are painted on every core, one frame at a time (Level II about 80 ms
   for a full Retina window on a 4-core Linux VM; the MRMS regional view about 15 ms). The next frame
   is painted ahead only when it is not already cached, so a second pass over the loop is a swap.
@@ -283,10 +303,14 @@ choices) sync through **iCloud Drive/Skyline/sync.json** to every Mac on the sam
 key-value storage would need an entitlement that only a paid developer account can sign, so a plain
 file in iCloud Drive is the transport (the app isn't sandboxed, so it can read and write there).
 
-- **Merging, not overwriting** (`SyncDocument`, tested in `PolishTests`): a city stays unless it was removed
-  later than it was last added or changed; removals carry a date so they reach the other Macs (kept 180
-  days); settings are last-writer-wins per key. The first launch of this build on each Mac counts all its
-  cities as added "now", so existing cities from every Mac are merged and none are lost.
+- **Merging, not overwriting** (`SyncDocument`, tested in `PolishTests` and `SyncTwoMacsTests`): a city stays
+  unless it was removed later than it was last added or changed; removals carry a date so they reach the
+  other Macs (kept 180 days); settings are last-writer-wins per key. A city removed on one Mac and added back
+  on another keeps its place in the list. The first launch of this build on each Mac counts all its cities as
+  added "now", so existing cities from every Mac are merged and none are lost.
+- **A new Mac** starts with New York so its window isn't empty. That city isn't synced until you do something
+  with it there (pick it in search, pin it to the menu bar, turn on its notifications), and it makes way when
+  your own cities arrive (`StarterCity`).
 - **Never clobbers:** if the file exists but iCloud hasn't downloaded it yet, Skyline waits rather than
   writing only its own cities.
 - **Cost:** no timers or file watchers. It writes ~2 s after a change and checks the file's date when the

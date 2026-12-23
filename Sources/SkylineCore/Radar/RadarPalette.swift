@@ -134,8 +134,9 @@ public enum RadarPalette {
     @inline(__always)
     public static func premultiplied(dbz: Double, precipClass: UInt8 = 0, style: RadarMapStyle = .dark) -> UInt32 {
         guard dbz.isFinite else { return 0 }
-        let index = Int(((dbz - lutMinDBZ) * lutStepsPerDBZ).rounded())
-        let clamped = min(max(index, 0), lutCount - 1)
+        // Clamped before it is an Int: a damaged file can hold a value too big for one, and that traps.
+        let step = ((dbz - lutMinDBZ) * lutStepsPerDBZ).rounded()
+        let clamped = Int(min(max(step, 0), Double(lutCount - 1)))
         switch (style, precipClass) {
         case (.light, 2): return lightSnowLUT[clamped]
         case (.light, 3): return hailLUT[clamped]

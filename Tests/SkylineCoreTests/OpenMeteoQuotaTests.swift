@@ -500,7 +500,7 @@ final class OpenMeteoQuotaTests: XCTestCase {
     // MARK: §6.8 Merge M2
 
     func testMergePairTakesGeoFromAWhenBDiffers() throws {
-        for name in ["om_nyc", "om_paris", "om_fairfield"] {
+        for name in ["om_nyc", "om_paris", "om_philadelphia"] {
             let full = try OpenMeteoResponse.decode(Fixture.data(name))
             let halves = full.splitPairHalves()
             XCTAssertNotEqual(halves.a.latitude, halves.b.latitude)
@@ -555,7 +555,7 @@ final class OpenMeteoQuotaTests: XCTestCase {
         let nwsPeriods = try NWSPeriod.decodeList(Fixture.data("nws_forecast"))
         let nwsHourly = try NWSPeriod.decodeList(Fixture.data("nws_hourly"))
 
-        for name in ["om_nyc", "om_paris", "om_fairfield"] {
+        for name in ["om_nyc", "om_paris", "om_philadelphia"] {
             let full = try OpenMeteoResponse.decode(Fixture.data(name))
             let halves = full.splitPairHalves()
             let merged = OpenMeteoResponse.mergePair(a: halves.a, b: halves.b)
@@ -574,7 +574,7 @@ final class OpenMeteoQuotaTests: XCTestCase {
                 XCTFail("current"); continue
             }
             let tz = TimeZone(identifier: merged.timezone) ?? .gmt
-            let nwsP = name == "om_fairfield" ? try NWSPeriod.decodeList(Fixture.data("nws_fairfield_forecast")) : nwsPeriods
+            let nwsP = name == "om_philadelphia" ? try NWSPeriod.decodeList(Fixture.data("nws_philadelphia_forecast")) : nwsPeriods
             let hourlyMerged = ForecastBlender.blendHourly(openMeteo: merged, nwsHourly: nwsHourly, now: current.time)
             let dailyMerged = ForecastBlender.blendDaily(openMeteo: merged, nwsPeriods: nwsP, timeZone: tz,
                                                          hourly: hourlyMerged)

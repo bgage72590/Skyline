@@ -120,7 +120,7 @@ struct NowcastCard: View {
         let end = start.addingTimeInterval(120 * 60)
         let selected = scrub.flatMap { s in samples.min { abs($0.time.timeIntervalSince(s)) < abs($1.time.timeIntervalSince(s)) } }
         let tz = report.timeZone
-        Card(title: "Next 2 Hours", systemImage: "cloud.rain.fill", subtitle: subtitle(samples, tz: tz)) {
+        Card(title: "Next 2 Hours", systemImage: MenuSummary.rainSymbol(report, now: Date()), subtitle: subtitle(samples, tz: tz)) {
             Chart {
                 // Guide lines first so the rain draws over them.
                 ForEach([1.0, 2.0, 3.0], id: \.self) { level in
@@ -182,7 +182,7 @@ struct NowcastCard: View {
             .chartScrubber(times: samples.map(\.time), selection: $scrub)
             .environment(\.timeZone, tz)
             .frame(height: 130)
-            .accessibilityLabel("Rain intensity over the next two hours")
+            .accessibilityLabel("Precipitation over the next two hours")
             .accessibilityValue(report.nowcastSummary(at: Date()) ?? "")
         }
     }
@@ -215,6 +215,6 @@ struct NowcastCard: View {
 
     private func intensity(_ perHour: Double) -> String {
         let name = NowcastCurve.intensityName(perHour)
-        return perHour < 0.1 ? "No rain" : "\(name) · \(units.precipitationString(perHour))/h"
+        return perHour < 0.1 ? "Dry" : "\(name) · \(units.precipitationString(perHour))/h"
     }
 }

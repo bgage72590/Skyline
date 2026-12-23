@@ -227,28 +227,38 @@ enum PopCalibration {
 
     /// Held-out grades use the unramped fit trained on `valid <` that day's local midnight.
     /// The ramp pair is not an input, so it cannot change the gain.
+    ///
+    /// Runs after every batch of checked forecasts, so it reads each record once and fits only the days
+    /// the window counts.
     static func assess(records: [VerifiedRecord], timeZone: TimeZone, now: Date, kappa: Double = kappa) -> Assessment {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = timeZone
         let today = cal.startOfDay(for: now)
-        let days = Set(records.map { cal.startOfDay(for: $0.r.valid) }).filter { $0 < today }.sorted()
-        var graded: [(pairs: Int, raw: Double, cal: Double)] = []
-        for day in days {
-            let train = records.filter { $0.r.valid < day }
-            let prepared = prepare(train, asOf: day)
-            guard prepared.wetHours >= minWetHours, prepared.pairs >= minPairs else { continue }
-            let fitted = fit(x: prepared.x, y: prepared.y, w: prepared.w, kappa: kappa)
-            guard fitted.ok else { continue }
-            let scored = score(records.filter { cal.startOfDay(for: $0.r.valid) == day }, a: fitted.a, b: fitted.b)
-            guard scored.n > 0 else { continue }
-            graded.append((pairs: scored.n, raw: scored.raw, cal: scored.cal))
+        let samples = Samples(records)
+        // The rows of one valid hour share a day, and the calendar is the slow part.
+        var dayOf: [Date: Date] = [:]
+        var rowsByDay: [Date: [Int]] = [:]
+        for (i, valid) in samples.valid.enumerated() {
+            let day = dayOf[valid] ?? cal.startOfDay(for: valid)
+            dayOf[valid] = day
+            if day < today { rowsByDay[day, default: []].append(i) }
         }
-        let window = graded.suffix(heldOutWindow)
-        let pairs = window.reduce(0) { $0 + $1.pairs }
+        var graded: [Scored] = []
+        for day in rowsByDay.keys.sorted(by: >) {
+            let train = samples.training(asOf: day)
+            // An earlier day trains on fewer rows still.
+            guard train.wetHours >= minWetHours, train.pairs >= minPairs else { break }
+            let fitted = fit(x: train.x, y: train.y, w: train.w, kappa: kappa)
+            guard fitted.ok else { continue }
+            graded.append(samples.score(rowsByDay[day] ?? [], a: fitted.a, b: fitted.b))
+            if graded.count == heldOutWindow { break }
+        }
+        let window = graded.reversed()
+        let pairs = window.reduce(0) { $0 + $1.n }
         let sumRaw = window.reduce(0.0) { $0 + $1.raw }
         let sumCal = window.reduce(0.0) { $0 + $1.cal }
         let gain = pairs > 0 ? (sumRaw - sumCal) / Double(pairs) : 0
-        let todayTrain = prepare(records.filter { $0.r.valid < today }, asOf: today)
+        let todayTrain = samples.training(asOf: today)
         let ready = todayTrain.wetHours >= minWetHours && todayTrain.pairs >= minPairs
         let todayFit = ready ? fit(x: todayTrain.x, y: todayTrain.y, w: todayTrain.w, kappa: kappa) : (a: 0, b: 1, ok: false)
         return Assessment(fitA: todayFit.a, fitB: todayFit.b, fitOK: todayFit.ok && ready,
@@ -260,7 +270,7 @@ enum PopCalibration {
 
     /// The fit that grades local day `day` (midnight). Outcomes on that day are not in the sample.
     static func fitAsOf(records: [VerifiedRecord], asOf: Date, kappa: Double = kappa) -> (a: Double, b: Double, ok: Bool) {
-        let prepared = prepare(records.filter { $0.r.valid < asOf }, asOf: asOf)
+        let prepared = prepare(records, asOf: asOf)
         return fit(x: prepared.x, y: prepared.y, w: prepared.w, kappa: kappa)
     }
 
@@ -273,38 +283,58 @@ enum PopCalibration {
     }
 
     static func prepare(_ records: [VerifiedRecord], asOf: Date) -> Prepared {
-        var x: [Double] = []
-        var y: [Double] = []
-        var w: [Double] = []
-        var wetHours = Set<Int>()
-        for rec in records where rec.r.valid < asOf {
-            guard let pop = rec.r.values(.blend)?.pop, pop.isFinite, let wet = rec.o.wet else { continue }
-            let weight = PopWeightLearner.ageWeight(valid: rec.r.valid, asOf: asOf)
-            guard weight.isFinite, weight > 0 else { continue }
-            x.append(logit(pop))
-            y.append(wet ? 1 : 0)
-            w.append(weight)
-            if wet { wetHours.insert(Int(rec.r.valid.timeIntervalSince1970 / 3600)) }
-        }
-        return Prepared(x: x, y: y, w: w, pairs: x.count, wetHours: wetHours.count)
+        Samples(records).training(asOf: asOf)
     }
 
-    private struct Scored { var n: Int; var raw: Double; var cal: Double }
+    private struct Scored { var n = 0; var raw = 0.0; var cal = 0.0 }
 
-    private static func score(_ records: [VerifiedRecord], a: Double, b: Double) -> Scored {
-        var n = 0
-        var raw = 0.0
-        var cal = 0.0
-        for rec in records {
-            guard let pop = rec.r.values(.blend)?.pop, pop.isFinite, let wet = rec.o.wet else { continue }
-            let y = wet ? 1.0 : 0.0
-            let pr = min(1, max(0, pop / 100))
-            let pc = apply(pop, a: a, b: b) / 100
-            raw += (pr - y) * (pr - y)
-            cal += (pc - y) * (pc - y)
-            n += 1
+    /// The records a fit or a grade can use (a finite chance and a known outcome), in the records' order.
+    /// Sums run in that order, so the result does not depend on how the days are walked.
+    private struct Samples {
+        var valid: [Date] = []
+        var pop: [Double] = []
+        var x: [Double] = []
+        var y: [Double] = []
+
+        init(_ records: [VerifiedRecord]) {
+            for rec in records {
+                guard let pop = rec.r.values(.blend)?.pop, pop.isFinite, let wet = rec.o.wet else { continue }
+                valid.append(rec.r.valid)
+                self.pop.append(pop)
+                x.append(logit(pop))
+                y.append(wet ? 1 : 0)
+            }
         }
-        return Scored(n: n, raw: raw, cal: cal)
+
+        /// Every row valid before `asOf`, weighted by its age then.
+        func training(asOf: Date) -> Prepared {
+            var out = Prepared(x: [], y: [], w: [], pairs: 0, wetHours: 0)
+            var wetHours = Set<Int>()
+            for i in valid.indices where valid[i] < asOf {
+                let weight = PopWeightLearner.ageWeight(valid: valid[i], asOf: asOf)
+                guard weight.isFinite, weight > 0 else { continue }
+                out.x.append(x[i])
+                out.y.append(y[i])
+                out.w.append(weight)
+                if y[i] == 1 { wetHours.insert(Int(valid[i].timeIntervalSince1970 / 3600)) }
+            }
+            out.pairs = out.x.count
+            out.wetHours = wetHours.count
+            return out
+        }
+
+        /// Raw and calibrated squared errors, summed over `rows`.
+        func score(_ rows: [Int], a: Double, b: Double) -> Scored {
+            var out = Scored()
+            for i in rows {
+                let pr = min(1, max(0, pop[i] / 100))
+                let pc = apply(pop[i], a: a, b: b) / 100
+                out.raw += (pr - y[i]) * (pr - y[i])
+                out.cal += (pc - y[i]) * (pc - y[i])
+                out.n += 1
+            }
+            return out
+        }
     }
 
     private static func sigmoid(_ z: Double) -> Double {

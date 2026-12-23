@@ -3,26 +3,28 @@ import Foundation
 // All values are stored in metric/SI-ish units (°C, km/h, mm, hPa, metres) and converted
 // for display by `UnitPreference` at the edge. Every model is a value type and Sendable.
 
+/// A value the source in use doesn't report is nil, never 0: MET Norway has no UV or humidity, and a gap
+/// must not read as "UV 0" or "0%".
 public struct CurrentConditions: Codable, Hashable, Sendable {
     public var time: Date
     public var temperature: Double          // °C
     public var apparentTemperature: Double  // °C
-    public var humidity: Double             // %
+    public var humidity: Double?            // %
     public var dewPoint: Double?            // °C
     public var weatherCode: Int             // WMO code
     public var isDay: Bool
-    public var precipitation: Double        // mm in the last interval
+    public var precipitation: Double?       // mm in the last interval
     public var cloudCover: Double?          // %
     public var pressure: Double?            // hPa (MSL)
-    public var windSpeed: Double            // km/h
+    public var windSpeed: Double?           // km/h
     public var windDirection: Double?       // degrees (from)
     public var windGust: Double?            // km/h
     public var visibility: Double?          // metres
     public var uvIndex: Double?
 
-    public init(time: Date, temperature: Double, apparentTemperature: Double, humidity: Double,
-                dewPoint: Double?, weatherCode: Int, isDay: Bool, precipitation: Double,
-                cloudCover: Double?, pressure: Double?, windSpeed: Double, windDirection: Double?,
+    public init(time: Date, temperature: Double, apparentTemperature: Double, humidity: Double?,
+                dewPoint: Double?, weatherCode: Int, isDay: Bool, precipitation: Double?,
+                cloudCover: Double?, pressure: Double?, windSpeed: Double?, windDirection: Double?,
                 windGust: Double?, visibility: Double?, uvIndex: Double?) {
         self.time = time; self.temperature = temperature; self.apparentTemperature = apparentTemperature
         self.humidity = humidity; self.dewPoint = dewPoint; self.weatherCode = weatherCode
@@ -480,15 +482,70 @@ public struct WeatherReport: Codable, Hashable, Sendable {
         return Array(hourly.filter { $0.time > start }.prefix(count))
     }
 
-    public var today: DailyForecast? { daily.first }
+    /// The city's own calendar: "today" is the date there, not where the Mac is.
+    private var calendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        return calendar
+    }
+
+    /// The row for the city's date at `now`, never just the first one: a forecast downloaded before midnight
+    /// still starts with yesterday, for up to 3 hours (12 on a saved copy). Nil when there's no row for that
+    /// date, so another day's high can't pass for today's.
+    public func today(at now: Date) -> DailyForecast? {
+        daily.first { calendar.isDate($0.date, inSameDayAs: now) }
+    }
+    public var today: DailyForecast? { today(at: Date()) }
+
+    /// The row for the city's next date.
+    public func tomorrow(at now: Date) -> DailyForecast? {
+        calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)).flatMap { today(at: $0) }
+    }
+
+    /// The rows from today on, for lists that start with today. A saved forecast whose days are all over comes
+    /// back whole: it still has something to show, under its own dates.
+    public func upcomingDays(from now: Date = Date()) -> [DailyForecast] {
+        let start = calendar.startOfDay(for: now)
+        let ahead = daily.filter { $0.date >= start }
+        return ahead.isEmpty ? daily : ahead
+    }
+
+    /// The backup sources name an hour by its start. Open-Meteo names it by its END, so there at 9:30 the hour under
+    /// way is the 10 AM entry, and the 9 AM one just ended.
+    var namesHoursByStart: Bool { forecastMode == .nwsOnly || forecastMode == .metNorwayOnly }
+
+    private func end(of hour: HourlyForecast) -> Date { namesHoursByStart ? hour.time.addingTimeInterval(3600) : hour.time }
+
+    /// The hours that aren't over yet, the one under way first.
+    public func remainingHours(at now: Date) -> [HourlyForecast] { hourly.filter { end(of: $0) > now } }
+
+    /// The entry for the hour under way. Nil when the forecast has none for it.
+    public func hourUnderWay(at now: Date) -> HourlyForecast? {
+        hourly.first { end(of: $0) > now && end(of: $0) <= now.addingTimeInterval(3600) }
+    }
+
+    /// The pressure now: the current reading while it's under an hour old, then the hour under way's.
+    public func pressure(at now: Date) -> Double? {
+        let reading = now.timeIntervalSince(current.time) < 3600 ? current.pressure : nil
+        return reading ?? hourUnderWay(at: now)?.pressure ?? current.pressure
+    }
 
     /// Short nowcast like "Rain stopping in about 30 min", from 15-minute data.
     public var nowcastSummary: String? { nowcastSummary(at: current.time) }
     /// The nowcast line as of `now` (the briefing notification passes the real time, like the rain
     /// notification does, so the two give the same start time).
     public func nowcastSummary(at now: Date) -> String? {
-        Nowcast.summary(minutely, now: now, temperature: current.temperature)
+        Nowcast.summary(minutely, now: now, temperature: current.temperature, kind: nowcastKind(at: now))
     }
+
+    /// The code of what the 15-minute forecast starts or stops.
+    func nowcastCode(at now: Date) -> Int {
+        Nowcast.wetCode(current: current.weatherCode, hours: hourly.map { ($0.time, $0.weatherCode) },
+                        temperature: current.temperature, now: now)
+    }
+
+    /// "Rain", "Snow"…: that code in a word, for the nowcast line and for the notification.
+    func nowcastKind(at now: Date) -> String { Nowcast.kind(nowcastCode(at: now)) }
 }
 
 extension WeatherReport {

@@ -87,6 +87,12 @@ public enum SkylineLog {
         #endif
     }
 
+    public static func quotaRefusedModels(_ names: String) {
+        #if canImport(os)
+        quota.info("refused models=\(names, privacy: .public)")
+        #endif
+    }
+
     public static func quotaThrottled(host: String, until: Date?) {
         #if canImport(os)
         let u = until.map { String(Int($0.timeIntervalSince1970)) } ?? "nil"

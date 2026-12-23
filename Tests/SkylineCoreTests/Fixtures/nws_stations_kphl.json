@@ -4,8 +4,8 @@
     {
       "type": "Feature",
       "properties": {
-        "stationIdentifier": "KBDR",
-        "name": "Bridgeport Igor I Sikorsky Memorial Airport",
+        "stationIdentifier": "KPHL",
+        "name": "Philadelphia International Airport",
         "provider": "ASOS",
         "elevation": {
           "value": 2,
@@ -15,8 +15,8 @@
       "geometry": {
         "type": "Point",
         "coordinates": [
-          -73.13,
-          41.16
+          -75.23,
+          39.87
         ]
       }
     },

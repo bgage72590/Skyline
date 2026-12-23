@@ -32,14 +32,15 @@ public struct Level2Client: Sendable {
     public var maxObjectBytes: Int
     public var maxListBytes: Int
 
-    public init(session: URLSession? = nil, maxObjectBytes: Int = 2 << 20, maxListBytes: Int = 3 << 20) {
+    /// `disk` keeps the chunks, for the next time one is asked for.
+    public init(session: URLSession? = nil, disk: URLCache? = nil, maxObjectBytes: Int = 2 << 20, maxListBytes: Int = 3 << 20) {
         if let session {
             self.session = session
         } else {
             let config = URLSessionConfiguration.ephemeral
             config.timeoutIntervalForRequest = 12
             config.requestCachePolicy = .reloadIgnoringLocalCacheData
-            config.urlCache = nil
+            config.urlCache = disk
             config.httpCookieAcceptPolicy = .never
             config.httpShouldSetCookies = false
             config.httpCookieStorage = nil
@@ -107,7 +108,8 @@ public struct Level2Client: Sendable {
 
     public func get(key: String) async throws -> Data {
         guard let url = Self.objectURL(key: key) else { throw Level2Error.disallowedHost }
-        return try await get(url, limit: maxObjectBytes)
+        guard let disk = session.configuration.urlCache else { return try await get(url, limit: maxObjectBytes) }
+        return try await disk.radarFile(url) { try await get(url, limit: maxObjectBytes) }
     }
 
     private func listPage(prefix: String, token: String?, maxKeys: Int, delimiter: String?) async throws -> Level2Catalog.ListPage {
@@ -121,7 +123,7 @@ public struct Level2Client: Sendable {
 
     private func get(_ url: URL, limit: Int) async throws -> Data {
         guard Level2Hosts.allows(url) else { throw Level2Error.disallowedHost }
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         request.timeoutInterval = 12
         request.setValue(URLSessionHTTPClient.genericUserAgent, forHTTPHeaderField: "User-Agent")
         let (data, response) = try await session.data(for: request)
@@ -138,21 +140,28 @@ public actor Level2Index {
     public static let shared = Level2Index()
     private var cache: [String: (at: Date, volumes: [Level2Catalog.Volume])] = [:]
     private var inflight: [String: Task<[Level2Catalog.Volume], Never>] = [:]
-    private let client: Level2Client
+    private let list: @Sendable (String) async -> [Level2Catalog.Volume]
     public var ttl: TimeInterval
+    /// A volume that opens in a frame's minute is in the bucket this long after the minute starts.
+    static let arrival: TimeInterval = 75
 
     public init(client: Level2Client = Level2Client(), ttl: TimeInterval = 90) {
-        self.client = client
+        self.init(ttl: ttl) { await Level2Discovery.volumes(icao: $0, client: client) }
+    }
+
+    init(ttl: TimeInterval, list: @escaping @Sendable (String) async -> [Level2Catalog.Volume]) {
+        self.list = list
         self.ttl = ttl
     }
 
-    public func volumes(icao: String, now: Date = Date()) async -> [Level2Catalog.Volume] {
-        if let hit = cache[icao], now.timeIntervalSince(hit.at) < ttl { return hit.volumes }
+    /// `newest` is the latest frame to match. A list from before that frame's volume could have arrived is
+    /// not used again: the newest picture is the one people look at, and its scan would be missing.
+    public func volumes(icao: String, newest: Date? = nil, now: Date = Date()) async -> [Level2Catalog.Volume] {
+        if let hit = cache[icao], now.timeIntervalSince(hit.at) < ttl,
+           newest.map({ hit.at.timeIntervalSince($0) >= Self.arrival }) ?? true { return hit.volumes }
         if let task = inflight[icao] { return await task.value }
-        let client = self.client
-        let task = Task<[Level2Catalog.Volume], Never> {
-            await Level2Discovery.volumes(icao: icao, client: client)
-        }
+        let list = self.list
+        let task = Task<[Level2Catalog.Volume], Never> { await list(icao) }
         inflight[icao] = task
         let volumes = await task.value
         inflight[icao] = nil

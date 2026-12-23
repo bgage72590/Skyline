@@ -6,7 +6,7 @@ import Foundation
 import Testing
 @testable import SkylineCore
 
-/// Item 3: false green over Fairfield on a clear night. Raw N0Q/N0B echoes are masked by MRMS QC'd lcref.
+/// Item 3: false green on a clear night. Raw N0Q/N0B echoes are masked by MRMS QC'd lcref.
 struct RadarQCTests {
     static func utc(_ s: String) -> Date { ISO8601DateFormatter().date(from: s)! }
 
@@ -53,7 +53,7 @@ struct RadarQCTests {
     // CR #6.1: the margin is ≥ 9 km on the ground at every display zoom.
     @Test func marginIsInKilometresAtEveryZoom() {
         for z in 3...14 {
-            let display = T(z: z, x: Int(Double(1 << z) * 0.2965), y: Int(Double(1 << z) * 0.3714)) // ~Fairfield
+            let display = T(z: z, x: Int(Double(1 << z) * 0.2912), y: Int(Double(1 << z) * 0.3788)) // ~Philadelphia
             let m = RadarQCMask.maskTile(for: display).tile
             #expect(m.z == min(z, 6))
             let r = RadarQCMask.radiusPixels(maskZoom: m.z, tileY: m.y)
@@ -149,7 +149,7 @@ struct RadarQCTests {
         #expect(c.count > fetched && again == first)
     }
 
-    // Clear sky (all neighbours blank but present) masks everything: the Fairfield case.
+    // Clear sky (all neighbours blank but present) masks everything: the clear-night case.
     @Test func blankButPresentMaskRemovesEverything() async {
         let store = RadarQCMaskStore { _ in [] }
         let m = await store.mask(template: Self.template, tile: T(z: 6, x: 18, y: 23))

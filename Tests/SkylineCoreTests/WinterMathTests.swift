@@ -2,6 +2,7 @@ import Foundation
 import XCTest
 @testable import SkylineCore
 
+/// Place names in the golden files are only labels: their amounts aren't that place's record.
 final class WinterTotalsTests: XCTestCase {
     func testGoldenHourlyAndDailyMatch() throws {
         let file = try JSONDecoder().decode(TotalsGolden.self, from: Fixture.data("winter-totals-golden"))
@@ -364,8 +365,8 @@ final class WinterTotalsTests: XCTestCase {
         XCTAssertEqual(WinterTotals.modelKind(precipMM: 1, snowCm: 0.7, tempC: 4), .rain)
     }
 
-    func testRealBridgeportRequestCParses() throws {
-        let parsed = try XCTUnwrap(OpenMeteoWinter.parse(Fixture.data("winter-real-request-c-bridgeport-20261128")))
+    func testWholeRequestCParses() throws {
+        let parsed = try XCTUnwrap(OpenMeteoWinter.parse(Fixture.data("winter-request-c-philadelphia-20261128")))
         XCTAssertEqual(parsed.timezone, "America/New_York")
         XCTAssertEqual(parsed.times.count, 120)
         XCTAssertTrue(parsed.hasNBM)
@@ -445,11 +446,11 @@ final class WinterTotalsTests: XCTestCase {
             return Endpoints.openMeteoWinter(c, inCONUS: place.isInCONUS).absoluteString
         }
         let inside = [
-            url("Bridgeport", Coordinate(latitude: 41.18, longitude: -73.19), country: "United States", code: "US"),
+            url("Philadelphia", Coordinate(latitude: 39.95, longitude: -75.17), country: "United States", code: "US"),
             url("Key West", Coordinate(latitude: 24.55, longitude: -81.78), country: "United States", code: "US"),
             url("Seattle", Coordinate(latitude: 47.61, longitude: -122.33), country: "United States", code: "US"),
             url("Eastport", Coordinate(latitude: 44.91, longitude: -66.99), country: "United States", code: "US"),
-            url("My Location", Coordinate(latitude: 41.2, longitude: -73.2), country: nil),
+            url("My Location", Coordinate(latitude: 40.0, longitude: -75.2), country: nil),
         ]
         let outside = [
             url("Fairbanks", Coordinate(latitude: 64.84, longitude: -147.72), country: "United States", code: "US"),
@@ -611,29 +612,30 @@ final class WinterObservationTests: XCTestCase {
         XCTAssertEqual(WinterDates.hourEnding(exact), exact)
         let mid = exact.addingTimeInterval(10)
         XCTAssertEqual(WinterDates.hourEnding(mid), exact.addingTimeInterval(3600))
-        let obs = [WinterMetarOb(stationID: "KBDR", time: mid, raw: "-SN", kind: .snow),
-                   WinterMetarOb(stationID: "KBDR", time: mid.addingTimeInterval(20), raw: "FZRA", kind: .freezing)]
+        let obs = [WinterMetarOb(stationID: "KPHL", time: mid, raw: "-SN", kind: .snow),
+                   WinterMetarOb(stationID: "KPHL", time: mid.addingTimeInterval(20), raw: "FZRA", kind: .freezing)]
         XCTAssertEqual(WinterObservations.hourlyKinds(obs)[exact.addingTimeInterval(3600)], .freezing)
     }
 
     func testStationIDCandidates() {
-        XCTAssertEqual(WinterObservations.stationIDCandidates("KBDR"), ["BDR", "KBDR"])
-        XCTAssertEqual(WinterObservations.stationIDCandidates("kbdr"), ["BDR", "KBDR"])
+        XCTAssertEqual(WinterObservations.stationIDCandidates("KPHL"), ["PHL", "KPHL"])
+        XCTAssertEqual(WinterObservations.stationIDCandidates("kphl"), ["PHL", "KPHL"])
         XCTAssertEqual(WinterObservations.stationIDCandidates("PAFA"), ["PAFA"])
         XCTAssertEqual(WinterObservations.stationIDCandidates("PHNL"), ["PHNL"])
         XCTAssertEqual(WinterObservations.stationIDCandidates("TJSJ"), ["TJSJ"])
         XCTAssertNil(WinterObservations.stationIDCandidates("FAI"))
-        XCTAssertNil(WinterObservations.stationIDCandidates("BDR"))
+        XCTAssertNil(WinterObservations.stationIDCandidates("PHL"))
         XCTAssertNil(WinterObservations.stationIDCandidates(""))
     }
 
+    /// The shape of live answers from the Iowa archive. The amounts aren't Philadelphia's record.
     func testIEMSamples() throws {
         let root = try JSONSerialization.jsonObject(with: Fixture.data("winter-iem-daily-samples")) as! [String: Any]
-        let bdr = try JSONSerialization.data(withJSONObject: root["bdr_20260125"]!)
-        guard case .row(let snow, let precip) = WinterObservations.parseDaily(bdr)! else { return XCTFail() }
+        let phl = try JSONSerialization.data(withJSONObject: root["phl_20260125"]!)
+        guard case .row(let snow, let precip) = WinterObservations.parseDaily(phl)! else { return XCTFail() }
         XCTAssertEqual(snow, 15.1)
         XCTAssertEqual(precip, 1.26)
-        let pending = try JSONSerialization.data(withJSONObject: root["bdr_not_yet_20261128"]!)
+        let pending = try JSONSerialization.data(withJSONObject: root["phl_not_yet_20261128"]!)
         guard case .row(let later, _) = WinterObservations.parseDaily(pending)! else { return XCTFail() }
         XCTAssertNil(later)
         let trace = try JSONSerialization.data(withJSONObject: root["pafa_trace_20261127"]!)
@@ -661,8 +663,8 @@ final class WinterObservationTests: XCTestCase {
 
     func testAWCMetarUnixAndISO() throws {
         let body = """
-        [{"icaoId":"KBDR","obsTime":1769000000,"rawOb":"METAR KBDR 251200Z 01010KT 1SM -SN OVC010"},
-         {"icaoId":"KBDR","obsTime":"2026-01-25T13:10:00Z","rawOb":"SPECI KBDR 251310Z 02010KT 1SM FZRA"}]
+        [{"icaoId":"KPHL","obsTime":1769000000,"rawOb":"METAR KPHL 251200Z 01010KT 1SM -SN OVC010"},
+         {"icaoId":"KPHL","obsTime":"2026-01-25T13:10:00Z","rawOb":"SPECI KPHL 251310Z 02010KT 1SM FZRA"}]
         """.data(using: .utf8)!
         let obs = WinterObservations.parseMetars(body)
         XCTAssertEqual(obs.count, 2)

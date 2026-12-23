@@ -16,7 +16,7 @@ final class Build32AccuracyFileTests: XCTestCase {
     /// Realistic volume: 3 locations × 30 days × 8 issuances × 21 rows.
     func bigFile() -> AccuracyFile {
         var pairs: [VerifiedRecord] = []
-        for loc in ["nyc", "bos", "here@41.2,-73.2"] {
+        for loc in ["nyc", "bos", "here@40.0,-75.2"] {
             for issue in 0..<(30 * 8) {
                 let issued = TimeInterval(issue) * 3 * 3600
                 for row in 1...21 { pairs.append(pair(loc, issued: issued, valid: issued + TimeInterval(row) * 3600, t: 10 + Double(row) / 7)) }

@@ -5,6 +5,8 @@ import Foundation
 public enum SlimLaunchKind: String, Equatable, Sendable {
     case login
     case manual
+    /// Skyline opened again after an automatic update. Nobody asked for its window, and an open window stops the next update.
+    case update
 }
 
 /// Whether did-finish should open the main window. `showInDock` is an input and does not affect
@@ -51,18 +53,20 @@ public enum SlimLaunch {
 
     /// Login only for an open-application event whose property data is the login-item or
     /// service-item marker. Anything else, including a missing event or a missing parameter, is manual.
-    /// `-SkylineLaunchKind login|manual` replaces that result. `-SkylineSlimMode NO` (`slimModeNo`)
-    /// opens the window either way. `showInDock` is ignored.
+    /// `-SkylineLaunchKind login|manual|update` replaces that result; install-verified.sh passes `update`.
+    /// `afterAutomaticUpdate` stands in for it when an older build's installer opened Skyline and passed nothing.
+    /// `-SkylineSlimMode NO` (`slimModeNo`) opens the window either way. `showInDock` is ignored.
     public static func decide(
         eventClass: UInt32?,
         eventID: UInt32?,
         propData: UInt32?,
         launchKindArgument: String?,
+        afterAutomaticUpdate: Bool = false,
         slimModeNo: Bool,
         showInDock: Bool?
     ) -> SlimLaunchDecision {
         let kind = resolvedKind(eventClass: eventClass, eventID: eventID, propData: propData,
-                                launchKindArgument: launchKindArgument)
+                                launchKindArgument: launchKindArgument, afterAutomaticUpdate: afterAutomaticUpdate)
         let opensWindow = slimModeNo || kind == .manual
         // Dock preference is accepted so callers pass it, and so tests can show it does not decide.
         _ = showInDock
@@ -73,13 +77,13 @@ public enum SlimLaunch {
         eventClass: UInt32?,
         eventID: UInt32?,
         propData: UInt32?,
-        launchKindArgument: String?
+        launchKindArgument: String?,
+        afterAutomaticUpdate: Bool
     ) -> SlimLaunchKind {
-        switch launchKindArgument?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "login": return .login
-        case "manual": return .manual
-        default: return classified(eventClass: eventClass, eventID: eventID, propData: propData)
-        }
+        let argument = launchKindArgument?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let kind = argument.flatMap(SlimLaunchKind.init(rawValue:)) { return kind }
+        let kind = classified(eventClass: eventClass, eventID: eventID, propData: propData)
+        return kind == .manual && afterAutomaticUpdate ? .update : kind
     }
 
     private static func classified(eventClass: UInt32?, eventID: UInt32?, propData: UInt32?) -> SlimLaunchKind {

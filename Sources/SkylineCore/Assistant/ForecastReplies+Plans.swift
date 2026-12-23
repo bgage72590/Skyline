@@ -41,7 +41,7 @@ extension ForecastReplies {
 
     static let activities: [Activity] = [
         Activity(name: "painting outside", pattern: #"\b(paint\w*|stain(ing)?|seal(ing)? the)\b"#, floor: 50, ceiling: 90, ideal: 68, gust: 25, needsDaylight: true, length: 4, dryAfter: 12, need: "most paint needs %@ or more"),
-        Activity(name: "washing the car", pattern: #"\bwash\w* (my |the |our )?(car|truck|suv|van)\b|\bcar ?wash\b|\b(car|truck|suv|van) (washed|waxed|detailed)\b|\b(wax|detail)\w* (my |the |our )?(car|truck)\b"#, floor: 34, ceiling: 105, ideal: 65, gust: 40, needsDaylight: true, length: 1, dryAfter: 24, need: "water would freeze on the car"),
+        Activity(name: "washing the car", pattern: #"\bwash\w* (my |the |our |a )?(car|truck|suv|van)\b|\bcar ?wash\b|\b(car|truck|suv|van) (washed|waxed|detailed)\b|\b(wax|detail)\w* (my |the |our )?(car|truck)\b"#, floor: 34, ceiling: 105, ideal: 65, gust: 40, needsDaylight: true, length: 1, dryAfter: 24, need: "water would freeze on the car"),
         Activity(name: "pouring concrete", pattern: #"\b(concrete|cement|mortar|asphalt|blacktop)\b"#, floor: 40, ceiling: 92, ideal: 62, gust: 30, needsDaylight: true, length: 4, dryAfter: 24, need: "concrete needs %@ or more to set"),
         Activity(name: "driving with the top down", pattern: #"\btop (down|off)\b|\bconvertible\b"#, floor: 55, ceiling: 98, ideal: 74, gust: 35, need: "that's cold with the top down"),
         Activity(name: "stargazing", pattern: #"\b(stargaz\w*|telescope|meteors?|milky way|constellations?|northern lights|aurora|eclipse|astronomy)\b"#, ideal: 60, needsDark: true, needsClear: true, usual: 17..<24),
@@ -61,7 +61,7 @@ extension ForecastReplies {
         Activity(name: "camping", pattern: #"\b((?<!day )(?<!summer )(?<!sports )(?<!soccer )(?<!music )camp|camping|tent)\b(?! (?:has|bus|counsel\w*|director|group|kids))"#, floor: 35, ceiling: 96, ideal: 65, gust: 25, usual: 0..<24, length: 10, need: "that's cold for a tent"),
         Activity(name: "being on the water", pattern: #"\b(sail\w*|boat\w*|kayak\w*|canoe\w*|paddle ?board\w*|fishing|go fish)\b"#, floor: 45, ideal: 75, gust: 22, needsDaylight: true, usual: 6..<20, length: 3, need: "that's cold on the water"),
         Activity(name: "a fire outside", pattern: #"\b(fire ?pit|bonfire|campfire)\b"#, ideal: 50, gust: 18, usual: 16..<23, length: 2),
-        Activity(name: "grilling", pattern: #"\b(grill\w*|bbq|barbecue|cook ?out|smoke (a|the|some))\b"#, ceiling: 104, ideal: 72, gust: 30, usual: 11..<21),
+        Activity(name: "grilling", pattern: #"\b(grill\w*|bbqs?|barbe[cq]ues?|cook ?outs?|smoke (a|the|some))\b"#, ceiling: 104, ideal: 72, gust: 30, usual: 11..<21),
         Activity(name: "drying laundry outside", pattern: #"\blaundry\b|\b(hang|dry|line)\w* .*\b(clothes|wash|sheets)\b|\bclothes ?line\b"#, floor: 40, ceiling: 120, ideal: 75, gust: 35, needsDaylight: true, length: 3, need: "clothes won't dry well in that"),
         Activity(name: "mowing", pattern: #"\b(mow\w*|cut the (grass|lawn))\b"#, floor: 45, ceiling: 94, ideal: 68, gust: 35, needsDaylight: true, length: 2, need: "grass barely grows in that"),
         Activity(name: "working on a ladder", pattern: #"\b(ladders?|gutters?|(on|onto|up on) (the|my|our|a) roof|roofing|shingles|chimney)\b"#, ceiling: 92, ideal: 65, gust: 20, needsDaylight: true, length: 2),
@@ -358,7 +358,7 @@ extension ForecastReplies {
         return say(bad.count * 2 >= hours.count || good == nil ? .yes : .partly, fact, good.map { "\(span($0)) is better: \(conditions($0))" } ?? next(a, after: p.end), reason == .hot ? alertNote(after: p.start) : nil)
     }
 
-    private func flipped(_ reply: Reply) -> Reply {
+    func flipped(_ reply: Reply) -> Reply {
         var out = reply
         if reply.text.hasPrefix("Yes.") { out = Reply(text: "No." + reply.text.dropFirst(4), yes: false, isSpecific: reply.isSpecific) }
         for word in ["No.", "Probably not.", "Not really."] where reply.text.hasPrefix(word) { out = Reply(text: "Yes." + reply.text.dropFirst(word.count), yes: true, isSpecific: reply.isSpecific) }
@@ -705,7 +705,7 @@ extension ForecastReplies {
     /// Sledding needs a couple of inches on the ground.
     private func sledding() -> Reply {
         let p = q.period ?? ahead
-        let snow = v.spells(v.now, p.end).filter { $0.kind == .snow && $0.isLikely }.max { $0.snowCM < $1.snowCM }
+        let snow = v.spells(v.now, p.end).filter { $0.hasSnow && $0.isLikely && ($0.snowCM >= 0.5 || !$0.isSized) }.max { $0.snowCM < $1.snowCM }
         if let snow, !snow.isSized { return say(.maybe, v.says(whole(snow), chance: snow.chance), unsized(snow)) }
         guard let snow, let amount = v.amount(snow) else { return say(.no, "No snow shows up \(q.period?.phrase ?? horizon)", "I can't see how much is already on the ground") }
         return say(snow.snowCM >= 4.5 ? .yes : .unlikely, "\(amount) is expected \(v.when(whole(snow)))", snow.snowCM >= 4.5 ? nil : "\(q.has(#"\bsnow(man|ball|balls| fort)\b"#) ? "You'd want" : "Sledding takes") at least \(v.units.precipitation == .inches ? "2 inches" : "5 cm")")

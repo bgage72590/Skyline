@@ -247,8 +247,9 @@ final class OpenMeteoSourceFallbackTests: XCTestCase {
         XCTAssertEqual(r.forecastMode, .metNorwayOnly)
         XCTAssertEqual(r.current.temperature, 9.5, accuracy: 0.01)
         XCTAssertEqual(r.current.weatherCode, 0)
-        XCTAssertEqual(r.current.windSpeed, 7.2, accuracy: 0.01)
-        XCTAssertEqual(r.current.precipitation, 1.2, accuracy: 0.01)
+        XCTAssertEqual(try XCTUnwrap(r.current.windSpeed), 7.2, accuracy: 0.01)
+        XCTAssertEqual(try XCTUnwrap(r.current.precipitation), 1.2, accuracy: 0.01)
+        XCTAssertNil(r.current.humidity, "MET Norway's compact forecast has none: a gap, not 0 %")
         XCTAssertNil(r.current.dewPoint)
         XCTAssertNil(r.current.pressure)
         XCTAssertNil(r.current.uvIndex)
@@ -384,8 +385,8 @@ final class OpenMeteoSourceFallbackTests: XCTestCase {
         XCTAssertEqual(MetNorwayDisplay.weatherCode(symbol: "heavyrainshowers_day"), 65)
         XCTAssertEqual(MetNorwayDisplay.weatherCode(symbol: "snowshowers_night"), 85)
         XCTAssertEqual(MetNorwayDisplay.weatherCode(symbol: nil), 3)
-        XCTAssertTrue(MetNorwayDisplay.isDay(symbol: "cloudy_day", time: t0, coordinate: nyc.coordinate, timeZone: nyc.timeZone))
-        XCTAssertFalse(MetNorwayDisplay.isDay(symbol: "cloudy_night", time: t0, coordinate: nyc.coordinate, timeZone: nyc.timeZone))
+        XCTAssertTrue(MetNorwayDisplay.isDay(symbol: "cloudy_day", time: t0, coordinate: nyc.coordinate))
+        XCTAssertFalse(MetNorwayDisplay.isDay(symbol: "cloudy_night", time: t0, coordinate: nyc.coordinate))
         let hours = MetNorwayDisplay.decode(metBody(at: t0, symbol: "lightsnow_day", temperature: 1, windMS: 1, precip: 0.4))
         XCTAssertEqual(hours.first?.symbolCode, "lightsnow_day")
         let parts = MetNorwayDisplay.build(hours: hours, coordinate: paris.coordinate, timeZone: paris.timeZone, now: t0)
@@ -556,9 +557,16 @@ final class OpenMeteoSourceFallbackTests: XCTestCase {
         XCTAssertEqual(WidgetSnapshot.staleAfter, 2 * 3600)
     }
 
-    func testDiffDoesNotMentionSavedLocations() throws {
-        let diff = try git(["diff", "--", "Sources", "Tests"])
-        XCTAssertFalse(diff.contains("savedLocations"))
+    /// Every Mac's cities are stored under this key, so it is never renamed, moved or rewritten.
+    /// Code that works with the list in memory (`store.savedLocations`) may change.
+    func testSavedLocationsKeyIsUntouched() throws {
+        let key = "savedLocations.v1"
+        let changed = try git(["diff", "-U0", "--", "Sources"]).split(separator: "\n")
+            .filter { $0.hasPrefix("+") || $0.hasPrefix("-") }
+        XCTAssertFalse(changed.contains { $0.contains(key) }, "an edit touches the stored key")
+        // The diff only shows edits that aren't committed yet. This part holds afterwards too.
+        let store = repoRoot().appendingPathComponent("Sources/Skyline/Stores/WeatherStore.swift")
+        XCTAssertTrue(try String(contentsOf: store, encoding: .utf8).contains("static let locations = \"\(key)\""))
     }
 
     // MARK: Helpers

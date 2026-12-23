@@ -2,7 +2,7 @@ import Foundation
 
 /// False-green fix (item 3). IEM's NEXRAD tiles (national `USCOMP-N0Q` and single-site `N0B`) are
 /// coloured from raw base reflectivity, which keeps non-precipitation echoes: on a clear October night
-/// (KBDR "CLR", 9:35 PM ET Oct 15) the N0Q mosaic read 20–33 dBZ over Fairfield (nocturnal bird
+/// (the airport reported "CLR", 9:35 PM ET Oct 15) the N0Q mosaic read 20–33 dBZ (nocturnal bird
 /// migration / clear-air returns), so a higher dBZ floor would not have removed it. NOAA's MRMS
 /// lowest-altitude composite reflectivity (`lcref`) is quality-controlled (dual-pol non-meteorological
 /// echo removal) and was empty there while still showing real rain elsewhere.
@@ -49,6 +49,16 @@ public enum RadarQC {
         "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/mrms::lcref-\(formatter().string(from: time))/{z}/{x}/{y}.png"
     }
 
+    /// Whether that mask is from the frame's own 2 minutes. Until NOAA publishes one, the frame borrows the newest.
+    public static func isOwnMask(_ template: String, at time: Date) -> Bool {
+        maskTime(for: time, latestMask: .distantFuture).map(maskTemplate(at:)) == template
+    }
+
+    /// The mask a frame's template asks for (`…/{z}/{x}/{y}.png`), or nil when none is recent enough.
+    public static func maskTemplate(in frameTemplate: String) -> String? {
+        fragment(frameTemplate).params[String(fragmentKey.dropLast())]
+    }
+
     /// Adds the QC mask to observed IEM NEXRAD frames (forecast and already-masked frames untouched).
     public static func masked(_ frames: [RadarFrame], latestMask: Date) -> [RadarFrame] {
         frames.map { f in
@@ -62,8 +72,11 @@ public enum RadarQC {
     }
 
     /// Fragment parameters (`#raw=…&qc=…`): never sent to the server. Our URLs contain no `&`.
-    public static func fragment(_ url: URL) -> (base: String, params: [String: String]) {
-        let s = url.absoluteString
+    public static func fragment(_ url: URL) -> (base: String, params: [String: String]) { fragment(url.absoluteString) }
+
+    /// The same, for a frame's template. Don't make a `URL` of a template first: that turns `{z}` into
+    /// `%7Bz%7D`, which nothing fills in, so the mask is asked for at an address that doesn't exist.
+    public static func fragment(_ s: String) -> (base: String, params: [String: String]) {
         guard let h = s.firstIndex(of: "#") else { return (s, [:]) }
         var params: [String: String] = [:]
         for part in s[s.index(after: h)...].split(separator: "&") {

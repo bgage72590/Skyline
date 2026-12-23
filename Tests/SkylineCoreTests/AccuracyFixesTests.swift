@@ -16,7 +16,7 @@ private final class AFLockBox<T>: @unchecked Sendable {
 /// Accuracy fixes (station seeding, wind decimals, Forecast Confidence). Static fixtures only.
 final class AccuracyFixesTests: XCTestCase {
     private let stationsURL = URL(string: "https://api.weather.gov/gridpoints/OKX/33,42/stations")!
-    private let near = Coordinate(latitude: 41.16, longitude: -73.13)
+    private let near = Coordinate(latitude: 39.87, longitude: -75.23)
     private let nycTZ = TimeZone(identifier: "America/New_York")!
     private let honoluluTZ = TimeZone(identifier: "Pacific/Honolulu")!
 
@@ -43,7 +43,7 @@ final class AccuracyFixesTests: XCTestCase {
             if url.absoluteString.contains("/stations") {
                 stationGets.value += 1
                 if failStations { throw URLError(.notConnectedToInternet) }
-                return try Fixture.data("nws_stations_kbdr")
+                return try Fixture.data("nws_stations_kphl")
             }
             if url.absoluteString.contains("/observations") {
                 obsGets.value += 1
@@ -63,16 +63,16 @@ final class AccuracyFixesTests: XCTestCase {
         let client = recordingClient(stationGets: gets)
         let v = ForecastVerifier(directory: dir, client: client, now: { clock.now })
         // Cached fresh verification ID, no benchmark station, lastObsCheck 1 min ago, due empty.
-        await v.seedVerificationStationMeta(key: "bridgeport", stationID: "KBDR",
-                                            stationName: "Bridgeport", fetched: clock.now.addingTimeInterval(-3600),
+        await v.seedVerificationStationMeta(key: "philadelphia", stationID: "KPHL",
+                                            stationName: "Philadelphia", fetched: clock.now.addingTimeInterval(-3600),
                                             lastObsCheck: clock.now.addingTimeInterval(-60))
-        let before = await v.benchmarkStation(for: "bridgeport")
+        let before = await v.benchmarkStation(for: "philadelphia")
         XCTAssertNil(before)
-        await v.verifyIfDue(key: "bridgeport", stationsURL: stationsURL, near: near, cityElevationM: 38)
+        await v.verifyIfDue(key: "philadelphia", stationsURL: stationsURL, near: near, cityElevationM: 38)
         XCTAssertEqual(gets.value, 1)
-        let pick = await v.benchmarkStation(for: "bridgeport")
-        XCTAssertEqual(pick?.stationID.uppercased(), "KBDR")
-        let obsCheck = await v.lastObsCheck(for: "bridgeport")
+        let pick = await v.benchmarkStation(for: "philadelphia")
+        XCTAssertEqual(pick?.stationID.uppercased(), "KPHL")
+        let obsCheck = await v.lastObsCheck(for: "philadelphia")
         XCTAssertEqual(obsCheck, clock.now.addingTimeInterval(-60), "seed must not touch lastObsCheck")
     }
 
@@ -84,14 +84,14 @@ final class AccuracyFixesTests: XCTestCase {
         let client = recordingClient(stationGets: gets)
         let v = ForecastVerifier(directory: dir, client: client, now: { clock.now })
         // No stationID, no lastObsCheck, due empty.
-        await v.verifyIfDue(key: "bridgeport", stationsURL: stationsURL, near: near, cityElevationM: 38)
+        await v.verifyIfDue(key: "philadelphia", stationsURL: stationsURL, near: near, cityElevationM: 38)
         XCTAssertEqual(gets.value, 1)
-        let seeded = await v.benchmarkStation(for: "bridgeport")
-        XCTAssertEqual(seeded?.stationID.uppercased(), "KBDR")
-        let vid = await v.verificationStationID(for: "bridgeport")
-        XCTAssertEqual(vid?.uppercased(), "KBDR")
+        let seeded = await v.benchmarkStation(for: "philadelphia")
+        XCTAssertEqual(seeded?.stationID.uppercased(), "KPHL")
+        let vid = await v.verificationStationID(for: "philadelphia")
+        XCTAssertEqual(vid?.uppercased(), "KPHL")
         // Verify path again → 0 more GETs.
-        await v.verifyIfDue(key: "bridgeport", stationsURL: stationsURL, near: near, cityElevationM: 38)
+        await v.verifyIfDue(key: "philadelphia", stationsURL: stationsURL, near: near, cityElevationM: 38)
         XCTAssertEqual(gets.value, 1)
     }
 
@@ -102,14 +102,14 @@ final class AccuracyFixesTests: XCTestCase {
         let gets = AFLockBox(0)
         let client = recordingClient(stationGets: gets, failStations: true)
         let v = ForecastVerifier(directory: dir, client: client, now: { clock.now })
-        await v.verifyIfDue(key: "bridgeport", stationsURL: stationsURL, near: near, cityElevationM: 38)
+        await v.verifyIfDue(key: "philadelphia", stationsURL: stationsURL, near: near, cityElevationM: 38)
         XCTAssertEqual(gets.value, 1)
-        let skipNow = await v.shouldSkipUSStationSeed(key: "bridgeport", now: clock.now)
+        let skipNow = await v.shouldSkipUSStationSeed(key: "philadelphia", now: clock.now)
         let skipNearEnd = await v.shouldSkipUSStationSeed(
-            key: "bridgeport",
+            key: "philadelphia",
             now: clock.now.addingTimeInterval(ForecastVerifier.usStationSeedNegativeCache - 1))
         let skipAfter = await v.shouldSkipUSStationSeed(
-            key: "bridgeport",
+            key: "philadelphia",
             now: clock.now.addingTimeInterval(ForecastVerifier.usStationSeedNegativeCache + 1))
         XCTAssertTrue(skipNow)
         XCTAssertTrue(skipNearEnd)
@@ -125,17 +125,17 @@ final class AccuracyFixesTests: XCTestCase {
             if url.absoluteString.contains("/stations") {
                 gets.value += 1
                 try await Task.sleep(nanoseconds: 50_000_000)
-                return try Fixture.data("nws_stations_kbdr")
+                return try Fixture.data("nws_stations_kphl")
             }
             throw HTTPError.status(404, url)
         }
         let v = ForecastVerifier(directory: dir, client: client, now: { clock.now })
-        async let a: Void = v.verifyIfDue(key: "bridgeport", stationsURL: stationsURL, near: near, cityElevationM: 38)
-        async let b: Void = v.verifyIfDue(key: "bridgeport", stationsURL: stationsURL, near: near, cityElevationM: 38)
+        async let a: Void = v.verifyIfDue(key: "philadelphia", stationsURL: stationsURL, near: near, cityElevationM: 38)
+        async let b: Void = v.verifyIfDue(key: "philadelphia", stationsURL: stationsURL, near: near, cityElevationM: 38)
         _ = await (a, b)
         XCTAssertEqual(gets.value, 1)
-        let concPick = await v.benchmarkStation(for: "bridgeport")
-        XCTAssertEqual(concPick?.stationID.uppercased(), "KBDR")
+        let concPick = await v.benchmarkStation(for: "philadelphia")
+        XCTAssertEqual(concPick?.stationID.uppercased(), "KPHL")
     }
 
     func testNilForecastPointNoGET() async throws {
@@ -145,9 +145,9 @@ final class AccuracyFixesTests: XCTestCase {
         let gets = AFLockBox(0)
         let client = recordingClient(stationGets: gets)
         let v = ForecastVerifier(directory: dir, client: client, now: { clock.now })
-        await v.verifyIfDue(key: "bridgeport", stationsURL: stationsURL, near: nil, cityElevationM: 38)
+        await v.verifyIfDue(key: "philadelphia", stationsURL: stationsURL, near: nil, cityElevationM: 38)
         XCTAssertEqual(gets.value, 0)
-        let none = await v.benchmarkStation(for: "bridgeport")
+        let none = await v.benchmarkStation(for: "philadelphia")
         XCTAssertNil(none)
     }
 
@@ -163,25 +163,25 @@ final class AccuracyFixesTests: XCTestCase {
                                             lastObsCheck: clock.now.addingTimeInterval(-120))
         let issued = clock.now.addingTimeInterval(-4 * 3600)
         let valid = clock.now.addingTimeInterval(3600) // future → not due
-        await v.record([ForecastRecord(loc: "bridgeport", issued: issued, valid: valid,
-                                       f: ["blend": SourceValues(t: 10)])], key: "bridgeport")
+        await v.record([ForecastRecord(loc: "philadelphia", issued: issued, valid: valid,
+                                       f: ["blend": SourceValues(t: 10)])], key: "philadelphia")
         await v.record([ForecastRecord(loc: other, issued: issued, valid: valid,
                                        f: ["blend": SourceValues(t: 11)])], key: other)
-        let pendBefore = await v.pendingCount(for: "bridgeport")
-        let verBefore = await v.verifiedCount(for: "bridgeport")
+        let pendBefore = await v.pendingCount(for: "philadelphia")
+        let verBefore = await v.verifiedCount(for: "philadelphia")
         let otherID = await v.verificationStationID(for: other)
         let otherObs = await v.lastObsCheck(for: other)
-        await v.verifyIfDue(key: "bridgeport", stationsURL: stationsURL, near: near, cityElevationM: 38)
-        let pendAfter = await v.pendingCount(for: "bridgeport")
-        let verAfter = await v.verifiedCount(for: "bridgeport")
+        await v.verifyIfDue(key: "philadelphia", stationsURL: stationsURL, near: near, cityElevationM: 38)
+        let pendAfter = await v.pendingCount(for: "philadelphia")
+        let verAfter = await v.verifiedCount(for: "philadelphia")
         let otherIDAfter = await v.verificationStationID(for: other)
         let otherObsAfter = await v.lastObsCheck(for: other)
         XCTAssertEqual(pendAfter, pendBefore)
         XCTAssertEqual(verAfter, verBefore)
         XCTAssertEqual(otherIDAfter, otherID)
         XCTAssertEqual(otherObsAfter, otherObs)
-        let histPick = await v.benchmarkStation(for: "bridgeport")
-        XCTAssertEqual(histPick?.stationID.uppercased(), "KBDR")
+        let histPick = await v.benchmarkStation(for: "philadelphia")
+        XCTAssertEqual(histPick?.stationID.uppercased(), "KPHL")
     }
 
     func testNoExtraLookupOnceStationPresent() async throws {
@@ -191,13 +191,13 @@ final class AccuracyFixesTests: XCTestCase {
         let gets = AFLockBox(0)
         let client = recordingClient(stationGets: gets)
         let v = ForecastVerifier(directory: dir, client: client, now: { clock.now })
-        let pick = MetarStationPick(stationID: "KBDR", name: "Bridgeport",
+        let pick = MetarStationPick(stationID: "KPHL", name: "Philadelphia",
                                     coordinate: near, elevationM: 2, distanceKm: 1,
                                     elevationDeltaM: -36, pickedAt: clock.now)
-        await v.seedBenchmark(station: pick, key: "bridgeport", cityElevationM: 38)
-        await v.seedVerificationStationMeta(key: "bridgeport", stationID: "KBDR", fetched: clock.now)
+        await v.seedBenchmark(station: pick, key: "philadelphia", cityElevationM: 38)
+        await v.seedVerificationStationMeta(key: "philadelphia", stationID: "KPHL", fetched: clock.now)
         for _ in 0..<5 {
-            await v.verifyIfDue(key: "bridgeport", stationsURL: stationsURL, near: near, cityElevationM: 38)
+            await v.verifyIfDue(key: "philadelphia", stationsURL: stationsURL, near: near, cityElevationM: 38)
         }
         XCTAssertEqual(gets.value, 0)
     }
@@ -209,9 +209,9 @@ final class AccuracyFixesTests: XCTestCase {
         let gets = AFLockBox(0)
         let client = recordingClient(stationGets: gets)
         let v = ForecastVerifier(directory: dir, client: client, now: { clock.now })
-        await v.noteUSStationSeedFailure(key: "bridgeport",
+        await v.noteUSStationSeedFailure(key: "philadelphia",
                                          until: clock.now.addingTimeInterval(ForecastVerifier.usStationSeedNegativeCache))
-        await v.verifyIfDue(key: "bridgeport", stationsURL: stationsURL, near: near, cityElevationM: 38)
+        await v.verifyIfDue(key: "philadelphia", stationsURL: stationsURL, near: near, cityElevationM: 38)
         XCTAssertEqual(gets.value, 0)
         // Failure path itself records 24 h (covered by testFreshFetchFailureRecordsBackoff).
     }
@@ -225,10 +225,10 @@ final class AccuracyFixesTests: XCTestCase {
         let client = recordingClient(stationGets: gets, obsGets: obs)
         let v = ForecastVerifier(directory: dir, client: client, now: { clock.now })
         let prior = clock.now.addingTimeInterval(-90)
-        await v.seedVerificationStationMeta(key: "bridgeport", stationID: "KBDR", fetched: clock.now.addingTimeInterval(-3600),
+        await v.seedVerificationStationMeta(key: "philadelphia", stationID: "KPHL", fetched: clock.now.addingTimeInterval(-3600),
                                             lastObsCheck: prior)
-        await v.verifyIfDue(key: "bridgeport", stationsURL: stationsURL, near: near, cityElevationM: 38)
-        let obsCheck = await v.lastObsCheck(for: "bridgeport")
+        await v.verifyIfDue(key: "philadelphia", stationsURL: stationsURL, near: near, cityElevationM: 38)
+        let obsCheck = await v.lastObsCheck(for: "philadelphia")
         XCTAssertEqual(obsCheck, prior)
         XCTAssertEqual(obs.value, 0, "seed path must not GET observations")
         XCTAssertEqual(gets.value, 1)
@@ -287,12 +287,12 @@ final class AccuracyFixesTests: XCTestCase {
         let client = recordingClient(stationGets: gets)
         let v = ForecastVerifier(directory: dir, client: client, now: { clock.now },
                                  launchArguments: ["Skyline", "-SkylineAccuracyMeasurement"])
-        _ = await v.corrections("bridgeport", timeZoneIdentifier: "America/New_York", cityElevationM: 38, isUS: true)
-        let before = await v.correctionStatuses("bridgeport")
+        _ = await v.corrections("philadelphia", timeZoneIdentifier: "America/New_York", cityElevationM: 38, isUS: true)
+        let before = await v.correctionStatuses("philadelphia")
         XCTAssertTrue(before.contains { $0.line == BiasCorrection.offStationPending })
-        await v.verifyIfDue(key: "bridgeport", stationsURL: stationsURL, near: near, cityElevationM: 38)
+        await v.verifyIfDue(key: "philadelphia", stationsURL: stationsURL, near: near, cityElevationM: 38)
         XCTAssertEqual(gets.value, 1)
-        let after = await v.correctionStatuses("bridgeport")
+        let after = await v.correctionStatuses("philadelphia")
         XCTAssertFalse(after.isEmpty, "rows must remain visible after rebuild")
         XCTAssertFalse(after.contains { $0.line == BiasCorrection.offStationPending })
         XCTAssertFalse(after.contains { $0.line == BiasCorrection.offStation })
@@ -560,30 +560,30 @@ final class AccuracyFixesTests: XCTestCase {
             if url.absoluteString.contains("/stations") {
                 stationGets.value += 1
                 if failFlag.value { throw URLError(.notConnectedToInternet) }
-                return try Fixture.data("nws_stations_kbdr")
+                return try Fixture.data("nws_stations_kphl")
             }
             throw HTTPError.status(404, url)
         }
         let v = ForecastVerifier(directory: dir, client: client, now: { clock.now })
-        await v.verifyIfDue(key: "bridgeport", stationsURL: stationsURL, near: near, cityElevationM: 38)
+        await v.verifyIfDue(key: "philadelphia", stationsURL: stationsURL, near: near, cityElevationM: 38)
         XCTAssertEqual(stationGets.value, 1)
         XCTAssertEqual(obsGets.value, 0)
 
         clock.now = clock.now.addingTimeInterval(3600)
-        await v.verifyIfDue(key: "bridgeport", stationsURL: stationsURL, near: near, cityElevationM: 38)
+        await v.verifyIfDue(key: "philadelphia", stationsURL: stationsURL, near: near, cityElevationM: 38)
         XCTAssertEqual(stationGets.value, 1, "within back-off: 0 more stations GETs")
 
         clock.now = clock.now.addingTimeInterval(ForecastVerifier.usStationSeedNegativeCache)
         failFlag.value = false
         let issued = clock.now.addingTimeInterval(-4 * 3600)
         let valid = clock.now.addingTimeInterval(-30 * 60)
-        await v.record([ForecastRecord(loc: "bridgeport", issued: issued, valid: valid,
-                                       f: ["blend": SourceValues(t: 10)])], key: "bridgeport")
-        await v.verifyIfDue(key: "bridgeport", stationsURL: stationsURL, near: near, cityElevationM: 38)
+        await v.record([ForecastRecord(loc: "philadelphia", issued: issued, valid: valid,
+                                       f: ["blend": SourceValues(t: 10)])], key: "philadelphia")
+        await v.verifyIfDue(key: "philadelphia", stationsURL: stationsURL, near: near, cityElevationM: 38)
         XCTAssertEqual(stationGets.value, 2, "after back-off: verification may stations-GET again")
         XCTAssertEqual(obsGets.value, 1)
-        let id = await v.verificationStationID(for: "bridgeport")
-        XCTAssertEqual(id?.uppercased(), "KBDR")
+        let id = await v.verificationStationID(for: "philadelphia")
+        XCTAssertEqual(id?.uppercased(), "KPHL")
     }
 
     // MARK: Fix 3 — one shared level/reason for Insight, ModuleDetail and the Confidence tile

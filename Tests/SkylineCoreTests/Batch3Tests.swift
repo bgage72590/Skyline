@@ -74,7 +74,7 @@ final class Batch3Tests: XCTestCase {
     private func report(status: AccuracyReport.Status, days: Double, pairs: Int,
                         _ scores: [SourceScore]) -> AccuracyReport {
         AccuracyReport(status: status, daysCollected: days, verifiedPairs: pairs, pendingForecasts: 0,
-                       stationID: "KBDR", stationName: "Bridgeport", overall: Dictionary(uniqueKeysWithValues: scores.map { ($0.source, $0) }),
+                       stationID: "KPHL", stationName: "Philadelphia", overall: Dictionary(uniqueKeysWithValues: scores.map { ($0.source, $0) }),
                        byBucket: [:], recentWinner: nil, recentWinnerMAE: nil, weights: BlendWeights(), minDays: 3)
     }
 
@@ -127,7 +127,7 @@ final class Batch3Tests: XCTestCase {
     }
 
     func testAlertSubtitleSkipsHeadlineThatRestatesTheEvent() {
-        let desc = "* WHAT...Up to one half foot of inundation above ground level in low-lying areas near shorelines.\n\n* WHERE...Southern Fairfield County."
+        let desc = "* WHAT...Up to one half foot of inundation above ground level in low-lying areas near shorelines.\n\n* WHERE...Southern Westchester County."
         XCTAssertEqual(TextTidy.alertSubtitle(event: "Coastal Flood Statement",
                                               headline: "Coastal Flood Statement issued October 11 at 4:46PM EDT until October 12 at 1:00PM EDT by NWS Upton NY",
                                               description: desc),
@@ -151,9 +151,9 @@ final class Batch3Tests: XCTestCase {
     }
 
     func testMenuBarLocationNoLongerFollowsSelection() {
-        let a = loc("Boston"), b = loc("Fairfield")
+        let a = loc("Boston"), b = loc("Philadelphia")
         let me = WeatherLocation(id: WeatherLocation.currentLocationID, name: "My Location",
-                                 coordinate: Coordinate(latitude: 41, longitude: -73), isCurrentLocation: true)
+                                 coordinate: Coordinate(latitude: 40, longitude: -75), isCurrentLocation: true)
         XCTAssertEqual(LocationList.menuBarLocation(current: nil, saved: [a, b], pinnedID: nil)?.id, a.id)
         XCTAssertEqual(LocationList.menuBarLocation(current: me, saved: [a, b], pinnedID: nil)?.id, me.id)
         XCTAssertEqual(LocationList.menuBarLocation(current: me, saved: [a, b], pinnedID: b.id)?.id, b.id)

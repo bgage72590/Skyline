@@ -15,7 +15,7 @@ import SkylineCore
 final class RadarPlayback {
     /// Last source the user picked (or the default for the first city). Persisted so switching cities
     /// and relaunching keep RainViewer vs NEXRAD (QA #6). NEXRAD is still forced off outside CONUS.
-    private(set) var provider: RadarProvider = RadarProvider(rawValue: UserDefaults.standard.string(forKey: "radarProvider") ?? "") ?? .nexrad
+    private(set) var provider: RadarProvider = RadarProvider(stored: UserDefaults.standard.string(forKey: "radarProvider"))
     private(set) var frames: [RadarFrame] = []
     /// Loop length (NEXRAD). Persisted; RainViewer ignores it (its free tier is fixed at ~2 h).
     private(set) var range: RadarRange = RadarRange(rawValue: UserDefaults.standard.string(forKey: "radarRange") ?? "") ?? .oneHour
@@ -59,14 +59,14 @@ final class RadarPlayback {
     }
     var isPlaying = false {
         didSet {
-            updateHoldsLoop()
+            updateHold()
             updateClock()
             if isPlaying != oldValue { notifyMotion() }
         }
     }
     var isVisible = false {
         didSet {
-            updateHoldsLoop(); updateClock(); updateStormPoll(); updateFreshness()
+            updateHold(); updateClock(); updateStormPoll(); updateFreshness()
             // Tile retries pause while the window is hidden; catch up once it's back (next main-queue turn).
             if isVisible && !oldValue { RadarImageCache.shared.requestRetryWhenVisible() }
         }
@@ -77,15 +77,14 @@ final class RadarPlayback {
     var isScrubbingRadar = false {
         didSet {
             guard isScrubbingRadar != oldValue else { return }
-            updateHoldsLoop()
+            updateHold()
             notifyMotion()
         }
     }
-    /// Whether map views hold every frame of the loop. Only while playing (or queued to play), scrubbing,
-    /// or for `releaseLoopAfter` after that; otherwise just the shown frame's tiles stay in memory.
-    @ObservationIgnored private(set) var holdsLoop = false
+    /// How much of the loop the maps fetch and keep: every frame while playing (or queued to play) or scrubbing, and
+    /// for a while after that. Otherwise just the frame on screen.
+    @ObservationIgnored private(set) var hold = RadarLoopHold()
     @ObservationIgnored private var releaseTask: Task<Void, Never>?
-    static let releaseLoopAfter: Duration = .seconds(45)
     /// Fraction (0…1) of all frames' visible tiles that are loaded, reported by the map view.
     private(set) var progress: Double = 0
     private(set) var isLoadingIndex = false
@@ -148,14 +147,14 @@ final class RadarPlayback {
     /// Index of the newest observed scan ("now"); later frames are model forecasts.
     var nowIndex: Int { frames.lastIndex { !$0.isForecast } ?? max(0, frames.count - 1) }
     var hasForecastFrames: Bool { frames.last?.isForecast == true }
-    var isReady: Bool { !frames.isEmpty && progress >= 0.98 }
+    var isReady: Bool { !frames.isEmpty && progress >= RadarPolicy.readyProgress }
     /// Play was pressed but the loop is still loading: playback starts by itself when it's ready (R2).
     var isWaitingToPlay: Bool { isPlaying && !isReady && frames.count > 1 }
     var isRunning: Bool { clock.isOccupied }
 
-    /// Picks the right provider for a place and loads the frame index if stale. Keeps the user's last
-    /// choice across cities and relaunches (QA #6); falls back to RainViewer outside CONUS where NEXRAD
-    /// has holes. `load: false` when the caller awaits `loadFrames()` itself (L7: two index loads raced).
+    /// Settles the source, site and layer for a place (`RadarSelection`) and loads the frame index if stale.
+    /// Keeps the user's last choice across cities and relaunches (QA #6); RainViewer outside CONUS, where
+    /// NEXRAD has holes. `load: false` when the caller awaits `loadFrames()` itself (L7: two index loads raced).
     func configure(for location: WeatherLocation, load: Bool = true) {
         inCONUS = location.isInCONUS
         // Wipe storm arrows immediately on a city change so the old place's cells never linger.
@@ -166,21 +165,19 @@ final class RadarPlayback {
         let nearest = inCONUS ? NexradStation.nearest(to: next) : nil
         if nearest != nearestStation { nearestStation = nearest }
         updateStormPoll()
-        let newStation = siteChoice.resolvedStation(for: location.coordinate, inCONUS: inCONUS)
-        if newStation != station {
-            station = newStation
-            siteNote = nil
-            if provider == .nexrad, layer == .reflectivity, !frames.isEmpty {
-                setPlaying(false); resetFrames()
-                if load { Task { await loadFrames(force: true) } }
-                return
-            }
+        let old = RadarSelection(provider: provider, station: station, layer: layer)
+        // The persisted preference. It isn't written back when RainViewer stands in outside CONUS.
+        let saved = RadarProvider(stored: UserDefaults.standard.string(forKey: "radarProvider"))
+        let new = RadarSelection.resolved(saved: saved, site: siteChoice, layer: layer, coordinate: next, inCONUS: inCONUS)
+        if new.provider != old.provider { provider = new.provider }
+        if new.station != old.station { station = new.station; siteNote = nil }
+        if new.layer != old.layer { layer = new.layer }
+        let replaces = !frames.isEmpty && new.needsNewFrames(after: old)
+        if replaces {
+            setPlaying(false)
+            resetFrames()
         }
-        if !inCONUS, layer != .reflectivity { layer = .reflectivity; resetFrames() }
-        // Use the persisted preference; don't write it back when falling back outside CONUS.
-        let saved = RadarProvider(rawValue: UserDefaults.standard.string(forKey: "radarProvider") ?? "") ?? provider
-        let preferred = RadarProvider.resolved(saved: saved, inCONUS: inCONUS)
-        if preferred != provider { switchProvider(preferred, persist: false) } else if load { Task { await loadFrames() } }
+        if load { Task { await loadFrames(force: replaces) } }
     }
 
     private func resetFrames() {
@@ -188,6 +185,7 @@ final class RadarPlayback {
         progress = 0
         progressGate.reset()
         loadedAt = nil
+        pictureSource = nil // or the legend credits the last place's radar until the next paint
     }
 
     func setPrecipType(_ on: Bool) {
@@ -216,15 +214,13 @@ final class RadarPlayback {
         Task { await loadFrames(force: true) }
     }
 
-    func switchProvider(_ p: RadarProvider, persist: Bool = true) {
+    /// The user picked a source. Saved for US cities only when it was picked for one.
+    func switchProvider(_ p: RadarProvider) {
         guard p != provider else { return }
         provider = p
-        if persist { UserDefaults.standard.set(p.rawValue, forKey: "radarProvider") }
+        if RadarProvider.remembersPick(inCONUS: inCONUS) { UserDefaults.standard.set(p.rawValue, forKey: "radarProvider") }
         if p != .nexrad { layer = .reflectivity }
-        frames = []
-        progress = 0
-        progressGate.reset()
-        loadedAt = nil
+        resetFrames()
         Task { await loadFrames(force: true) }
     }
 
@@ -244,7 +240,7 @@ final class RadarPlayback {
 
     /// The nearest site for the current place (shown next to "Nearest" in the picker). Stored and
     /// observed: it used to be computed from an unobserved coordinate, so with a picked site (station
-    /// unchanged) the label kept the previous city's site (KOTX while Fairfield was selected).
+    /// unchanged) the label kept the previous city's site (KOTX while New York was selected).
     private(set) var nearestStation: NexradStation?
 
     func setRange(_ r: RadarRange) {
@@ -357,30 +353,29 @@ final class RadarPlayback {
     func addSink(_ sink: RadarLayerView) { sinks.add(sink) }
     func removeSink(_ sink: RadarLayerView) { sinks.remove(sink) }
 
-    private func updateHoldsLoop() {
-        let wanted = isVisible && (isPlaying || isScrubbingRadar)
-        if wanted {
-            releaseTask?.cancel(); releaseTask = nil
-            guard !holdsLoop else { return }
-            holdsLoop = true
+    private func updateHold() {
+        let before = hold
+        hold.update(isVisible: isVisible, isPlaying: isPlaying, isScrubbing: isScrubbingRadar)
+        if hold.fetchesLoop, !before.keepsScans {
             // The loop isn't loaded until the map says so: not "ready", so the clock can't step onto
             // blank frames before the first progress report.
             progress = 0
             progressGate.reset()
-            notifyLoopHold()
-        } else if holdsLoop, releaseTask == nil {
+        }
+        if !hold.awaitsRelease {
+            releaseTask?.cancel(); releaseTask = nil
+        } else if releaseTask == nil {
             // Keep the loop briefly (pause → play again is instant), then free all but the shown frame.
             releaseTask = Task { [weak self] in
-                try? await Task.sleep(for: Self.releaseLoopAfter)
+                try? await Task.sleep(for: RadarLoopHold.releaseAfter)
                 guard !Task.isCancelled, let self else { return }
                 self.releaseTask = nil
-                guard !(self.isVisible && (self.isPlaying || self.isScrubbingRadar)) else { return }
-                self.holdsLoop = false
+                self.hold.release()
                 self.notifyLoopHold()
-                MemoryRelief.soon()
+                RadarImageCache.shared.releaseLoop(hidden: !self.isVisible)
             }
-            if !isVisible { releaseTask?.cancel(); releaseTask = nil; holdsLoop = false; notifyLoopHold() }
         }
+        if hold != before { notifyLoopHold() }
     }
 
     private func notifyLoopHold() {

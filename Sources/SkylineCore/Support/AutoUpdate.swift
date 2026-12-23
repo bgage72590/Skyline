@@ -16,6 +16,8 @@ public enum AutoUpdateReason: String, Equatable, Sendable, Error, CaseIterable {
     case quietPeriod = "quiet_period"
     case inFlight = "in_flight"
     case preflightFailed = "preflight_failed"
+    /// The installer stopped before the new copy was in place.
+    case installFailed = "install_failed"
     case notNewer = "not_newer"
     case badBuild = "bad_build"
     case inconsistentFolder = "inconsistent_folder"
@@ -220,6 +222,9 @@ public struct AutoUpdateGate: Equatable, Sendable {
 
     public func refusal(_ state: State) -> AutoUpdateReason? { refusals(state).first }
 
+    /// What still keeps Skyline open once an automatic update is ready to go in. That update is the one in flight.
+    public func reasonsToStayOpen(_ state: State) -> [AutoUpdateReason] { refusals(state).filter { $0 != .inFlight } }
+
     /// Every reason the gate is refusing. A quiet-period retry is allowed only when each one is a
     /// visible window, the dropdown, or the 120 s quiet period.
     public func refusals(_ state: State) -> [AutoUpdateReason] {
@@ -304,6 +309,8 @@ public enum AutoUpdateSchedule {
     /// Manual Check for Updates waits out a dataless zip instead of telling the user to try later.
     /// The automatic check still uses `downloadTimeout` and lets the feed watch finish the rest.
     public static let manualDownloadTimeout: TimeInterval = 15 * 60
+    /// Longer than any install takes. After this Skyline stops waiting for its installer.
+    public static let installerLimit: TimeInterval = 15 * 60
 
     /// Absent stored value means on. The defaults key itself lives only in the share app target.
     public static func enabled(stored: Bool?) -> Bool { stored ?? true }
@@ -442,8 +449,8 @@ public enum LaunchSweep {
     }
 }
 
-/// Installer invocation for every identity. Automatic logs are deleted and never shown.
-/// Manual failures keep a log the identity's `showUpdateResultIfNeeded` can read.
+/// Installer invocation for every identity. A failed run keeps its log: `showUpdateResultIfNeeded` shows a manual one,
+/// and an automatic one becomes the note in the dropdown and Settings (`FailedInstall`).
 public enum InstallCommand {
     public static let fixedPATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 
@@ -487,25 +494,25 @@ public enum InstallCommand {
         ]
     }
 
+    /// `appPID` is the Skyline that stays open until the new copy is ready (`InstallHandoff`).
     public static func make(kind: Kind, installer: String, zip: String, expectBuild: Int, newerThan: Int,
-                            dest: String, home: String, tmpdir: String, resultLog: String) -> Invocation {
+                            dest: String, home: String, tmpdir: String, resultLog: String,
+                            appPID: Int32 = ProcessInfo.processInfo.processIdentifier) -> Invocation {
         var args = [installer]
         switch kind {
-        case .preflight:
-            args += ["--preflight", "--expect-build", String(expectBuild), "--newer-than", String(newerThan), zip]
-        case .automatic, .manual:
-            args += ["--expect-build", String(expectBuild), "--newer-than", String(newerThan), zip]
+        case .preflight: args += ["--preflight"]
+        case .automatic: args += ["--app-pid", String(appPID), "--result-log", resultLog, "--quiet-relaunch"]
+        case .manual: args += ["--app-pid", String(appPID), "--result-log", resultLog]
         }
+        args += ["--expect-build", String(expectBuild), "--newer-than", String(newerThan), zip]
         let env = environment(home: home, tmpdir: tmpdir, dest: dest)
         let quotedLog = shellQuote(resultLog)
         let quotedPartial = shellQuote(resultLog + ".partial")
         let joined = args.map(shellQuote).joined(separator: " ")
-        let failure: String
-        if kind == .automatic {
-            failure = "rm -f \(quotedPartial) \(quotedLog)"
-        } else {
-            failure = "mv -f \(quotedPartial) \(quotedLog)"
-        }
+        // When Skyline is opened again after a failure, the installer has moved the log already.
+        let keep = "mv -f \(quotedPartial) \(quotedLog)"
+        // An automatic update that only has to wait (exit 5) isn't a failure to report.
+        let failure = kind == .automatic ? "if [ $? -eq 5 ]; then rm -f \(quotedPartial); else \(keep); fi" : keep
         let shell = """
             rm -f \(quotedPartial)
             if /bin/bash \(joined) > \(quotedPartial) 2>&1; then
@@ -517,12 +524,29 @@ public enum InstallCommand {
         return Invocation(installerArguments: args, environment: env, shell: shell, opensByName: false)
     }
 
+    /// Why a preflight didn't pass. The installer exits 3 when the copy on disk is already newer, and nothing is wrong then.
+    public static func preflightRefusal(exitCode: Int32) -> AutoUpdateReason {
+        exitCode == 3 ? .notNewer : .preflightFailed
+    }
+
     public static func shellQuote(_ s: String) -> String {
         "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     public static func manualLogFileName(token: String, identity: String) -> String {
         manualLogPrefix(identity: identity) + token + ".txt"
+    }
+
+    /// The build is in the name so a copy opened after a failure knows which build it was.
+    public static func autoLogFileName(build: Int, token: String, identity: String) -> String {
+        autoLogPrefix(identity: identity) + "build\(build)-" + token + ".txt"
+    }
+
+    public static func autoLogBuild(_ name: String, identity: String) -> Int? {
+        guard isAutoLog(name, identity: identity) else { return nil }
+        let rest = name.dropFirst(autoLogPrefix(identity: identity).count)
+        guard rest.hasPrefix("build") else { return nil }
+        return Int(rest.dropFirst("build".count).prefix { $0 != "-" })
     }
 
     public static func isManualFailureLog(_ name: String, identity: String) -> Bool {
@@ -538,7 +562,12 @@ public enum InstallCommand {
         return name.hasPrefix(prefix) && name.hasSuffix(".txt")
     }
 
-    /// True only for a manual failure log. Automatic logs are never shown.
+    /// The log of an automatic update that hasn't finished.
+    public static func isUnfinishedAutoLog(_ name: String, identity: String) -> Bool {
+        name.hasSuffix(".partial") && isAutoLog(String(name.dropLast(".partial".count)), identity: identity)
+    }
+
+    /// True only for a manual failure log. An automatic one never gets an alert, which would stop the next update.
     public static func shownToUser(_ name: String, identity: String) -> Bool {
         isManualFailureLog(name, identity: identity)
     }
@@ -692,19 +721,30 @@ public enum FeedDownload {
     }
 }
 
+/// What a refused update says. None of it may send anyone to Install Skyline.command: that file comes from the same folder
+/// as the update that was refused, so whoever changed one could have changed the other.
 public enum ManualUpdateCopy {
     public static let syncing = "Try again in a few minutes once iCloud finishes syncing."
-    public static let couldNotVerify = "Nothing changed. Get the latest Install Skyline.command from the releases folder and run it, or try again later."
+    static let wrongPlace = "Nothing changed. Skyline can only update itself from an Applications folder that this account can change. Move Skyline there, open it, then try again."
+    static let noReleasesFolder = "Nothing changed. Skyline can't find its releases folder. Check that iCloud Drive is on, then try again."
+    static let installFailed = "Nothing changed. The installer stopped before it was done. Try again in a few minutes."
+
+    public static func couldNotVerify(identity: String) -> String {
+        "Nothing changed, because the new version didn't pass Skyline's checks. iCloud may still be syncing, so try again in a few minutes. If this keeps happening, don't open anything in the releases folder, including Install Skyline.command. Someone may have changed it. "
+            + (SkylineIdentity.isShare(identity)
+                ? "Ask Brian to publish Skyline again."
+                : "Use Update Skyline.command on the build Mac. It builds Skyline from GitHub and can publish it again.")
+    }
 
     public static func notNewer(build: Int) -> String {
         "This Mac already has the latest build (\(build))."
     }
 
     public static func badBuild(build: Int) -> String {
-        "Build \(build) failed its check on this Mac and won't be reinstalled automatically. Install a newer build when one is published, or use Install Skyline.command from the releases folder to reinstall by hand."
+        "Build \(build) failed its check on this Mac, so it won't be installed again. The next build will install as usual."
     }
 
-    public static func body(reason: AutoUpdateReason, build: Int) -> String {
+    public static func body(reason: AutoUpdateReason, build: Int, identity: String = SkylineIdentity.bundleID) -> String {
         switch reason {
         case .notCurrent, .timedOut:
             return syncing
@@ -715,18 +755,23 @@ public enum ManualUpdateCopy {
         case .downloadRequested:
             return "Downloading build \(build)…"
         case .inconsistentFolder, .probeFailed, .preflightFailed:
-            return couldNotVerify
+            return couldNotVerify(identity: identity)
+        case .installFailed:
+            return installFailed
         case .radarPlaying, .scrubbing:
             return "Pause the radar, then try Update Skyline… again."
         case .inFlight:
             return "Wait for the update already running on this Mac to finish, then try again."
         case .disabled:
-            return "Turn automatic updates on in Settings, or use Install Skyline.command from the releases folder."
+            return "Turn automatic updates on in Settings, then try again."
         case .windowVisible, .dropdownOpen, .quietPeriod:
-            return "Close Skyline's windows and try again in a couple of minutes, or use Install Skyline.command from the releases folder."
-        case .destNotAllowed, .notShareIdentity, .notApp, .symlink, .parentNotWritable, .translocated,
-             .readOnly, .releasesDirRefused, .ok, .feedChanged:
-            return couldNotVerify
+            return "Close Skyline's windows and try again in a couple of minutes."
+        case .destNotAllowed, .notShareIdentity, .notApp, .symlink, .parentNotWritable, .translocated, .readOnly:
+            return wrongPlace
+        case .releasesDirRefused:
+            return noReleasesFolder
+        case .ok, .feedChanged:
+            return syncing
         }
     }
 }

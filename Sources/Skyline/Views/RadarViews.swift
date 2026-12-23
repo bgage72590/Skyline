@@ -185,12 +185,16 @@ struct ExpandedRadarView: View {
                 store.showAlertOnMap(alert, wideLayout: true)
             }
         }
+        .onChange(of: location.id) { selectedAlert = nil }
         .task(id: location.id) {
             // One index load (L7): configure doesn't start its own when we await one here.
             radar.configure(for: location, load: false)
             await radar.loadFrames()
             // Expanding is an explicit "show me the loop"; the always-on panel waits for Space/Play.
-            if !isPanel, radar.frames.count > 1 { radar.setPlaying(true) }
+            if RadarPolicy.startsLoop(cancelled: Task.isCancelled, isPanel: isPanel, expanded: store.radarExpanded,
+                                      frameCount: radar.frames.count) {
+                radar.setPlaying(true)
+            }
         }
     }
 

@@ -295,9 +295,9 @@ struct AutomaticUpdateRow: View {
     var body: some View {
         Toggle("Install updates automatically", isOn: $automatic)
             .onChange(of: automatic) { _, on in AutoUpdater.setEnabled(on) }
-        Text(AutoUpdater.statusLine)
-            .font(.caption).foregroundStyle(.secondary)
-        Button(updates.downloadingTitle ?? "Update Skyline…") { UpdateAlerts.check() }
+        Text(updates.failure ?? AutoUpdater.statusLine)
+            .font(.caption).foregroundStyle(updates.failure == nil ? Color.secondary : Color.orange)
+        Button(updates.busyTitle ?? "Update Skyline…") { UpdateAlerts.check() }
             .disabled(updates.isPending)
     }
 }
@@ -380,7 +380,7 @@ struct PrivacyEnergySection: View {
 
     var body: some View {
         Section("Privacy & energy") {
-            Text("Skyline keeps up to 90 days of forecast-accuracy history for your cities (city-level, about 1 km) and a 14-day download cache, in your user Library. Time Machine backs them up. Nothing is sent anywhere except the weather services listed below; there is no tracking.")
+            Text("Skyline keeps about 45 days of forecast-accuracy history for your cities (city-level, about 1 km) and a 14-day download cache, in your user Library. Time Machine backs them up. Nothing is sent anywhere except the weather services listed below; there is no tracking.")
                 .font(.callout).foregroundStyle(.secondary)
             HStack {
                 Button(didReset ? "Accuracy data reset" : "Reset Accuracy Data…") { confirmReset = true }

@@ -1,13 +1,13 @@
 {
  "@context": [],
- "id": "https://api.weather.gov/gridpoints/OKX/57,68",
+ "id": "https://api.weather.gov/gridpoints/PHI/50,76",
  "type": "Feature",
  "properties": {
   "updateTime": "2026-01-24T20:55:41+00:00",
   "validTimes": "2026-01-24T20:00:00+00:00/P7DT4H",
-  "gridId": "OKX",
-  "gridX": 57,
-  "gridY": 68,
+  "gridId": "PHI",
+  "gridX": 50,
+  "gridY": 76,
   "temperature": {
    "uom": "wmoUnit:degC",
    "values": [

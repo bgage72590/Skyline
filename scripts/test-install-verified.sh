@@ -290,6 +290,8 @@ if [[ -n "${SKYLINE_TEST_PS_LINES:-}" ]]; then
   printf '%s\n' "$SKYLINE_TEST_PS_LINES"
 elif [[ -n "${SKYLINE_TEST_PS_PID:-}" && -n "${SKYLINE_TEST_PS_COMM:-}" ]]; then
   printf '%s %s\n' "$SKYLINE_TEST_PS_PID" "$SKYLINE_TEST_PS_COMM"
+elif [[ -f "${SKYLINE_TEST_PS_FILE:-}" ]]; then
+  cat "$SKYLINE_TEST_PS_FILE"
 fi
 exit 0
 EOF
@@ -333,13 +335,23 @@ EOF
 
 cat > "$FAKE/open" <<'EOF'
 #!/bin/bash
-echo "$*" >> "${SKYLINE_TEST_OPEN_LOG:-/tmp/skyline-test-open.log}"
-if [[ "${SKYLINE_TEST_OPEN_FAIL:-}" == 1 ]]; then
+log="${SKYLINE_TEST_OPEN_LOG:-/tmp/skyline-test-open.log}"
+echo "$*" >> "$log"
+# Skyline reads this log as it opens, so keep what was in it at that moment.
+if [[ -f "${SKYLINE_TEST_RESULT_LOG:-}" ]]; then
+  cp "$SKYLINE_TEST_RESULT_LOG" "$SKYLINE_TEST_RESULT_LOG.at-open"
+fi
+if [[ "${SKYLINE_TEST_OPEN_FAIL:-}" == 1 ]] || (( $(wc -l < "$log") <= ${SKYLINE_TEST_OPEN_FAILS:-0} )); then
   exit 1
 fi
 if [[ -n "${SKYLINE_TEST_HEALTH_PATH:-}" && -n "${SKYLINE_TEST_HEALTH_BODY:-}" ]]; then
   mkdir -p "$(dirname "$SKYLINE_TEST_HEALTH_PATH")"
   printf '%s\n' "$SKYLINE_TEST_HEALTH_BODY" > "$SKYLINE_TEST_HEALTH_PATH"
+fi
+# It opened, but this says it didn't.
+if [[ -n "${SKYLINE_TEST_OPENS_ANYWAY:-}" ]]; then
+  echo "4242 $SKYLINE_TEST_OPENS_ANYWAY/Contents/MacOS/Skyline" > "${SKYLINE_TEST_PS_FILE:?}"
+  exit 1
 fi
 exit 0
 EOF
@@ -360,7 +372,28 @@ if [[ "${SKYLINE_TEST_MV_PAUSE:-}" == aside && "${2:-}" == *".app.previous."* ]]
 fi
 exec /bin/mv "$@"
 EOF
-chmod +x "$FAKE/ditto" "$FAKE/codesign" "$FAKE/brctl" "$FAKE/stat" "$FAKE/osascript" "$FAKE/pgrep" "$FAKE/pkill" "$FAKE/open" "$FAKE/mv" "$FAKE/ps" "$FAKE/probe-ok" "$FAKE/probe-fail" "$FAKE/probe-sleep"
+
+cat > "$FAKE/skyline" <<'EOF'
+#!/bin/bash
+# The Skyline that is open when its update starts, doing its half of InstallHandoff.swift. $1 is the lock folder.
+# $2 is what it does once the new copy is ready: go, wait, silent, or stuck (says go, but doesn't quit). gone is a
+# Skyline that somebody quit before that.
+[[ "$2" != gone ]] || exit 0
+until [[ "$(cat "$1/ready" 2>/dev/null)" == "$$" ]]; do sleep 0.05; done
+case "$2" in
+  go | stuck) mv "$1/ready" "$1/go" ;;
+  wait) mv "$1/ready" "$1/wait" ;;
+esac
+if [[ "$2" == go ]]; then
+  # It reports in as it quits, and that says nothing about the new copy.
+  marker="$HOME/Library/Caches/com.briangage.Skyline/update-health"
+  mkdir -p "$(dirname "$marker")"
+  printf 'build=1\nwrittenAt=9999999999\n' > "$marker"
+  exit 0
+fi
+exec sleep 60
+EOF
+chmod +x "$FAKE/ditto" "$FAKE/codesign" "$FAKE/brctl" "$FAKE/stat" "$FAKE/osascript" "$FAKE/pgrep" "$FAKE/pkill" "$FAKE/open" "$FAKE/mv" "$FAKE/ps" "$FAKE/probe-ok" "$FAKE/probe-fail" "$FAKE/probe-sleep" "$FAKE/skyline"
 
 export SKYLINE_DITTO="$FAKE/ditto"
 export SKYLINE_CODESIGN="$FAKE/codesign"
@@ -378,6 +411,8 @@ reset_hooks() {
   unset SKYLINE_TEST_CODESIGN_REJECT_STAGE SKYLINE_TEST_DOWNLOAD_DELAY SKYLINE_TEST_BRCTL_NOOP
   unset SKYLINE_TEST_APP_RUNNING SKYLINE_TEST_MV_PAUSE SKYLINE_TEST_MV_READY SKYLINE_TEST_MV_PAUSE_SECS
   unset SKYLINE_TEST_MV_FAIL_SWAP SKYLINE_TEST_SIGNING_SHA1
+  unset SKYLINE_TEST_OPEN_FAIL SKYLINE_TEST_OPEN_FAILS SKYLINE_TEST_OPENS_ANYWAY SKYLINE_TEST_RESULT_LOG
+  unset SKYLINE_HANDOFF_TIMEOUT SKYLINE_CONFIRM_TIMEOUT
   export SKYLINE_DOWNLOAD_TIMEOUT=5
   export SKYLINE_POLL_INTERVAL=0.1
   export SKYLINE_QUIT_TIMEOUT=2
@@ -407,6 +442,7 @@ new_case() {
   export SKYLINE_TEST_PKILL_LOG="$CASE/pkill.log"
   export SKYLINE_TEST_PGREP_LOG="$CASE/pgrep.log"
   export SKYLINE_TEST_PS_LOG="$CASE/ps.log"
+  export SKYLINE_TEST_PS_FILE="$CASE/ps.txt"
   export SKYLINE_TEST_APP_DEAD="$CASE/app.dead"
   export SKYLINE_TEST_CODESIGN_LOG="$CASE/codesign.log"
   export SKYLINE_TEST_HEALTH_PATH="$HOME/Library/Caches/com.briangage.Skyline/update-health"
@@ -516,6 +552,13 @@ run_sync() {
   set -e
 }
 
+# For an update that isn't what Brian's Mac published. Nothing in the folder it came from is a way out.
+assert_safe_advice() {
+  grep -qF "Don't open anything in the folder it came from, including Install Skyline.command." "$1" \
+    || { cat "$1" >&2; fail "$(basename "$CASE") didn't warn about the folder"; }
+  grep -qF "Use Update Skyline.command on the build Mac." "$1" || fail "$(basename "$CASE") didn't say what to do instead"
+}
+
 launch() {
   local outfile="$1"; shift
   "$BASH_BIN" "$INSTALLER" "$@" >"$outfile" 2>&1 &
@@ -565,6 +608,8 @@ grep -q "does not match" "$CASE/out.txt" || fail "mismatch message missing"
 grep -q "nothing changed" "$CASE/out.txt" || fail "mismatch should say nothing changed"
 [[ -f "$DEST/OLD-MARKER" ]] || fail "mismatch replaced the old app"
 [[ ! -s "$CASE/open.log" ]] || fail "mismatch opened the app"
+grep -q "iCloud may still be bringing in the new version" "$CASE/out.txt" || fail "mismatch didn't mention iCloud"
+assert_safe_advice "$CASE/out.txt"
 assert_no_leftovers
 assert_user_data "mismatch"
 pass "sha256 mismatch refuses"
@@ -645,6 +690,7 @@ run_sync "$CASE/out.txt" "$ZIPDIR/Skyline.zip"
 [[ "$RC" == 1 ]] || { cat "$CASE/out.txt" >&2; fail "unsafe rc=$RC"; }
 grep -q "unsafe path" "$CASE/out.txt" || fail "unsafe message missing"
 [[ -f "$DEST/OLD-MARKER" ]] || fail "unsafe path replaced the old app"
+assert_safe_advice "$CASE/out.txt"
 assert_user_data "unsafe"
 pass "unsafe zip path refuses"
 
@@ -919,6 +965,7 @@ set -e
 [[ "$RC" == 1 ]] || { cat "$CASE/out.txt" >&2; fail "failed swap rc=$RC"; }
 grep -q "previous version restored" "$CASE/out.txt" || fail "failed swap message missing"
 [[ -f "$DEST/OLD-MARKER" ]] || fail "failed swap did not restore the old app"
+[[ "$(cat "$CASE/open.log")" == "$DEST" ]] || fail "failed swap left Skyline closed"
 assert_no_leftovers
 assert_user_data "failed swap"
 pass "failed swap restores the old app"
@@ -1039,6 +1086,7 @@ grep -q 'identifier "com.briangage.Skyline"' "$CASE/codesign.log" || fail "other
 grep -q 'strict=1 deep=1' "$CASE/codesign.log" || fail "other cert verify was not strict and deep"
 [[ -f "$DEST/OLD-MARKER" ]] || fail "other cert replaced the old app"
 [[ ! -s "$CASE/open.log" ]] || fail "other cert opened the app"
+assert_safe_advice "$CASE/out.txt"
 assert_no_leftovers
 assert_user_data "other cert"
 pass "other signing certificate is refused"
@@ -1077,6 +1125,18 @@ lock_rc=$?
 set -e
 [[ -f "$CASE/sourced-lock" ]] || fail "lock check never ran"
 [[ "$lock_rc" == 0 ]] || fail "sourced helpers could not take and release the lock (rc=$lock_rc)"
+# Skyline looks for these same names (InstallCommand.lockName).
+for pair in com.briangage.Skyline:skyline-install.lock com.briangage.Skyline.share:skyline-share-install.lock \
+  com.briangage.Skyline.qa:skyline-qa-install.lock; do
+  (
+    # shellcheck source=install-verified.sh
+    source "$INSTALLER"
+    BUNDLE_ID="${pair%%:*}"
+    acquire_lock
+    [[ "$LOCK" == "$TMPDIR/${pair#*:}" && -d "$LOCK" ]] || exit 9
+    release_lock
+  ) || fail "wrong lock for ${pair%%:*}"
+done
 pass "sourcing the installer does not install"
 
 # --- --no-relaunch is unsupported and touches nothing ---
@@ -1204,6 +1264,7 @@ unset SKYLINE_TEST_HEALTH_PATH
 run_sync "$CASE/out.txt" --expect-build 1 "$ZIPDIR/Skyline.zip"
 [[ "$RC" == 1 ]] || { cat "$CASE/out.txt" >&2; fail "missing health rc=$RC"; }
 [[ -f "$DEST/OLD-MARKER" ]] || fail "missing health did not restore"
+grep -q "didn't report that it was running" "$CASE/out.txt" || fail "missing health rolled back for another reason"
 [[ "$(cat "$HOME/Library/Caches/com.briangage.Skyline/update-bad-build" 2>/dev/null || true)" == "1" ]] || fail "missing health bad build"
 pass "missing health marker rolls back"
 
@@ -1215,6 +1276,7 @@ export SKYLINE_TEST_HEALTH_BODY=$'build=1\nwrittenAt=1'
 run_sync "$CASE/out.txt" --expect-build 1 "$ZIPDIR/Skyline.zip"
 [[ "$RC" == 1 ]] || { cat "$CASE/out.txt" >&2; fail "stale health rc=$RC"; }
 [[ -f "$DEST/OLD-MARKER" ]] || fail "stale health did not restore"
+grep -q "didn't report that it was running" "$CASE/out.txt" || fail "stale health rolled back for another reason"
 pass "stale health marker rolls back"
 
 new_case health-wrong
@@ -1225,6 +1287,7 @@ export SKYLINE_TEST_HEALTH_BODY=$'build=9\nwrittenAt=9999999999'
 run_sync "$CASE/out.txt" --expect-build 1 "$ZIPDIR/Skyline.zip"
 [[ "$RC" == 1 ]] || { cat "$CASE/out.txt" >&2; fail "wrong health rc=$RC"; }
 [[ -f "$DEST/OLD-MARKER" ]] || fail "wrong health did not restore"
+grep -q "didn't report that it was running" "$CASE/out.txt" || fail "wrong health rolled back for another reason"
 pass "health marker for a different build rolls back"
 
 # --- auto path refuses a missing sidecar; a share-id or QA-id zip is refused ---
@@ -1312,7 +1375,238 @@ run_sync "$CASE/out.txt" "$ZIPDIR/Skyline.zip"
 [[ "$RC" == 1 ]] || { cat "$CASE/out.txt" >&2; fail "symlink zip rc=$RC"; }
 grep -q 'symlink' "$CASE/out.txt" || fail "symlink message"
 [[ -f "$DEST/OLD-MARKER" ]] || fail "symlink zip replaced the app"
+assert_safe_advice "$CASE/out.txt"
 pass "symlink zip entry is refused"
+
+# --- Skyline's own updates: it stays open until the new copy is ready, and it never ends up closed ---
+# Runs the installer the way InstallCommand in AutoUpdate.swift does. $1 is what the open Skyline does ($FAKE/skyline).
+run_update() {
+  local answer="$1"
+  shift
+  LOG="$HOME/Library/Logs/skyline-update-1.txt"
+  mkdir -p "$HOME/Library/Logs"
+  export SKYLINE_TEST_RESULT_LOG="$LOG"
+  "$FAKE/skyline" "$TMPDIR/skyline-install.lock" "$answer" >/dev/null 2>&1 &
+  APP=$!
+  PIDS="$PIDS $APP"
+  disown "$APP" 2>/dev/null || true
+  if [[ "$answer" == stuck ]]; then echo "$APP $DEST/Contents/MacOS/Skyline" > "$SKYLINE_TEST_PS_FILE"; fi
+  run_sync "$LOG.partial" --app-pid "$APP" --result-log "$LOG" "$@" --expect-build 1 "$ZIPDIR/Skyline.zip"
+}
+new_update() {
+  new_case "$1"
+  prepare_zip 1
+  write_good_sha
+  seed_old
+  quiet_open="-g $DEST --args -SkylineLaunchKind update"
+}
+# The update stopped before it closed Skyline or touched anything.
+assert_nothing_happened() {
+  [[ "$RC" == "$1" ]] || { cat "$LOG.partial" >&2; fail "$(basename "$CASE") rc=$RC"; }
+  grep -qF "$2" "$LOG.partial" || { cat "$LOG.partial" >&2; fail "$(basename "$CASE") didn't say why"; }
+  [[ -f "$DEST/OLD-MARKER" ]] || fail "$(basename "$CASE") replaced the app"
+  [[ ! -s "$CASE/open.log" ]] || fail "$(basename "$CASE") opened Skyline, which it never closed"
+  assert_no_leftovers
+}
+
+new_update update-automatic
+run_update go --quiet-relaunch
+[[ "$RC" == 0 ]] || { cat "$LOG.partial" >&2; fail "automatic update rc=$RC"; }
+[[ ! -e "$DEST/OLD-MARKER" ]] || fail "automatic update left the old app"
+[[ "$(cat "$CASE/open.log")" == "$quiet_open" ]] || { cat "$CASE/open.log" >&2; fail "automatic update opened a window"; }
+[[ ! -s "$LOG.partial" ]] || { cat "$LOG.partial" >&2; fail "a good update left something to show"; }
+if kill -0 "$APP" 2>/dev/null; then fail "Skyline was still open"; fi
+assert_no_leftovers
+pass "an automatic update opens Skyline again without its window"
+
+new_update update-manual
+run_update go
+[[ "$RC" == 0 ]] || { cat "$LOG.partial" >&2; fail "manual update rc=$RC"; }
+[[ "$(cat "$CASE/open.log")" == "$DEST" ]] || { cat "$CASE/open.log" >&2; fail "a manual update should open as usual"; }
+pass "an update you ask for opens Skyline as usual"
+
+# The new copy never reports in. What the old copy wrote on its way out must not count.
+new_update update-rollback
+unset SKYLINE_TEST_HEALTH_PATH
+export SKYLINE_HEALTH_TIMEOUT=1
+run_update go --quiet-relaunch
+[[ "$RC" == 1 ]] || fail "rolled-back update rc=$RC"
+[[ -f "$DEST/OLD-MARKER" ]] || fail "rolled-back update did not restore the old app"
+[[ "$(cat "$CASE/open.log")" == "$quiet_open"$'\n'"$quiet_open" ]] || { cat "$CASE/open.log" >&2; fail "rolled-back update opened wrongly"; }
+grep -qF "Install failed (the new copy didn't report that it was running); previous version restored." "$LOG.at-open" \
+  || fail "the reason wasn't there when Skyline opened again"
+if grep -q "Signature OK" "$LOG"; then fail "the log has more than the reason"; fi
+assert_no_leftovers
+pass "a rolled-back update opens the old copy again, with the reason"
+
+new_update update-swapfail
+export SKYLINE_TEST_MV_FAIL_SWAP=1
+PATH="$FAKE:$PATH" run_update go
+[[ "$RC" == 1 ]] || fail "failed update swap rc=$RC"
+[[ -f "$DEST/OLD-MARKER" ]] || fail "failed update swap did not restore the old app"
+[[ "$(cat "$CASE/open.log")" == "$DEST" ]] || { cat "$CASE/open.log" >&2; fail "failed update swap left Skyline closed"; }
+grep -qF "couldn't be moved into place" "$LOG.at-open" || fail "the swap's reason wasn't there when Skyline opened again"
+assert_no_leftovers
+pass "a failure after Skyline closes opens it again, with the reason"
+
+new_update update-refused
+export SKYLINE_START_PROBE="$FAKE/probe-fail"
+run_update go
+assert_nothing_happened 1 "REFUSING: the new copy didn't start on this Mac"
+kill -0 "$APP" 2>/dev/null || fail "a refused update closed Skyline"
+pass "a refused update never closes Skyline"
+
+new_update update-in-use
+run_update wait --quiet-relaunch
+assert_nothing_happened 5 "Skyline is in use, so the update will wait; nothing changed."
+kill -0 "$APP" 2>/dev/null || fail "an update closed a Skyline in use"
+pass "an update waits for a Skyline in use"
+
+new_update update-silent
+export SKYLINE_HANDOFF_TIMEOUT=1
+run_update silent
+assert_nothing_happened 5 "Skyline didn't answer in time, so the update stopped; nothing changed."
+kill -0 "$APP" 2>/dev/null || fail "an update closed a Skyline that never answered"
+pass "an update that gets no answer stops"
+
+new_update update-gone
+run_update gone
+assert_nothing_happened 5 "Skyline was closed before the update was ready; nothing changed."
+pass "an update stops if Skyline is closed while it gets ready"
+
+new_update update-stuck
+export SKYLINE_HANDOFF_TIMEOUT=1 SKYLINE_QUIT_TIMEOUT=1 SKYLINE_QUIT_POLLS=2
+run_update stuck
+[[ "$RC" == 0 ]] || { cat "$LOG.partial" >&2; fail "stuck Skyline rc=$RC"; }
+if kill -0 "$APP" 2>/dev/null; then fail "a stuck Skyline was left running"; fi
+[[ ! -e "$DEST/OLD-MARKER" ]] || fail "a stuck Skyline stopped the update"
+pass "a Skyline that hangs while quitting is closed"
+
+# --- macOS can refuse to open an app for a moment ---
+new_update open-retry
+export SKYLINE_TEST_OPEN_FAILS=2
+run_sync "$CASE/out.txt" "$ZIPDIR/Skyline.zip"
+[[ "$RC" == 0 ]] || { cat "$CASE/out.txt" >&2; fail "open retry rc=$RC"; }
+[[ "$(grep -c . "$CASE/open.log")" == 3 ]] || { cat "$CASE/open.log" >&2; fail "open was not tried three times"; }
+pass "opening is tried again"
+
+new_update open-anyway
+export SKYLINE_TEST_OPENS_ANYWAY="$DEST"
+run_sync "$CASE/out.txt" "$ZIPDIR/Skyline.zip"
+[[ "$RC" == 0 ]] || { cat "$CASE/out.txt" >&2; fail "open anyway rc=$RC"; }
+[[ "$(grep -c . "$CASE/open.log")" == 1 ]] || { cat "$CASE/open.log" >&2; fail "a running Skyline was opened again"; }
+pass "a Skyline that did open isn't opened twice"
+
+# --- an older build goes in only when somebody says so ---
+set_build() {
+  python3 - "$1/Contents/Info.plist" "$2" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], "rb") as handle:
+    data = plistlib.load(handle)
+data["CFBundleVersion"] = sys.argv[2]
+with open(sys.argv[1], "wb") as handle:
+    plistlib.dump(data, handle)
+PY
+}
+# Build $2 is on this Mac, and build $3 is in the zip.
+new_direction() {
+  new_case "$1"
+  seed_old
+  set_build "$DEST" "$2"
+  make_bundle "$CASE/src/Skyline.app"
+  set_build "$CASE/src/Skyline.app" "$3"
+  make_zip "$CASE/src/Skyline.app" "$ZIPDIR/Skyline.zip"
+  write_good_sha
+  export SKYLINE_TEST_HEALTH_BODY="build=$3"$'\nwrittenAt=9999999999'
+  older="WARNING: this is an older Skyline. This Mac has build $2, and this is build $3."
+}
+# In a terminal, typing the answers in $1.
+run_typed() {
+  local answers="$1"
+  shift
+  set +e
+  "$ROOT/scripts/type-answers.py" "$answers" "$BASH_BIN" "$INSTALLER" "$@" "$ZIPDIR/Skyline.zip" >"$CASE/out.txt" 2>&1
+  RC=$?
+  set -e
+}
+assert_kept() {
+  [[ "$RC" == 3 ]] || { cat "$CASE/out.txt" >&2; fail "$(basename "$CASE") rc=$RC"; }
+  grep -qF "$1" "$CASE/out.txt" || { cat "$CASE/out.txt" >&2; fail "$(basename "$CASE") didn't say \"$1\""; }
+  [[ -f "$DEST/OLD-MARKER" && ! -s "$CASE/open.log" ]] || fail "$(basename "$CASE") touched the app"
+  assert_no_leftovers
+}
+assert_warned() {
+  grep -qF "$older" "$CASE/out.txt" || { cat "$CASE/out.txt" >&2; fail "$(basename "$CASE") didn't warn"; }
+}
+assert_went_back() {
+  [[ "$RC" == 0 ]] || { cat "$CASE/out.txt" >&2; fail "$(basename "$CASE") rc=$RC"; }
+  assert_warned
+  assert_installed "$CASE/out.txt"
+}
+
+new_direction older-unasked 300 299
+run_sync "$CASE/out.txt" "$ZIPDIR/Skyline.zip" </dev/null
+assert_kept "Kept build 300; nothing changed."
+assert_warned
+grep -qF "run this again with --allow-downgrade" "$CASE/out.txt" || fail "older build didn't say how to install it anyway"
+pass "an older build is refused when there's nobody to ask"
+
+new_direction older-no 300 299
+run_typed n
+assert_kept "Kept build 300; nothing changed."
+assert_warned
+pass "an older build is refused when the answer is n"
+
+new_direction older-unanswered 300 299
+export SKYLINE_CONFIRM_TIMEOUT=1
+run_typed ""
+assert_kept "Kept build 300; nothing changed."
+pass "an older build is refused when nobody answers"
+
+new_direction older-yes 300 299
+run_typed y
+assert_went_back
+pass "an older build goes in when the answer is y"
+
+new_direction older-allowed 300 299
+run_sync "$CASE/out.txt" --allow-downgrade "$ZIPDIR/Skyline.zip" </dev/null
+assert_went_back
+pass "--allow-downgrade installs an older build without asking"
+
+new_direction newer-by-hand 300 301
+run_typed ""
+[[ "$RC" == 0 ]] || { cat "$CASE/out.txt" >&2; fail "newer build rc=$RC"; }
+grep -qF "This Mac has build 300. Installing build 301." "$CASE/out.txt" || fail "newer build didn't say which builds"
+if grep -q "WARNING" "$CASE/out.txt"; then fail "newer build warned"; fi
+assert_installed "$CASE/out.txt"
+pass "a newer build goes in without a question"
+
+# Skyline's own updates never go back, whatever is typed or passed. Here the copy on disk is newer than the open one.
+new_direction older-automatic 300 299
+run_typed y --allow-downgrade --expect-build 299 --newer-than 298
+assert_kept "Not newer: build 299 vs installed 300; nothing changed."
+if grep -q "Install the older build anyway" "$CASE/out.txt"; then fail "an automatic update asked"; fi
+pass "Skyline's own updates never install an older build"
+
+# The double-click installer that publish-icloud.sh puts together.
+new_direction older-command 300 299
+{
+  cat "$ROOT/scripts/install-command-header.sh"
+  sed '1d' "$INSTALLER"
+  cat "$ROOT/scripts/install-command-footer.sh"
+} > "$ZIPDIR/Install Skyline.command"
+run_command() {
+  set +e
+  "$BASH_BIN" "$ZIPDIR/Install Skyline.command" "$@" </dev/null >"$CASE/out.txt" 2>&1
+  RC=$?
+  set -e
+}
+run_command
+assert_kept "Kept build 300; nothing changed."
+assert_warned
+run_command --allow-downgrade
+assert_went_back
+pass "Install Skyline.command warns too, and takes --allow-downgrade"
 
 if [[ -x "$ROOT/scripts/test-share-variant.sh" ]]; then
   "$BASH_BIN" "$ROOT/scripts/test-share-variant.sh"

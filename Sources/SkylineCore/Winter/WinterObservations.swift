@@ -22,7 +22,7 @@ public struct WinterMetarOb: Sendable, Equatable {
 
 /// IEM daily snow and METAR present-weather. Does not touch `METARParser` or `StationObservation`.
 public enum WinterObservations {
-    /// 4-letter id starting with K tries the id without K first (KBDR → BDR, then KBDR).
+    /// 4-letter id starting with K tries the id without K first (KPHL → PHL, then KPHL).
     /// Alaska, Hawaii, and Puerto Rico keep the full id (PAFA). Anything else is unscoreable.
     public static func stationIDCandidates(_ id: String) -> [String]? {
         let s = id.trimmingCharacters(in: .whitespaces).uppercased()

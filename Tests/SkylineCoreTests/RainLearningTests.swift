@@ -605,7 +605,12 @@ final class RainLearningTests: XCTestCase {
         let offService = WeatherService(client: MockHTTPClient(), cache: ResponseCache(directory: nil, now: { clock.now }),
                                         verifier: offV, now: { clock.now })
         let off = try await offService.report(for: place)
-        XCTAssertEqual(on.daily, off.daily)
+        // A day's chance is never below its wettest hour's, calibrated or not. The rest of the day ignores calibration.
+        func withoutChances(_ daily: [DailyForecast]) -> [DailyForecast] {
+            daily.map { var day = $0; day.precipitationProbability = nil; return day }
+        }
+        XCTAssertEqual(withoutChances(on.daily), withoutChances(off.daily))
+        XCTAssertTrue(zip(on.daily, off.daily).contains { ($0.precipitationProbability ?? 0) > ($1.precipitationProbability ?? 0) })
         XCTAssertEqual(on.hourly.map(\.weatherCode), off.hourly.map(\.weatherCode))
         XCTAssertEqual(on.hourly.map(\.temperature), off.hourly.map(\.temperature))
         XCTAssertTrue(zip(on.hourly, off.hourly).contains { $0.precipitationProbability != $1.precipitationProbability })
@@ -827,6 +832,8 @@ final class RainLearningTests: XCTestCase {
 
     // MARK: 23 — replay (opt-in)
 
+    /// The bundled file only shows the format, with made-up numbers. Results worth comparing come from a real
+    /// log, so they stay out of the repository: point `SKYLINE_REFERENCE_JSON` at them.
     func testReplayMatchesReferenceWhenEnvSet() throws {
         guard let jsonl = ProcessInfo.processInfo.environment["SKYLINE_VERIFIED_JSONL"] else { return }
         let referenceURL: URL
