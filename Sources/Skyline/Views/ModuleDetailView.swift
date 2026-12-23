@@ -72,12 +72,14 @@ struct ModuleDetailView: View {
         self.report = report
         self.inspector = inspector
         _module = State(initialValue: selection.module)
-        _day = State(initialValue: selection.day ?? report.daily.first?.date ?? Date())
+        _day = State(initialValue: selection.day ?? report.upcomingDays().first?.date ?? Date())
     }
 
     private var units: DisplayUnits { store.units }
     private var tz: TimeZone { report.timeZone }
-    private var selectedDay: DailyForecast? { report.daily.first { $0.date == day } ?? report.daily.first }
+    /// Today first: a forecast from before midnight still starts with yesterday.
+    private var days: [DailyForecast] { report.upcomingDays() }
+    private var selectedDay: DailyForecast? { days.first { $0.date == day } ?? days.first }
 
     var body: some View {
         if inspector {
@@ -161,9 +163,10 @@ struct ModuleDetailView: View {
 
     private var dayStrip: some View {
         let now = Date()
+        let shown = selectedDay?.date
         return HStack(spacing: 0) {
-            ForEach(report.daily) { d in
-                let selected = d.date == day
+            ForEach(days) { d in
+                let selected = d.date == shown
                 let spoken = DailyDateLabel.label(day: d.date, now: now, timeZone: tz).accessibility
                 Button {
                     day = d.date
@@ -215,25 +218,19 @@ struct ModuleDetailView: View {
                     .font(.title3).opacity(0.85)
                     .lineLimit(1).minimumScaleFactor(0.7)
             case .uv:
-                Text("\(Int((d.uvIndexMax ?? 0).rounded()))").font(.system(size: 40, weight: .medium))
-                Text(UVScale.category(d.uvIndexMax)).font(.title3).opacity(0.85)
+                readout(.uv(d.uvIndexMax))
             case .wind:
-                Text(units.speedString(d.windSpeedMax)).font(.system(size: 40, weight: .medium))
-                Text("Gusts \(units.speedString(d.windGustMax)) · \(Compass.abbreviation(d.windDirectionDominant))").font(.title3).opacity(0.85)
+                readout(.wind(on: d, units: units))
             case .precipitation:
-                Text(units.precipitationString(d.precipitationSum ?? 0)).font(.system(size: 40, weight: .medium))
-                Text("\(Int((d.precipitationProbability ?? 0).rounded()))% chance").font(.title3).opacity(0.85)
+                readout(.precipitation(on: d, units: units))
             case .humidity:
-                let values = d.hours(from: report.hourly, timeZone: tz).compactMap(\.humidity)
-                Text("\(Int((values.reduce(0, +) / Double(max(values.count, 1))).rounded()))%").font(.system(size: 40, weight: .medium))
-                Text("Average").font(.title3).opacity(0.85)
+                readout(.humidity(on: d, in: report))
             case .visibility:
                 Text(units.visibilityString(d.hours(from: report.hourly, timeZone: tz).compactMap(\.visibility).min()))
                     .font(.system(size: 40, weight: .medium))
                 Text("Lowest").font(.title3).opacity(0.85)
             case .pressure:
-                Text(units.pressureString(d.hours(from: report.hourly, timeZone: tz).compactMap(\.pressure).first ?? report.current.pressure))
-                    .font(.system(size: 40, weight: .medium))
+                readout(.pressure(on: d, in: report, now: Date(), units: units))
             case .sun:
                 sunHeadline(d)
             case .moon:
@@ -250,6 +247,12 @@ struct ModuleDetailView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func readout(_ r: DetailReadout) -> some View {
+        Text(r.value).font(.system(size: 40, weight: .medium))
+        Text(r.detail).font(.title3).opacity(0.85)
     }
 
     private func points(_ d: DailyForecast) -> [ChartPoint] {
@@ -484,11 +487,11 @@ struct ModuleDetailView: View {
                                                       analysed: d.winterAnalysed == true) ?? d.condition.description
             return d.summary ?? "\(spoken). High \(units.temperatureString(d.high, withUnit: true)), low \(units.temperatureString(d.low, withUnit: true))."
         case .uv:
-            return "UV index peaks at \(Int((d.uvIndexMax ?? 0).rounded())) (\(UVScale.category(d.uvIndexMax))). Use sun protection when it is 3 or higher."
+            return DetailReadout.uvSentence(d)
         case .wind:
-            return "Winds up to \(units.speedString(d.windSpeedMax)) from the \(Compass.abbreviation(d.windDirectionDominant)), with gusts to \(units.speedString(d.windGustMax))."
+            return DetailReadout.windSentence(d, units: units)
         case .precipitation:
-            return "\(Int((d.precipitationProbability ?? 0).rounded()))% chance of precipitation, \(units.precipitationString(d.precipitationSum ?? 0)) expected. The chart shows the hourly chance."
+            return DetailReadout.precipitationSentence(d, units: units)
         case .feelsLike:
             return "Feels-like temperature combines air temperature, humidity and wind."
         case .humidity:

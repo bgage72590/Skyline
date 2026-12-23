@@ -30,6 +30,21 @@ public enum Endpoints {
         return u.url!
     }
 
+    /// The models a forecast URL asks for.
+    static func models(in url: URL) -> [ForecastModel] {
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        let names = items?.first { $0.name == "models" }?.value?.split(separator: ",") ?? []
+        return names.compactMap { ForecastModel(rawValue: String($0)) }
+    }
+
+    /// The same request for other models.
+    static func forecast(_ url: URL, models: [ForecastModel]) -> URL {
+        guard var u = URLComponents(url: url, resolvingAgainstBaseURL: false), let items = u.queryItems else { return url }
+        let names = models.map(\.rawValue).joined(separator: ",")
+        u.queryItems = items.map { $0.name == "models" ? URLQueryItem(name: $0.name, value: names) : $0 }
+        return u.url ?? url
+    }
+
     /// `models=best_match` half: current, minutely_15, and the bare hourly/daily columns.
     public static func openMeteoForecastB(_ c: Coordinate) -> URL {
         var u = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!

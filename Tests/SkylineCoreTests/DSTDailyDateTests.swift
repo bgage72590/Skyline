@@ -295,8 +295,8 @@ final class DSTDailyDateTests: XCTestCase {
 
     func testBlendAlignmentNov2NWSAndOMIndex() throws {
         // Distinct OM max/min per index; NWS Nov 2 daytime high is unmistakable.
-        let maxes = (0..<10).map { 100.0 + Double($0) } // index 6 (Nov 2) → 106
-        let mins = (0..<10).map { 50.0 + Double($0) }
+        let maxes = (0..<10).map { 20.0 + Double($0) } // index 6 (Nov 2) → 26
+        let mins = (0..<10).map { Double($0) }
         let om = nycFallBackResponse(maxes: maxes, mins: mins, withHourly: true)
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = Self.nycTZ
@@ -319,10 +319,10 @@ final class DSTDailyDateTests: XCTestCase {
         let nws = try XCTUnwrap(day.sources.first { $0.name.hasPrefix("National Weather Service") })
         XCTAssertEqual(nws.high, 33.0)
         XCTAssertEqual(nws.low, 12.0)
-        // OM Best Match column for Nov 2 is index 6 (106 / 56), not Nov 1's 105 / 55.
+        // OM Best Match column for Nov 2 is index 6 (26 / 6), not Nov 1's 25 / 5.
         let bm = try XCTUnwrap(day.sources.first { $0.name.contains("Best Match") })
-        XCTAssertEqual(bm.high, 106.0)
-        XCTAssertEqual(bm.low, 56.0)
+        XCTAssertEqual(bm.high, 26.0)
+        XCTAssertEqual(bm.low, 6.0)
         let nov1 = try XCTUnwrap(daily.first {
             abs($0.date.timeIntervalSince(cal.startOfDay(for: nov2Start.addingTimeInterval(-86400)))) < 1
         })
@@ -353,8 +353,8 @@ final class DSTDailyDateTests: XCTestCase {
     // MARK: 10. dailyIssues Best Match index
 
     func testDailyIssuesBestMatchIndexMatchesCorrectedDay() throws {
-        let maxes = (0..<10).map { 200.0 + Double($0) }
-        let mins = (0..<10).map { 100.0 + Double($0) }
+        let maxes = (0..<10).map { 30.0 + Double($0) }
+        let mins = (0..<10).map { 10.0 + Double($0) }
         let om = nycFallBackResponse(maxes: maxes, mins: mins, withHourly: true)
         let daily = ForecastBlender.blendDaily(openMeteo: om, nwsPeriods: [], timeZone: Self.nycTZ)
         let issued = Date(timeIntervalSince1970: 1_793_073_600)
@@ -364,8 +364,8 @@ final class DSTDailyDateTests: XCTestCase {
         cal.timeZone = Self.nycTZ
         let nov2 = cal.startOfDay(for: try XCTUnwrap(cal.date(from: DateComponents(year: 2026, month: 11, day: 2))))
         let issue = try XCTUnwrap(issues.first { abs($0.localDay.timeIntervalSince(nov2)) < 1 })
-        XCTAssertEqual(issue.highs[BenchmarkForecastKind.bestMatch.rawValue], 206.0)
-        XCTAssertEqual(issue.lows[BenchmarkForecastKind.bestMatch.rawValue], 106.0)
+        XCTAssertEqual(issue.highs[BenchmarkForecastKind.bestMatch.rawValue], 36.0)
+        XCTAssertEqual(issue.lows[BenchmarkForecastKind.bestMatch.rawValue], 16.0)
     }
 
     // MARK: 11. Compat scrub

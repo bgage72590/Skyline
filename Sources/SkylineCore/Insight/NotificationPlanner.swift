@@ -196,7 +196,7 @@ public enum NotificationPlanner {
                          timeLabel: (Date) -> String) -> (PlannedNotification, NotificationState.RainKind)? {
         let q = report.minutely.filter { $0.time > now }.sorted { $0.time < $1.time }
         guard let first = q.first, first.time.timeIntervalSince(now) <= 15 * 60 else { return nil }
-        let kind = report.current.temperature <= 0 ? "Snow" : "Rain"
+        let kind = report.nowcastKind(at: now)
         let locID = report.location.id
         let last = state.rain[locID]
         // Hysteresis against showers flapping start/stop/start (Code Reviewer batch 4, M3): a new "starting"

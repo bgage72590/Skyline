@@ -98,7 +98,7 @@ public struct WinterDisplayTuning: Sendable, Equatable {
 }
 
 /// Fresh NWS grid kinds and ice. About 2–3 KB. Raw grid bytes are not kept here.
-public struct WinterGridOverlay: Sendable, Equatable {
+public struct WinterGridOverlay: Codable, Sendable, Equatable {
     public var key: String
     public var fetchedAt: Date
     /// First hour-ending the `kinds` string describes. Hours before this are uncovered.

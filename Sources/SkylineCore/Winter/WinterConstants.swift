@@ -39,8 +39,10 @@ public enum WinterConstants {
     public static let cacheTTL: TimeInterval = 1800
     /// Oldest request C that may still fill a total when a live one isn't ready (seconds).
     public static let staleMax: TimeInterval = 10800
-    /// Background request C gives up waiting after this. The forecast path never waits on it (A1).
+    /// Background request C gives up waiting after this. The forecast path waits `firstLookWait` at most (A1).
     public static let requestCTimeout: TimeInterval = 8
+    /// How long a forecast with no snow or ice in hand waits for request C and the NWS grid together.
+    public static let firstLookWait: TimeInterval = 2.5
     /// NWS grid is asked at most this often per location key.
     public static let gridInterval: TimeInterval = 3600
     /// IEM and AWC are asked at most this often per location key, and only while a past day still lacks a final observation.

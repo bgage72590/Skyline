@@ -801,9 +801,10 @@ struct ForecastReplies {
         if q.has(#"\b(direction|which way|(coming|come|blowing) from|(north|south|east|west)\w* wind)\b"#) { return windDirection() }
         let now = v.report.current
         if q.period?.shape == .now || (q.period == nil && q.has(#"\b(how windy is it|is it (still )?windy)\b"#)) {
-            let gust = now.windGust ?? now.windSpeed
+            guard let steady = now.windSpeed else { return say(nil, "The wind isn't in this forecast right now", nextWind) }
+            let gust = now.windGust ?? steady
             let verdict: Verdict = gust >= 56 ? .yes : gust >= 40 ? .somewhat : .no
-            return say(verdict, "The wind is \(v.speed(now.windSpeed)) right now\(gust > now.windSpeed + 5 ? ", with gusts to \(v.speed(gust))" : "")", nextWind)
+            return say(verdict, "The wind is \(v.speed(steady)) right now\(gust > steady + 5 ? ", with gusts to \(v.speed(gust))" : "")", nextWind)
         }
         let isAhead = q.period == nil && (q.isYesNo || q.asksWhen)
         let p = isAhead ? ahead : span
@@ -847,7 +848,7 @@ struct ForecastReplies {
             return min(gap, 360 - gap) >= 67.5
         }
         let shift = turn.map { "It turns to come from the \(name($0.windDirection ?? 0)) around \(v.at($0.time))" }
-        guard !isNow else { return say(nil, "The wind is from the \(name(first)) at \(v.speed(now.windSpeed)) right now", shift ?? (q.asksWhen ? "It stays close to that \(horizon)" : nil)) }
+        guard !isNow else { return say(nil, "The wind is from the \(name(first))\(now.windSpeed.map { " at \(v.speed($0))" } ?? "") right now", shift ?? (q.asksWhen ? "It stays close to that \(horizon)" : nil)) }
         return say(nil, "The wind is from the \(name(first)) \(p.phrase)", shift, v.wind(p.start, p.end).map { "It's \($0.gust < 40 ? "light, \(lightly($0))" : "strong, with \(v.windWords($0))")" })
     }
 
