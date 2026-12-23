@@ -99,7 +99,7 @@ extension ForecastReplies {
             let word = MenuSummary.comfort(dewPointC: dew).map { " (\($0.lowercased()))" } ?? ""
             return (v.units.temperature(dew).rounded(), "\(v.temp(dew))\(word)")
         case .wind:
-            guard let wind = isNow ? ForecastVoice.Wind(steady: now.windSpeed, gust: max(now.windGust ?? 0, now.windSpeed), gustAt: v.now) : v.wind(p.start, p.end) else { return nil }
+            guard let wind = isNow ? now.windSpeed.map({ ForecastVoice.Wind(steady: $0, gust: max(now.windGust ?? 0, $0), gustAt: v.now) }) : v.wind(p.start, p.end) else { return nil }
             return (v.units.speed(wind.gust).rounded(), v.speed(wind.gust))
         case .rain:
             guard !isNow, let wet = spells(in: p).max(by: { strength($0) < strength($1) }) else { return (0, "dry") }

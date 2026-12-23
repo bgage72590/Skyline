@@ -20,8 +20,9 @@ extension ForecastReplies {
         case .uv where s.detail == "sunscreen": isYesNo ? "I can't say whether you need sunscreen. UV isn't in this forecast" : "UV isn't in this forecast, so I can't say when you'd want sunscreen"
         case .uv: now.uvIndex.map { "UV now is \(Int($0.rounded())) (\(UVScale.category($0).lowercased()))" } ?? "UV isn't in this forecast"
         case .daylight: s.detail == "both" ? "Sunrise and sunset aren't in this forecast" : "\(s.detail.capitalized) isn't in this forecast"
-        case .humidity where now.humidity <= 0: "Humidity isn't in this forecast"
-        case .humidity: "\(now.dewPoint.map { "Dew point now is \(v.temp($0))\(MenuSummary.comfort(dewPointC: $0).map { " (\($0))" } ?? ""). " } ?? "")Humidity \(Int(now.humidity.rounded()))%"
+        // A missing humidity is a gap, not 0 %. A real 0 % is still a reading.
+        case .humidity where now.humidity == nil && now.dewPoint == nil: "Humidity isn't in this forecast"
+        case .humidity: "\(now.dewPoint.map { "Dew point now is \(v.temp($0))\(MenuSummary.comfort(dewPointC: $0).map { " (\($0))" } ?? ""). " } ?? "")\(now.humidity.map { "Humidity \(Int($0.rounded()))%" } ?? "")"
         case .hourly where s.form != .amount: "I don't have those hours in this forecast"
         case .hourly:
             s.dayOffset == 0 && s.hours < 24 && !isLong && q.has(#"\b(cold|colder|chilly|low|cool)\b"#) && !q.has(#"\b(hot|heat|warm|high)\b"#) ? "It's about \(v.temp(now.temperature)) right now" : "I don't have those temperatures in this forecast"

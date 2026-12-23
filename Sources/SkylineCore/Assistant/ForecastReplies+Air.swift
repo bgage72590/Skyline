@@ -137,7 +137,7 @@ extension ForecastReplies {
         let dews = hours.compactMap(\.dewPoint), damp = hours.compactMap(\.humidity)
         let isNow = q.period == nil || q.period?.shape == .now || (dews.isEmpty && damp.isEmpty)
         guard let dew = isNow ? now.dewPoint : dews.max() else {
-            return say(nil, now.humidity > 0 ? "The humidity is \(Int(now.humidity.rounded()))% right now" : "Humidity isn't in this forecast")
+            return say(nil, now.humidity.map { "The humidity is \(Int($0.rounded()))% right now" } ?? "Humidity isn't in this forecast")
         }
         // "How hot and humid?" is two questions.
         let heat: String? = !q.has(#"\b(hot|warm|heat|temp\w*|cold)\b"#) ? nil : isNow ? rightNow : hours.map(\.temperature).max().flatMap { high in
@@ -147,9 +147,9 @@ extension ForecastReplies {
         let f = dew * 1.8 + 32
         let comfort = MenuSummary.comfort(dewPointC: dew).map { ", which feels \($0.lowercased())" } ?? ""
         // Damp is how close the air is to full. Muggy is how much water it holds.
-        let relative = isNow ? now.humidity : damp.max() ?? 0
-        let verdict: Verdict = q.has(#"\bdamp\w*\b"#) ? (relative >= 85 ? .yes : relative >= 70 ? .somewhat : .no) : f >= 65 ? .yes : f >= 60 ? .somewhat : .no
-        if isNow { return say(verdict, heat, "The humidity is \(Int(now.humidity.rounded()))% and the dew point is \(v.temp(dew)) right now\(comfort)") }
+        let relative = q.has(#"\bdamp\w*\b"#) ? (isNow ? now.humidity : damp.max()) : nil
+        let verdict: Verdict = relative.map { $0 >= 85 ? .yes : $0 >= 70 ? .somewhat : .no } ?? (f >= 65 ? .yes : f >= 60 ? .somewhat : .no)
+        if isNow { return say(verdict, heat, "The \(now.humidity.map { "humidity is \(Int($0.rounded()))% and the " } ?? "")dew point is \(v.temp(dew)) right now\(comfort)") }
         let low = Int((damp.min() ?? 0).rounded()), high = Int((damp.max() ?? 0).rounded())
         let range = damp.isEmpty ? nil : low == high ? "The humidity is about \(low)%" : "The humidity runs from \(low) to \(high)%"
         return say(verdict, heat, "The dew point \(dews.min().map { dew - $0 < 1 } ?? true ? "is about" : "peaks at") \(v.temp(dew)) \(q.period?.phrase ?? "")\(comfort)", range)

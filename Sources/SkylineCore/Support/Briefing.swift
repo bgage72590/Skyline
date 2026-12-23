@@ -18,8 +18,8 @@ public enum Briefing {
         } else {
             parts.append(nextChange(report, now: now, hourLabel: hourLabel))
         }
-        if report.daily.count > 1 {
-            let d = report.daily[1].high - report.daily[0].high
+        if let today = report.today(at: now), let tomorrow = report.tomorrow(at: now) {
+            let d = tomorrow.high - today.high
             let shown = delta(abs(d))
             if shown >= 3 { parts.append("Tomorrow is \(shown)° \(d > 0 ? "warmer" : "cooler").") }
         }

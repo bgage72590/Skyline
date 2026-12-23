@@ -51,6 +51,8 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
     public var high: Double?
     public var low: Double?
     public var hours: [Hour]
+    /// `WeatherReport.namesHoursByStart`. Missing in older snapshots.
+    public var namesHoursByStart: Bool? = nil
     public var days: [Day]
     public var minutely: [MinutelyPrecipitation]
     /// "Tornado Warning" etc., most severe active alert (Moderate and up).
@@ -77,15 +79,17 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         temperature = report.current.temperature
         weatherCode = report.current.weatherCode
         isDay = report.current.isDay
-        high = report.today?.high
-        low = report.today?.low
-        // The hour under way first (same rule as the app's strip), and a day's worth, so a widget the app
-        // hasn't refreshed for a while still has hours to show (QA batch 6 W1/W2).
+        let today = report.today(at: now)
+        high = today?.high
+        low = today?.low
+        // A day's worth, so a widget the app hasn't refreshed for a while still has hours to show (QA batch 6 W2).
+        // `strip` picks the one under way.
         hours = report.upcomingHours(from: now, count: 26).map {
             Hour(time: $0.time, temperature: $0.temperature, weatherCode: $0.weatherCode, isDay: $0.isDay,
                  precipitationProbability: $0.precipitationProbability)
         }
-        days = report.daily.prefix(5).map {
+        namesHoursByStart = report.namesHoursByStart
+        days = report.upcomingDays(from: now).prefix(5).map {
             Day(date: $0.date, weatherCode: $0.weatherCode, high: $0.high, low: $0.low,
                 precipitationProbability: $0.precipitationProbability, snowfallSum: $0.snowfallSum,
                 winterKind: $0.winter?.kind.rawValue, iceMm: $0.winter?.iceMm,
@@ -107,17 +111,31 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
     /// The same next-2-hours line the app shows ("Rain starting in about 20 min"), at `now`, or a calm
     /// default when no rain is due.
     public func rainLine(at now: Date) -> String {
-        if let s = Nowcast.summary(minutely, now: now, temperature: temperature) { return s }
-        return minutely.contains(where: { $0.time > now }) ? "No rain in the next 2 hours" : ""
+        let code = Nowcast.wetCode(current: weatherCode, hours: hours.map { ($0.time, $0.weatherCode) },
+                                   temperature: temperature, now: now)
+        if let s = Nowcast.summary(minutely, now: now, temperature: temperature, kind: Nowcast.kind(code)) { return s }
+        return minutely.contains(where: { $0.time > now }) ? "No \(RainTiming.word(temperatures: [temperature])) in the next 2 hours" : ""
     }
 
     /// The warning, while it's still in effect.
     public func alert(at now: Date) -> String? { alertEnds.map { $0 <= now } == true ? nil : alert }
 
-    /// Hours from the one under way (it started less than an hour ago), like the app's
-    /// `upcomingHours`, so the widget's first slot is the app's "Now".
+    /// Hours named less than an hour ago or later, like the app's `upcomingHours`. The first is the hour under way
+    /// from a backup source, and the one that just ended from the blend.
     public func hours(from now: Date, count: Int) -> [Hour] {
         Array(hours.filter { $0.time > now.addingTimeInterval(-3600) }.prefix(count))
+    }
+
+    /// The hourly strip, "Now" first. Like the app's, "Now" is the current conditions, not the hour that just
+    /// ended. Once they're an hour old, the forecast for the hour under way knows better.
+    public func strip(from now: Date, count: Int) -> [Hour] {
+        let ahead = hours.filter { $0.time > now }
+        guard var first = namesHoursByStart == true ? hours(from: now, count: 1).first : ahead.first else { return [] }
+        first.time = now
+        if now.timeIntervalSince(dataTime) < 3600 {
+            first = Hour(time: now, temperature: temperature, weatherCode: weatherCode, isDay: isDay)
+        }
+        return [first] + ahead.prefix(count - 1)
     }
 
     private var calendar: Calendar { var c = Calendar(identifier: .gregorian); c.timeZone = timeZone; return c }

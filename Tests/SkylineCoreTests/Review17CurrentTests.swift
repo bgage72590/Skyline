@@ -87,7 +87,7 @@ final class Review17CurrentTests: XCTestCase {
         assertHeader(report.current, matches: row, orKeeps: raw)
         XCTAssertEqual(report.current.cloudCover, raw.cloudCover)
         XCTAssertEqual(report.current.uvIndex, raw.uvIndex)
-        XCTAssertEqual(report.current.precipitation, raw.precipitation, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(report.current.precipitation), try XCTUnwrap(raw.precipitation), accuracy: 1e-9)
         XCTAssertEqual(report.current.isDay, raw.isDay)
 
         let midClock = TestClock(valid)
@@ -289,14 +289,6 @@ final class Review17CurrentTests: XCTestCase {
             XCTAssertEqual(shown ?? -.greatestFiniteMagnitude, blended, accuracy: 1e-9, name)
         } else {
             XCTAssertEqual(shown, kept, name)
-        }
-    }
-
-    private func assertField(_ blended: Double?, _ shown: Double, _ kept: Double, _ name: String) {
-        if let blended {
-            XCTAssertEqual(shown, blended, accuracy: 1e-9, name)
-        } else {
-            XCTAssertEqual(shown, kept, accuracy: 1e-9, name)
         }
     }
 

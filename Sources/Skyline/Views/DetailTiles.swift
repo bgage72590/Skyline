@@ -37,22 +37,27 @@ struct DetailTilesGrid: View {
 struct UVTile: View {
     let report: WeatherReport
     var body: some View {
-        let uv = report.current.uvIndex ?? 0
-        let series = report.upcomingHours(count: 14).map { ($0.time, $0.uvIndex ?? 0) }
+        let uv = DetailReadout.uv(report.current.uvIndex)
+        let series = report.upcomingHours(count: 14).compactMap { h in h.uvIndex.map { (h.time, $0) } }
         let peak = Briefing.peak(series, from: report.current.time, hours: 14)
         Tile(title: "UV Index", systemImage: "sun.max.fill") {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text("\(Int(uv.rounded()))").font(.system(size: 32, weight: .medium))
-                    Text(UVScale.category(uv)).font(.title3.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.7)
+                    Text(uv.value).font(.system(size: 32, weight: .medium))
+                    Text(uv.detail).font(.title3.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.7)
                 }
                 Spacer(minLength: 4)
-                // Hourly UV for the next ~14 h, coloured on the WHO scale.
-                HourlyMiniBars(values: series, maxValue: 11, timeZone: report.timeZone, highlight: peak?.time,
-                               color: { UVColors.color($0) })
-                    .frame(height: 34)
-                Spacer(minLength: 4)
-                if let peak, peak.value >= 1 {
+                // Hourly UV for the next ~14 h, coloured on the WHO scale. No bars without a UV forecast:
+                // a flat row of zeros says the sun is harmless.
+                if !series.isEmpty {
+                    HourlyMiniBars(values: series, maxValue: 11, timeZone: report.timeZone, highlight: peak?.time,
+                                   color: { UVColors.color($0) })
+                        .frame(height: 34)
+                    Spacer(minLength: 4)
+                }
+                if series.isEmpty {
+                    Text("UV isn’t in this forecast.").font(.caption).foregroundStyle(Glass.secondaryText)
+                } else if let peak, peak.value >= 1 {
                     Text(peak.value >= 3 ? "Peak \(Int(peak.value.rounded())) at \(Fmt.hour(peak.time, report.timeZone)). Use sun protection."
                                         : "Low; peak \(Int(peak.value.rounded())) at \(Fmt.hour(peak.time, report.timeZone)).")
                         .font(.caption).foregroundStyle(Glass.secondaryText).lineLimit(2)
@@ -137,8 +142,8 @@ struct SunTile: View {
     var body: some View {
         let now = Date()
         let tz = report.timeZone
-        let today = report.daily.first
-        let tomorrow = report.daily.dropFirst().first
+        let today = report.today(at: now)
+        let tomorrow = report.tomorrow(at: now)
         let next: (title: String, time: Date?, otherTitle: String, other: Date?) = {
             if let rise = today?.sunrise, now < rise { return ("Sunrise", rise, "Sunset", today?.sunset) }
             if let set = today?.sunset, now < set { return ("Sunset", set, "Sunrise", tomorrow?.sunrise) }
@@ -212,10 +217,10 @@ struct WindTile: View {
                     Rectangle().fill(.white.opacity(0.2)).frame(height: 0.5)
                     row("Gusts", units.speedString(c.windGust))
                     Rectangle().fill(.white.opacity(0.2)).frame(height: 0.5)
-                    row("Direction", "\(Int((c.windDirection ?? 0).rounded()))° \(Compass.abbreviation(c.windDirection))")
+                    row("Direction", c.windDirection.map { "\(Int($0.rounded()))° \(Compass.abbreviation($0))" } ?? "--")
                 }
                 .font(.caption)
-                CompassView(degrees: c.windDirection, centerText: "\(Int(units.speed(c.windSpeed).rounded()))",
+                CompassView(degrees: c.windDirection, centerText: c.windSpeed.map { "\(Int(units.speed($0).rounded()))" } ?? "--",
                             centerUnit: units.speedUnit)
             }
             .frame(maxHeight: .infinity)
@@ -243,14 +248,10 @@ struct PrecipitationTile: View {
     let report: WeatherReport
     let units: DisplayUnits
     var body: some View {
-        let next24 = report.upcomingHours(count: 24).compactMap(\.precipitation).reduce(0, +)
-        let chance = report.today?.precipitationProbability
+        let ahead = DetailReadout.precipitationAhead(report, now: Date(), units: units,
+                                                     hourLabel: { Fmt.hour($0, report.timeZone) })
         Tile(title: "Precipitation", systemImage: "drop.fill") {
-            TileValue(value: units.precipitationString(next24),
-                      label: "Next 24h",
-                      detail: report.nowcastSummary(at: Date()).map { $0 + "." }
-                        ?? chance.map { "\(Int($0.rounded()))% chance today." }
-                        ?? "None expected.")
+            TileValue(value: ahead.value, label: "Next 24h", detail: ahead.detail)
         }
     }
 }
@@ -263,8 +264,8 @@ struct FeelsLikeTile: View {
         let delta = c.apparentTemperature - c.temperature
         let detail: String = {
             if abs(delta) < 1.5 { return "Similar to the actual temperature." }
-            if delta < 0 { return c.windSpeed > 10 ? "Wind is making it feel colder." : "It feels colder than the actual temperature." }
-            return c.humidity > 60 ? "Humidity is making it feel warmer." : "It feels warmer than the actual temperature."
+            if delta < 0 { return (c.windSpeed ?? 0) > 10 ? "Wind is making it feel colder." : "It feels colder than the actual temperature." }
+            return (c.humidity ?? 0) > 60 ? "Humidity is making it feel warmer." : "It feels warmer than the actual temperature."
         }()
         Tile(title: "Feels Like", systemImage: "thermometer.medium") {
             TileValue(value: units.temperatureString(c.apparentTemperature, withUnit: true), detail: detail)
@@ -276,10 +277,9 @@ struct HumidityTile: View {
     let report: WeatherReport
     let units: DisplayUnits
     var body: some View {
-        let c = report.current
+        let humidity = DetailReadout.humidity(report.current, units: units)
         Tile(title: "Humidity", systemImage: "humidity.fill") {
-            TileValue(value: "\(Int(c.humidity.rounded()))%",
-                      detail: c.dewPoint.map { "The dew point is \(units.temperatureString($0)) right now." })
+            TileValue(value: humidity.value, detail: humidity.detail)
         }
     }
 }
@@ -308,7 +308,7 @@ struct PressureTile: View {
     let report: WeatherReport
     let units: DisplayUnits
     var body: some View {
-        let p = report.current.pressure
+        let p = report.pressure(at: Date())
         let trend = pressureTrend()
         Tile(title: "Pressure", systemImage: "gauge.with.dots.needle.33percent") {
             PressureGauge(hPa: p, trend: trend,
