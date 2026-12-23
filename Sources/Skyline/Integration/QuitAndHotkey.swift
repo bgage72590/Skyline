@@ -282,9 +282,13 @@ enum GlobalHotkey {
             print("[hotkey-test] duplicateRegistration=\(conflict) (non-zero means a conflict is detected)")
             let registered = isRegistered
             let found = statusButton() != nil
-            // One icon has one of these on each display. Builds 270 to 282 had a second, blank item.
-            let strips = NSApp.windows.filter { $0.className == "NSStatusBarWindow" }.count
-            let isAlone = strips <= max(1, NSScreen.screens.count)
+            // Builds 270 to 282 left a second, blank MenuBarExtra item in the menu bar. macOS 27 can
+            // create multiple NSStatusBarWindow replicas for one NSStatusItem, so check that every
+            // NSStatusBarButton belongs to Skyline's single status item instead of counting windows.
+            let statusWindows = NSApp.windows.filter { $0.className == "NSStatusBarWindow" }
+            let buttons = statusWindows.compactMap { find(in: $0.contentView) }
+            let foreignButtons = buttons.filter { $0.identifier != MenuBarStatusID.button }
+            let isAlone = !buttons.isEmpty && foreignButtons.isEmpty
             fire()
             try? await Task.sleep(for: .seconds(1.5))
             // The MenuBarExtra's window: visible, untitled, not the status-bar strip itself.
@@ -293,7 +297,7 @@ enum GlobalHotkey {
             fire()
             try? await Task.sleep(for: .milliseconds(500))
             let closedAgain = !isPanelOpen
-            print("[hotkey-test] registered=\(registered) statusButton=\(found) onlyIcon=\(isAlone) (\(strips) on \(NSScreen.screens.count) displays) panelOpen=\(open) secondPressCloses=\(closedAgain) windows=\(classes)")
+            print("[hotkey-test] registered=\(registered) statusButton=\(found) onlyIcon=\(isAlone) (windows=\(statusWindows.count) buttons=\(buttons.count) foreign=\(foreignButtons.count) displays=\(NSScreen.screens.count)) panelOpen=\(open) secondPressCloses=\(closedAgain) windows=\(classes)")
             print(registered && found && isAlone && open && closedAgain ? "[hotkey-test] PASS" : "[hotkey-test] FAIL")
             fflush(stdout)
             NSApp.terminate(nil)
