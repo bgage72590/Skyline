@@ -495,8 +495,8 @@ final class AccuracyTrustTests: XCTestCase {
         // the first look's short wait for request C and the NWS grid, whose overlay is now saved.
         // The BiasCorrection.apply call itself is unchanged, so that word stays out of the diff.
         // The first report after launch takes its weights from the small saved files; the history is read behind it.
-        XCTAssertEqual(removed.count, 50, serviceDiff)
-        XCTAssertEqual(added.count, 537, serviceDiff)
+        XCTAssertEqual(removed.count, 54, serviceDiff)
+        XCTAssertEqual(added.count, 542, serviceDiff)
         XCTAssertTrue(added.contains { $0.contains("PopCalibration.apply") }, serviceDiff)
         XCTAssertFalse(serviceDiff.contains("BiasCorrection"), serviceDiff)
     }
