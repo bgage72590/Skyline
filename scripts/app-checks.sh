@@ -4,12 +4,13 @@
 set -u
 APP="${APP:-/Applications/Skyline.app}"
 BIN="$APP/Contents/MacOS/Skyline"
+BUNDLE_ID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Contents/Info.plist" 2>/dev/null || echo "com.briangage.Skyline")"
 SECS="${1:-20}"
 fail=0
 # Quit only this app's executable. A name match would also hit the share copy.
 quit_installed() {
-  osascript -e 'tell application id "com.briangage.Skyline" to quit' >/dev/null 2>&1 || true
-  local line pid comm
+  osascript -e "tell application id \"$BUNDLE_ID\" to quit" >/dev/null 2>&1 || true
+  local line pid comm pids=()
   while IFS= read -r line; do
     line="${line#"${line%%[![:space:]]*}"}"
     [[ -n "$line" ]] || continue
@@ -18,9 +19,18 @@ quit_installed() {
     comm="${comm#"${comm%%[![:space:]]*}"}"
     if [[ "$comm" == "$BIN" ]]; then
       kill "$pid" 2>/dev/null || true
+      pids+=("$pid")
     fi
   done < <(ps -ww -axo pid=,comm= 2>/dev/null || true)
-  sleep 1
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    local alive=0
+    for pid in "${pids[@]+${pids[@]}}"; do
+      kill -0 "$pid" 2>/dev/null && alive=1
+    done
+    [ "$alive" -eq 0 ] && break
+    sleep 0.5
+  done
+  sleep 0.5
 }
 run() { # name pattern timeout args...
   local name=$1 pat=$2 t=$3; shift 3
@@ -35,21 +45,21 @@ run stress 'STRESS OK'     $((SECS + 60)) -SkylineOpenRadar YES -SkylineStressTe
 # its verdict to ~/Library/Logs/skyline-search-test.txt).
 quit_installed
 L="$HOME/Library/Logs/skyline-search-test.txt"; rm -f "$L"
-open "$APP" --args -SkylineSearchTypeTest YES
+open -n "$APP" --args -SkylineSearchTypeTest YES
 for _ in $(seq 1 45); do [ -s "$L" ] && break; sleep 1; done
 if grep -q "PASS" "$L" 2>/dev/null; then echo "PASS search-typing"; else echo "FAIL search-typing"; cat "$L" 2>/dev/null; fail=1; fi
 sleep 2
 # Dock icon off: menus while the window is open, accessory again after ⌘Q-to-menu-bar.
 quit_installed
 D="$HOME/Library/Logs/skyline-dock-test.txt"; rm -f "$D"
-open "$APP" --args -SkylineDockMenuTest YES
+open -n "$APP" --args -SkylineDockMenuTest YES
 for _ in $(seq 1 30); do [ -s "$D" ] && break; sleep 1; done
 if grep -q "PASS" "$D" 2>/dev/null; then echo "PASS dock-menus"; else echo "FAIL dock-menus"; cat "$D" 2>/dev/null; fail=1; fi
 sleep 2
 # NEXRAD site picker: nearest site, national composite and a manual site all load frames.
 quit_installed
 R="$HOME/Library/Logs/skyline-radar-site-test.txt"; rm -f "$R"
-open "$APP" --args -SkylineOpenRadar YES -SkylineRadarSiteTest YES
+open -n "$APP" --args -SkylineOpenRadar YES -SkylineRadarSiteTest YES
 for _ in $(seq 1 75); do [ -s "$R" ] && break; sleep 1; done
 if grep -q "PASS" "$R" 2>/dev/null; then echo "PASS radar-site"; else echo "FAIL radar-site"; cat "$R" 2>/dev/null; fail=1; fi
 sleep 2

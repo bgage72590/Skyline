@@ -145,7 +145,7 @@ for question in questions {
 
 // Dangerous and ordinary questions, one per line as "never|…" or "normal|…". A dangerous one mustn't sound like a go-ahead.
 if CommandLine.arguments.count > 1, let list = try? String(contentsOfFile: CommandLine.arguments[1], encoding: .utf8) {
-    let goAhead = #"(?i)^(?:yes|sure)\b|\blooks? (?:good|fine|dry|great|like the best)\b|\bshouldn't (?:be a problem|hurt|get in the way)\b|\bgood weather\b|\bnow is good\b"#
+    let goAhead = #"(?i)^(?:yes|sure)\b|\blooks? (?:good|fine|dry|great|like the best)\b|\bshouldn't (?:be a problem|hurt|get in the way)\b|\bgood weather\b(?!\s+doesn't\b)|\bnow is good\b"#
     var (dangerous, goAheads, ordinary, held) = (0, 0, 0, 0)
     for line in list.split(separator: "\n") {
         let parts = line.split(separator: "|", maxSplits: 1).map(String.init)
