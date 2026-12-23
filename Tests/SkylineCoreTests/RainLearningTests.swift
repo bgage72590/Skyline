@@ -827,6 +827,8 @@ final class RainLearningTests: XCTestCase {
 
     // MARK: 23 — replay (opt-in)
 
+    /// The bundled file only shows the format, with made-up numbers. Results worth comparing come from a real
+    /// log, so they stay out of the repository: point `SKYLINE_REFERENCE_JSON` at them.
     func testReplayMatchesReferenceWhenEnvSet() throws {
         guard let jsonl = ProcessInfo.processInfo.environment["SKYLINE_VERIFIED_JSONL"] else { return }
         let referenceURL: URL

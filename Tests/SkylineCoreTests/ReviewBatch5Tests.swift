@@ -6,8 +6,8 @@ import XCTest
 final class ReviewBatch5Tests: XCTestCase {
     let t0 = Date(timeIntervalSince1970: 1_791_725_400) // 09:30 ET Oct 11 2026
     let ny = TimeZone(identifier: "America/New_York")!
-    let loc = WeatherLocation(name: "Home", region: "CT", country: "United States",
-                              coordinate: Coordinate(latitude: 41.14, longitude: -73.26))
+    let loc = WeatherLocation(name: "Home", region: "PA", country: "United States",
+                              coordinate: Coordinate(latitude: 39.95, longitude: -75.17))
     let label: @Sendable (Date) -> String = { d in
         let f = DateFormatter(); f.timeZone = TimeZone(identifier: "America/New_York"); f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "h:mm a"; return f.string(from: d)

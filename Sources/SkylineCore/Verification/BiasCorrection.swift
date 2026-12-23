@@ -47,7 +47,10 @@ public enum BiasCorrection {
     public static let trainingRetentionDays = 180.0
     public static let trainingCapPerCityTarget = 200
     public static let trainingMaxBytes = 2 * 1024 * 1024
-    public static let correctionsMaxBytes = 64 * 1024
+    /// Size cap of `corrections.json`, which is read whole at launch. A place takes about 1.3 KB, so this
+    /// is some 400 of them. It used to be 64 KB (about 50) and nothing past it was written. Past the cap
+    /// the places used longest ago make room (`CorrectionsFile.dropOldestPlaces`).
+    public static let correctionsMaxBytes = 512 * 1024
     public static let minLeadHoursForLearning = 1.0
     /// Gate thresholds (shared by `gate` and `statusLine`). Values unchanged.
     public static let hourlyGateDays = 7
@@ -251,19 +254,46 @@ public enum BiasCorrection {
         return min(18, max(0, block))
     }
 
-    /// Lead-bucket offset, plus a time-of-day replacement when that block has a learned offset.
-    /// The ±3 h lead-edge ramp is kept: the block contributes its residual on top of the ramp
-    /// (`block − flat bucket`), so a thin or missing block is exactly the lead-only offset.
+    /// Lead-bucket offset, plus what this time of day has learned on top of it.
+    ///
+    /// A block's offset holds at the middle of the block (3 AM, 9 AM, 3 PM, 9 PM) and runs in a straight line
+    /// to the next one's, around midnight too. It used to hold for the whole block, so the temperature
+    /// jumped by the full difference at 6 AM, noon, 6 PM and midnight. A thin or missing block stands at the
+    /// lead-only offset. The ±3 h lead-edge ramp runs over the result, so a bucket's time-of-day part eases
+    /// in and out with the bucket instead of switching at 6, 24 and 48 h.
     public static func displayedHourlyOffset(leadHours h: Double, valid: Date, timeZone: TimeZone,
                                              offsets: [CorrectionTarget: Double],
                                              tod: [CorrectionTarget: [Int: Double]] = [:]) -> Double {
-        let base = hourlyOffset(leadHours: h, offsets: offsets)
-        guard !tod.isEmpty else { return base }
-        let target = CorrectionTarget(bucket: LeadBucket(leadHours: max(0, h)))
-        let block = localHourBlock(valid, timeZone: timeZone)
-        guard let blockOffset = tod[target]?[block] else { return base }
-        let flat = offsets[target] ?? 0
-        return clamp(base + (blockOffset - flat))
+        guard !tod.isEmpty else { return hourlyOffset(leadHours: h, offsets: offsets) }
+        let hour = localHour(valid, timeZone: timeZone)
+        var blended = offsets
+        for (target, blocks) in tod where target.isHourly {
+            blended[target] = timeOfDayOffset(localHour: hour, blocks: blocks, flat: offsets[target] ?? 0)
+        }
+        return clamp(hourlyOffset(leadHours: h, offsets: blended))
+    }
+
+    /// Hours since local midnight, by the clock on the wall (so 0 ..< 24 on a day with a clock change too).
+    static func localHour(_ date: Date, timeZone: TimeZone) -> Double {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        let c = cal.dateComponents([.hour, .minute, .second], from: date)
+        return Double(c.hour ?? 0) + Double(c.minute ?? 0) / 60 + Double(c.second ?? 0) / 3600
+    }
+
+    /// Straight line between the middles of the two blocks around `localHour`. A block with nothing learned
+    /// counts as `flat`.
+    static func timeOfDayOffset(localHour: Double, blocks: [Int: Double], flat: Double) -> Double {
+        let width = Double(hourBlockHours)
+        let count = 24 / hourBlockHours
+        // In blocks from the middle of the first: −0.5 at midnight, 0 at 3 AM, 1 at 9 AM.
+        let position = localHour / width - 0.5
+        let before = position.rounded(.down)
+        func offset(_ index: Int) -> Double {
+            blocks[((index + count) % count) * hourBlockHours] ?? flat
+        }
+        let from = offset(Int(before)), to = offset(Int(before) + 1)
+        return from + (to - from) * (position - before)
     }
 
     /// Decode the persisted `"0"`, `"6"`, `"12"`, `"18"` map. Unknown keys are dropped.
@@ -714,6 +744,22 @@ public struct CorrectionsFile: Codable, Hashable, Sendable {
 
     public func entry(loc: String, target: CorrectionTarget) -> CorrectionEntry? {
         entries.first { $0.loc == loc && $0.target == target }
+    }
+
+    /// Drops whole places, the ones whose correction was stepped longest ago first, until `fits`. `keeping` (the
+    /// place being saved) always stays. A dropped place that comes back learns its offsets again from its
+    /// training rows, which are kept in their own file.
+    public mutating func dropOldestPlaces(keeping loc: String?, until fits: (CorrectionsFile) -> Bool) {
+        guard !fits(self) else { return }
+        var lastUsed: [String: Date] = [:]
+        for entry in entries where entry.loc != loc {
+            lastUsed[entry.loc] = max(lastUsed[entry.loc] ?? .distantPast, entry.appliedOn ?? .distantPast)
+        }
+        // By name on a tie, so the same file always loses the same places.
+        for (place, _) in lastUsed.sorted(by: { ($0.value, $0.key) < ($1.value, $1.key) }) {
+            entries.removeAll { $0.loc == place }
+            if fits(self) { return }
+        }
     }
 }
 

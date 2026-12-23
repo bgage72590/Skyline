@@ -150,20 +150,20 @@ final class Build42LocationTests: XCTestCase {
 
     func testInaccurateStaleAndInvalidFixesAreRejected() {
         var f = LocationFixFilter()
-        XCTAssertEqual(f.evaluate(fix(41.14, -73.26, acc: 8_000), now: now), .rejectInaccurate)
-        XCTAssertEqual(f.evaluate(fix(41.14, -73.26, acc: -1), now: now), .rejectInaccurate)
-        XCTAssertEqual(f.evaluate(fix(41.14, -73.26, age: 600), now: now), .rejectStale)
+        XCTAssertEqual(f.evaluate(fix(39.95, -75.17, acc: 8_000), now: now), .rejectInaccurate)
+        XCTAssertEqual(f.evaluate(fix(39.95, -75.17, acc: -1), now: now), .rejectInaccurate)
+        XCTAssertEqual(f.evaluate(fix(39.95, -75.17, age: 600), now: now), .rejectStale)
         XCTAssertEqual(f.evaluate(fix(0, 0), now: now), .rejectInvalid)
         XCTAssertEqual(f.evaluate(fix(.nan, 1), now: now), .rejectInvalid)
-        XCTAssertEqual(f.evaluate(fix(41.14, -73.26), now: now), .accept)
+        XCTAssertEqual(f.evaluate(fix(39.95, -75.17), now: now), .accept)
     }
 
     func testBigJumpNeedsASecondConfirmingFix() {
-        var f = LocationFixFilter(last: Coordinate(latitude: 41.14, longitude: -73.26)) // Fairfield, CT
+        var f = LocationFixFilter(last: Coordinate(latitude: 39.95, longitude: -75.17)) // Philadelphia
         XCTAssertEqual(f.evaluate(fix(18.03, -63.05), now: now), .holdForConfirmation, "Sint Maarten from one fix: held")
-        XCTAssertEqual(f.evaluate(fix(41.15, -73.25), now: now), .accept, "back home: accepted, candidate dropped")
+        XCTAssertEqual(f.evaluate(fix(39.96, -75.16), now: now), .accept, "back home: accepted, candidate dropped")
         XCTAssertEqual(f.evaluate(fix(18.03, -63.05, age: 299), now: now), .holdForConfirmation)
-        // Build 45: confirmation needs nearby fixes spanning a while; NYC → Sint Maarten is a far jump, so
+        // Build 45: confirmation needs nearby fixes spanning a while; Philadelphia → Sint Maarten is a far jump, so
         // 10 min (QA G1-a). 299 s old + now is under 10 min: still held; the filter has no fix ≥ 10 min apart
         // within `maxAge`, so this path can't confirm from fixes all inside 5 min.
         XCTAssertEqual(f.evaluate(fix(18.04, -63.06, age: 0), now: now), .holdForConfirmation)

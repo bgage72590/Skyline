@@ -155,7 +155,7 @@ final class Fix4Tests: XCTestCase {
                                                  nDays: 5, units: { $0 }), "off: station")
     }
 
-    func testSitingKBDRLikeAndUnits() {
+    func testSitingCoastalAirportAndUnits() {
         XCTAssertTrue(BiasCorrection.sitingPasses(distanceKm: 10, stationElevationM: 2, cityElevationM: 38))
         XCTAssertFalse(BiasCorrection.sitingPasses(distanceKm: 30, stationElevationM: 2, cityElevationM: 38))
         XCTAssertFalse(BiasCorrection.sitingPasses(distanceKm: 10, stationElevationM: 150, cityElevationM: 0))
@@ -163,19 +163,19 @@ final class Fix4Tests: XCTestCase {
         XCTAssertFalse(BiasCorrection.sitingPasses(distanceKm: 20, stationElevationM: nil, cityElevationM: nil))
         XCTAssertFalse(BiasCorrection.sitingPasses(distanceKm: 10, stationElevationM: nil, cityElevationM: 38))
 
-        let near = Coordinate(latitude: 41.16, longitude: -73.13)
-        let meters = try! Fixture.data("nws_stations_kbdr")
-        let pick = ForecastVerifier.nwsStationPick(data: meters, id: "KBDR", near: near,
+        let near = Coordinate(latitude: 39.87, longitude: -75.23)
+        let meters = try! Fixture.data("nws_stations_kphl")
+        let pick = ForecastVerifier.nwsStationPick(data: meters, id: "KPHL", near: near,
                                                    cityElevationM: 38, at: clock.now)
         XCTAssertEqual(pick?.elevationM, 2)
         XCTAssertEqual(pick?.distanceKm ?? 99, 0, accuracy: 1)
 
         let feet = """
-        {"features":[{"properties":{"stationIdentifier":"KBDR","name":"Bridgeport",
+        {"features":[{"properties":{"stationIdentifier":"KPHL","name":"Philadelphia",
         "elevation":{"value":7,"unitCode":"wmoUnit:ft"}},
-        "geometry":{"coordinates":[-73.13,41.16]}}]}
+        "geometry":{"coordinates":[-75.23,39.87]}}]}
         """.data(using: .utf8)!
-        let bad = ForecastVerifier.nwsStationPick(data: feet, id: "KBDR", near: near,
+        let bad = ForecastVerifier.nwsStationPick(data: feet, id: "KPHL", near: near,
                                                   cityElevationM: 38, at: clock.now)
         XCTAssertNil(bad?.elevationM)
     }
@@ -229,7 +229,7 @@ final class Fix4Tests: XCTestCase {
         let client = RecordingHTTPClient { url in
             if url.absoluteString.contains("/stations") {
                 stationGets.value += 1
-                return try Fixture.data("nws_stations_kbdr")
+                return try Fixture.data("nws_stations_kphl")
             }
             if url.absoluteString.contains("/observations") {
                 return try Fixture.data("nws_observations")
@@ -237,8 +237,8 @@ final class Fix4Tests: XCTestCase {
             throw HTTPError.status(404, url)
         }
         let v = ForecastVerifier(directory: dir, client: client, now: { self.clock.now })
-        let key = "bridgeport"
-        let near = Coordinate(latitude: 41.16, longitude: -73.13)
+        let key = "philadelphia"
+        let near = Coordinate(latitude: 39.87, longitude: -75.23)
         // Seed a mismatched METAR-style station in the benchmark store.
         let wrong = MetarStationPick(stationID: "KJFK", name: "Kennedy",
                                      coordinate: Coordinate(latitude: 40.64, longitude: -73.78),
@@ -251,11 +251,11 @@ final class Fix4Tests: XCTestCase {
         await v.record([ForecastRecord(loc: key, issued: issued, valid: valid,
                                        f: ["blend": SourceValues(t: 10)])], key: key)
         await v.verifyIfDue(key: key, stationsURL: stationsURL, near: near, cityElevationM: 38)
-        // After first verify, station should be KBDR from the fixture (nearest ASOS airport).
+        // After first verify, station should be KPHL from the fixture (nearest ASOS airport).
         let benchDir = await v.benchmarkStoreDirectory()
         let store = BenchmarkStore(directory: benchDir, now: { self.clock.now })
         let pick = await store.station(for: key)
-        XCTAssertEqual(pick?.stationID.uppercased(), "KBDR")
+        XCTAssertEqual(pick?.stationID.uppercased(), "KPHL")
         XCTAssertGreaterThanOrEqual(stationGets.value, 1)
 
         // Negative cache: force a failure window then ensure skip (no repeat seed).

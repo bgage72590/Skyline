@@ -36,6 +36,33 @@ public enum LocationList {
         return out
     }
 
+    /// `base`, plus the ids only `other` has, each put where `other` keeps it: after everything it follows
+    /// there. Appended instead, a city that comes back to a list (put back at launch, or restored on another
+    /// Mac) drops to the bottom.
+    public static func mergedOrder(_ base: [String], with other: [String]) -> [String] {
+        let known = Set(other)
+        var have = Set<String>()
+        var out = base.filter { have.insert($0).inserted }
+        var at = 0
+        for id in other {
+            if have.insert(id).inserted {
+                // Past the ids only `base` has here, so what two Macs each added at the end stays at the end.
+                while at < out.count, !known.contains(out[at]) { at += 1 }
+                out.insert(id, at: at)
+                at += 1
+            } else if let i = out.firstIndex(of: id) {
+                at = max(at, i + 1)
+            }
+        }
+        return out
+    }
+
+    /// `list`, plus the cities of `other` it lacks, in the place `other` gives them (see `mergedOrder`).
+    public static func filling(_ list: [WeatherLocation], from other: [WeatherLocation]) -> [WeatherLocation] {
+        let byID = Dictionary((list + other).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        return mergedOrder(list.map(\.id), with: other.map(\.id)).compactMap { byID[$0] }
+    }
+
     /// Type-to-jump in the sidebar (L17): the first name, in list order, starting with what was typed
     /// (case- and accent-insensitive), else the first containing it at a word start. Nil when nothing matches.
     public static func typeSelect(_ typed: String, in names: [String]) -> Int? {

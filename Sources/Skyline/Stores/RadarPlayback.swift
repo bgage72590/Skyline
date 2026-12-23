@@ -244,7 +244,7 @@ final class RadarPlayback {
 
     /// The nearest site for the current place (shown next to "Nearest" in the picker). Stored and
     /// observed: it used to be computed from an unobserved coordinate, so with a picked site (station
-    /// unchanged) the label kept the previous city's site (KOTX while Fairfield was selected).
+    /// unchanged) the label kept the previous city's site (KOTX while New York was selected).
     private(set) var nearestStation: NexradStation?
 
     func setRange(_ r: RadarRange) {

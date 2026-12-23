@@ -615,7 +615,7 @@ final class HeldOutBiasTests: XCTestCase {
                                loc: "city-\(i % 15)", target: .h0to6)
         }
         let data = try enc.encode(CorrectionsFile(entries: entries, log: logs))
-        XCTAssertLessThanOrEqual(data.count, BiasCorrection.correctionsMaxBytes)
+        XCTAssertLessThanOrEqual(data.count, 64 * 1024)
         XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("NaN"))
 
         let nan = BiasCorrection.heldOutGain(

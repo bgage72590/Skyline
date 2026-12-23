@@ -136,7 +136,7 @@ public enum Endpoints {
         return u.url!
     }
 
-    /// One local day of IEM daily climate. `station` is the id IEM expects (BDR, or PAFA for Alaska).
+    /// One local day of IEM daily climate. `station` is the id IEM expects (PHL, or PAFA for Alaska).
     public static func iemDaily(station: String, network: String, date: String) -> URL? {
         guard date.count == 10, station.allSatisfy({ $0.isLetter || $0.isNumber }), network.allSatisfy({ $0.isLetter || $0 == "_" }) else { return nil }
         var u = URLComponents(string: "https://mesonet.agron.iastate.edu/api/1/daily.json")!

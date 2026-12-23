@@ -10,7 +10,7 @@ import SkylineCore
 /// Power policy: one background loop wakes every `refreshMinutes` (default 15, with timer tolerance so
 /// macOS can coalesce wake-ups). It refreshes only the menu-bar location unless the main window is
 /// actually visible (not occluded/minimised), in which case the sidebar locations are refreshed too.
-/// With the window closed (menu bar only) it wakes at most every `menuBarOnlyMinutes`, refreshes only
+/// With the window closed (menu bar only) it wakes less often (`RefreshPlanner.loopMinutes`), refreshes only
 /// the menu-bar location, and the window's heavy content (map, radar layers, background) is torn down.
 @MainActor
 @Observable
@@ -19,6 +19,8 @@ final class WeatherStore {
     let radar: RadarPlayback
 
     var savedLocations: [WeatherLocation] = [] { didSet { persistLocations() } }
+    /// New York, for as long as it's only there because this Mac started with it: not synced.
+    @ObservationIgnored private(set) var starterCity: StarterCity?
     var currentLocation: WeatherLocation?
     var selectedID: String? {
         didSet {
@@ -27,7 +29,7 @@ final class WeatherStore {
             // to be an onChange in LocationDetailView, which never fired: the view is re-created per city
             // (L32). Selection changes come from user actions, never from layout.
             if selectedID != oldValue {
-                if radarExpanded { radarExpanded = false }
+                closeRadarMap()
                 if activeModule != nil { activeModule = nil }
                 if focusedAlertID != nil { focusedAlertID = nil }
             }
@@ -47,7 +49,12 @@ final class WeatherStore {
     /// 12/24-hour clock for every time shown (T20).
     var clockStyle: ClockStyle { didSet { defaults.set(clockStyle.rawValue, forKey: Keys.clock); Fmt.clock = clockStyle } }
     /// City the menu bar shows (nil = My Location, else the first saved city), chosen in Settings (T10).
-    var menuBarPinID: String? { didSet { defaults.set(menuBarPinID, forKey: Keys.menuBarPin) } }
+    var menuBarPinID: String? {
+        didSet {
+            defaults.set(menuBarPinID, forKey: Keys.menuBarPin)
+            chose(menuBarPinID)
+        }
+    }
     /// Set by the dropdown's alert line; the main window's alert banner opens that alert and clears it.
     var pendingAlertID: String?
     var refreshMinutes: Int { didSet { defaults.set(refreshMinutes, forKey: Keys.refresh); startRefreshLoop() } }
@@ -78,6 +85,15 @@ final class WeatherStore {
 
     /// Radar map expanded to fill the detail area (in-window, Apple-Weather style).
     var radarExpanded = false
+
+    /// Closes the big map and pauses its loop, playing or still loading: the small map stays still unless the
+    /// user presses Play. (The wide layout's own button only shows or hides the forecast column beside the
+    /// same map, so it doesn't come through here.)
+    func closeRadarMap() {
+        guard radarExpanded else { return }
+        radar.setPlaying(false)
+        radarExpanded = false
+    }
     /// Module detail panel shown over the detail area (tap a module to open).
     var activeModule: ModuleSelection?
     /// Forecast-verification summary per location id (real data; demo only with -SkylineDemoAccuracy).
@@ -165,14 +181,18 @@ final class WeatherStore {
     var notificationPrefs: NotificationPrefs {
         didSet {
             guard notificationPrefs != oldValue else { return }
-            if let data = try? JSONEncoder().encode(notificationPrefs) { defaults.set(data, forKey: Keys.notifyPrefs) }
+            // Sorted, here and in the city choices below: the same choices must be the same bytes on every Mac,
+            // or one that receives them sends them back as a newer change.
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            if let data = try? encoder.encode(notificationPrefs) { defaults.set(data, forKey: Keys.notifyPrefs) }
             scheduleBriefing()
             if notificationPrefs.alerts != oldValue.alerts || notificationPrefs.rain != oldValue.rain { startRefreshLoop() }
         }
     }
     /// Locations that notify. nil = just the menu-bar city (the default until the user picks).
     var notifyLocationIDs: Set<String>? {
-        didSet { defaults.set(notifyLocationIDs.map { Array($0) }, forKey: Keys.notifyIDs) }
+        didSet { defaults.set(notifyLocationIDs.map { $0.sorted() }, forKey: Keys.notifyIDs) }
     }
     /// macOS permission as last seen (nil = never asked). Settings explains a "denied".
     private(set) var notificationPermission: Bool?
@@ -209,6 +229,7 @@ final class WeatherStore {
         static let units = "unitPreference"
         static let refresh = "refreshMinutes"
         static let seeded = "seededDefaultLocation"
+        static let starter = StarterCity.defaultsKey
         static let lastFix = "lastCurrentLocation.v1"
         static let temperatureUnit = "unit.temperature"
         static let speedUnit = "unit.speed"
@@ -222,10 +243,11 @@ final class WeatherStore {
         static let notifyState = "notifications.state.v1"
     }
 
-    /// A report younger than this is shown without refetching.
-    private let staleAfter: TimeInterval = 10 * 60
-    /// Refresh cadence while only the menu bar is in use (at least twice the normal interval, ≥ 30 min).
-    var menuBarOnlyMinutes: Int { max(refreshMinutes * 2, 30) }
+    /// Minutes between the refresh loop's wake-ups as things are now. What counts as old on screen follows it.
+    private var loopMinutes: Int {
+        RefreshPlanner.loopMinutes(refreshMinutes: refreshMinutes, windowOpen: isMainWindowOpen,
+                                   notifying: notificationPrefs.alerts || notificationPrefs.rain)
+    }
 
     /// The app's store: sync only in the real bundle or with the isolated `-SkylineSyncFile` override,
     /// whose defaults are a separate suite (item 1).
@@ -269,6 +291,7 @@ final class WeatherStore {
            let saved = try? JSONDecoder().decode([WeatherLocation].self, from: data) {
             self.savedLocations = saved
         }
+        starterCity = defaults.data(forKey: Keys.starter).flatMap { try? JSONDecoder().decode(StarterCity.self, from: $0) }
         if savedLocations.isEmpty && !defaults.bool(forKey: Keys.seeded) {
             // First launch: start with one city so the window isn't empty while location permission is pending.
             savedLocations = [WeatherLocation(name: "New York", region: "New York", country: "United States",
@@ -276,6 +299,7 @@ final class WeatherStore {
                                               timeZoneIdentifier: "America/New_York")]
             defaults.set(true, forKey: Keys.seeded)
             persistLocations()
+            markStarterCity(StarterCity(id: savedLocations[0].id, since: Date()))
         }
         if selectedID == nil || !allLocations.contains(where: { $0.id == selectedID }) && selectedID != WeatherLocation.currentLocationID {
             selectedID = savedLocations.first?.id
@@ -388,19 +412,29 @@ final class WeatherStore {
     /// Last network-load role per city. Observable so the banner re-renders when an attempt is recorded.
     var attemptBook = FreshAttemptBook()
 
-    /// Data older than this is flagged as stale for fresh-cadence cities (see `DataAge.staleAfter`).
-    var staleDataAge: TimeInterval { DataAge.staleAfter(refreshMinutes: refreshMinutes) }
-
     /// Stale threshold for a city given its current refresh role (background uses TTL.background + 15 min).
     /// Refresh planning reads this. The banner uses `displayStaleAge(for:)`.
     func staleDataAge(for locationID: String) -> TimeInterval {
         DataAge.staleAfter(refreshMinutes: refreshMinutes, role: roleFor(locationID))
     }
 
-    /// Display-only threshold. A fresh-cadence city whose last attempt was background, or which has
-    /// not been attempted yet, keeps the background threshold until that fresh attempt is recorded.
+    /// Display-only threshold, from the pace the loop keeps right now: with the window closed that is slower
+    /// than the setting, and the menu bar icon used to fade before every refresh. A fresh-cadence city whose
+    /// last attempt was background, or which has not been attempted yet, keeps the background threshold until
+    /// that fresh attempt is recorded.
     func displayStaleAge(for locationID: String) -> TimeInterval {
-        attemptBook.displayStaleAfter(id: locationID, currentRole: roleFor(locationID), refreshMinutes: refreshMinutes)
+        attemptBook.displayStaleAfter(id: locationID, currentRole: roleFor(locationID),
+                                      refreshMinutes: loopMinutes, reuse: forecastReuse(for: locationID))
+    }
+
+    /// Remembers a network load, and how old its forecast may get on the pace it was made under.
+    private func recordAttempt(_ id: String, role: RefreshPlanner.Role) {
+        attemptBook.recordAttempt(id: id, role: role, staleAfter: DataAge.staleAfter(refreshMinutes: loopMinutes,
+                                                                                     reuse: forecastReuse(for: id)))
+    }
+
+    private func forecastReuse(for id: String) -> TimeInterval {
+        RefreshPlanner.forecastReuse(windowVisible: isMainWindowVisible, isNotifyCity: notifyIDsForPlanner().contains(id))
     }
 
     /// Fresh-cadence = viewed (window visible) ∪ menu-bar ∪ notify. Computed per call; never stored.
@@ -446,8 +480,8 @@ final class WeatherStore {
            let existing = reports[location.id], errors[location.id] == nil, !existing.isOfflineFallback,
            !SourceFallbackRoute.bypassesStoreGuard(degraded: existing.openMeteoDegraded == true,
                                                    hostBackoff: hostBackoff),
-           // A hidden city that notifies only asks for warnings, and those go out of date sooner.
-           Date().timeIntervalSince(existing.fetchedAt) < (!isMainWindowVisible && notifyIDsForPlanner().contains(location.id) ? WeatherService.TTL.alerts : staleAfter),
+           RefreshPlanner.storeGuardHolds(existing, now: Date(), windowVisible: isMainWindowVisible,
+                                          isNotifyCity: notifyIDsForPlanner().contains(location.id)),
            existing.location.coordinate == location.coordinate {
             return
         }
@@ -485,7 +519,7 @@ final class WeatherStore {
             }
 
             // Network load finished (including a saved-data fallback). The cache-only warm-up returned above.
-            attemptBook.recordAttempt(id: location.id, role: resolvedRole)
+            recordAttempt(location.id, role: resolvedRole)
 
             let dailyUntil = await service.dailyLimit(for: OpenMeteoQuota.forecastHost)
             let route = SourceFallbackRoute.decide(degraded: report.openMeteoDegraded == true,
@@ -559,7 +593,7 @@ final class WeatherStore {
                 return
             }
             // Failure and the quiet first fetch both count as an attempt.
-            attemptBook.recordAttempt(id: location.id, role: resolvedRole)
+            recordAttempt(location.id, role: resolvedRole)
             // Force during a long back-off throws `backingOff` immediately (no multi-minute sleep, so
             // `loadingIDs` clears and Refresh stays usable). The banner keeps the saved report.
             let owner = RefreshPlanner.retryOwner(
@@ -799,9 +833,7 @@ final class WeatherStore {
         let now = Date()
         var pairAges: [String: TimeInterval] = [:]
         for city in cities {
-            if let report = reports[city.id] {
-                pairAges[city.id] = now.timeIntervalSince(report.forecastAsOf ?? report.dataAsOf)
-            }
+            if let report = reports[city.id] { pairAges[city.id] = RefreshPlanner.pairAge(of: report, now: now) }
         }
         var wantsIssuance: [String: Bool] = [:]
         if let verifier = service.verifier, isMainWindowVisible {
@@ -883,9 +915,7 @@ final class WeatherStore {
                 }
                 // Re-check stillDue at dequeue (⌘R / click / concurrent load may have refreshed).
                 let now = Date()
-                let pairAge: TimeInterval? = self.reports[current.id].map {
-                    now.timeIntervalSince($0.forecastAsOf ?? $0.dataAsOf)
-                }
+                let pairAge = self.reports[current.id].flatMap { RefreshPlanner.pairAge(of: $0, now: now) }
                 let dailyLimited = await self.service.isDailyLimited(host: OpenMeteoQuota.forecastHost)
                 let notify = self.notifyIDsForPlanner().contains(current.id)
                 // Visible-only issuance: pass the real wantsIssuance so background issuances stay on ~3 h.
@@ -920,9 +950,7 @@ final class WeatherStore {
         let now = Date()
         var ages: [String: TimeInterval] = [:]
         for loc in staggerQueue {
-            if let report = reports[loc.id] {
-                ages[loc.id] = now.timeIntervalSince(report.forecastAsOf ?? report.dataAsOf)
-            }
+            if let report = reports[loc.id] { ages[loc.id] = RefreshPlanner.pairAge(of: report, now: now) }
         }
         let keepIDs = Set(RefreshPlanner.retainOnHide(ids: staggerQueue.map(\.id), pairAges: ages))
         staggerQueue = staggerQueue.filter { keepIDs.contains($0.id) }
@@ -948,9 +976,7 @@ final class WeatherStore {
             while !Task.isCancelled {
                 await self?.refreshDue()
                 // Menu bar only: a slower cadence (the window reopening refreshes immediately).
-                // Warning/rain notifications keep the normal cadence (a 30-min gap would miss "rain in 20 min").
-                guard let minutes = self.map({ $0.isMainWindowOpen || $0.notificationPrefs.alerts || $0.notificationPrefs.rain
-                                                   ? $0.refreshMinutes : $0.menuBarOnlyMinutes }) else { return }
+                guard let minutes = self?.loopMinutes else { return }
                 try? await Task.sleep(for: .seconds(Double(minutes) * 60), tolerance: .seconds(90))
             }
         }
@@ -1243,6 +1269,7 @@ final class WeatherStore {
             // CR H2: the copy we select may be a stale one another Mac deleted; picking it in search is
             // the user re-adding it, so log the re-add (otherwise the next sync purges it).
             SyncCoordinator.shared?.recordAddition(existing.id)
+            chose(existing.id)
             selectedID = existing.id
         } else {
             SyncCoordinator.shared?.recordAddition(location.id)
@@ -1265,7 +1292,10 @@ final class WeatherStore {
         let wasPinned = menuBarPinID == location.id
         let notified = notifyLocationIDs?.contains(location.id) == true
         // Item 1: the tombstone is on disk before the list changes (survives a quit or crash).
-        SyncCoordinator.shared?.recordDeletion(location.id)
+        if StarterCity.sharesRemoval(of: location.id, starter: starterCity) {
+            SyncCoordinator.shared?.recordDeletion(location.id)
+        }
+        chose(location.id) // no longer just the starter: Undo would put it back on purpose
         savedLocations.remove(at: index)
         reports[location.id] = nil
         errors[location.id] = nil
@@ -1332,6 +1362,18 @@ final class WeatherStore {
     }
 
     // MARK: Sync (polish 1)
+
+    /// Marks the city this Mac started with, or drops the mark: from then on it's a city like any other.
+    func markStarterCity(_ starter: StarterCity?) {
+        guard starter != starterCity else { return }
+        starterCity = starter
+        defaults.set(starter.flatMap { try? JSONEncoder().encode($0) }, forKey: Keys.starter)
+    }
+
+    /// The user did something with this city on purpose, so if it's the starter it's theirs now, on every Mac.
+    private func chose(_ id: String?) {
+        if let starterCity, starterCity.id == id { markStarterCity(nil) }
+    }
 
     /// Cities brought back by the item-1 recovery carry a coordinate name; look the real one up once.
     func nameRecoveredLocations(_ recovered: [WeatherLocation]) {
@@ -1409,7 +1451,7 @@ extension WeatherStore {
 
     func setNotifies(_ location: WeatherLocation, _ on: Bool) {
         var ids = notifyLocationIDs ?? Set(allLocations.filter(notifies).map(\.id))
-        if on { ids.insert(location.id) } else { ids.remove(location.id) }
+        if on { ids.insert(location.id); chose(location.id) } else { ids.remove(location.id) }
         notifyLocationIDs = ids
     }
 
@@ -1437,7 +1479,7 @@ extension WeatherStore {
             guard let self else { return }
             if self.allLocations.contains(where: { $0.id == locationID }) { self.selectedID = locationID }
             self.activeModule = nil
-            self.radarExpanded = false
+            self.closeRadarMap()
             if let alertID { self.pendingAlertID = alertID }
             NSApp.activate()
             // On a cold launch the scenes may not have registered their window opener yet: retry briefly.

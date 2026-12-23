@@ -2,7 +2,7 @@ import Foundation
 
 /// Sentences the Shortcuts / Siri intents speak (L22). Pure, so they're tested on any platform.
 public enum IntentText {
-    /// "Fairfield: 64°, Partly Cloudy. High 70°, low 55°. Rain likely from 3 PM (70%). Flood Warning in effect."
+    /// "Boston: 64°, Partly Cloudy. High 70°, low 55°. Rain likely from 3 PM (70%). Flood Warning in effect."
     public static func weather(_ report: WeatherReport, name: String, units: DisplayUnits, now: Date) -> String {
         var parts = ["\(name): \(units.temperatureString(report.current.temperature)), \(report.current.condition.description)."]
         if let t = report.today {

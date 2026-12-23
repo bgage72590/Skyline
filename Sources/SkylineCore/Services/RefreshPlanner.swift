@@ -21,6 +21,21 @@ public enum RefreshPlanner {
         }
     }
 
+    // MARK: The refresh loop's pace
+
+    /// Minutes between the refresh loop's wake-ups. With the window closed only the menu bar is left, and the
+    /// loop slows to twice the setting, at least 30 min. Alert and rain notifications keep the normal pace
+    /// (a 30-min gap would miss "rain in 20 min").
+    public static func loopMinutes(refreshMinutes: Int, windowOpen: Bool, notifying: Bool) -> Int {
+        windowOpen || notifying ? refreshMinutes : max(refreshMinutes * 2, 30)
+    }
+
+    /// How old a forecast a refresh of a fresh-cadence city keeps (`WeatherService` picks its cache lifetime by the
+    /// same rule). A city that notifies while the window is hidden is loaded mostly for its warnings.
+    public static func forecastReuse(windowVisible: Bool, isNotifyCity: Bool) -> TimeInterval {
+        !windowVisible && isNotifyCity ? WeatherService.TTL.notifyReuseHidden : WeatherService.TTL.forecast
+    }
+
     /// Minimum gap between background network refreshes (≥15 s + per-city jitter).
     public static let staggerBase: TimeInterval = 15
 
@@ -51,6 +66,18 @@ public enum RefreshPlanner {
         Dictionary(uniqueKeysWithValues: cities.map {
             ($0.id, role(for: $0.id, viewedID: viewedID, menuBarID: menuBarID, notifyIDs: notifyIDs))
         })
+    }
+
+    /// Age of the Open-Meteo pair a report shows; nil = it shows none, so the city is due.
+    /// A stand-in (NWS or MET Norway alone) is always due. The launch warm-up makes one for every city with
+    /// nothing recent on disk, and counting the stand-in's own data (seconds old) as the pair kept other
+    /// cities on it until `TTL.background` had passed, 3 h later. Now it stays only until the stagger queue
+    /// reaches the city, or Open-Meteo answers again.
+    public static func pairAge(of report: WeatherReport, now: Date) -> TimeInterval? {
+        switch report.forecastMode {
+        case .nwsOnly, .metNorwayOnly: return nil
+        case .blend, nil: return now.timeIntervalSince(report.forecastAsOf ?? report.dataAsOf)
+        }
     }
 
     /// Cities whose OM pair is due. `pairAges[id]` = age of the pair; nil = no pair.
@@ -166,5 +193,17 @@ public enum RefreshPlanner {
     /// Whether the 10-min store guard applies: only fresh-cadence with no explicit allowNetwork.
     public static func appliesStoreGuard(role: Role?, allowNetwork: Bool?) -> Bool {
         allowNetwork == nil && (role == nil || role == .freshCadence)
+    }
+
+    /// The store guard: true when the report on screen was made too recently to load the city again.
+    /// Its forecast has to be recent as well. A report made a minute ago can carry a forecast from the cache
+    /// that is hours old (the launch warm-up, a city whose warnings alone were checked), and going by the
+    /// report's own time made a refresh that was due wait for the next wake-up of the loop.
+    /// A hidden city that notifies only asks for warnings, and those go out of date sooner.
+    public static func storeGuardHolds(_ report: WeatherReport, now: Date, windowVisible: Bool,
+                                       isNotifyCity: Bool) -> Bool {
+        let made = now.timeIntervalSince(report.fetchedAt)
+        if !windowVisible && isNotifyCity { return made < WeatherService.TTL.alerts }
+        return made < WeatherService.TTL.forecast && report.freshnessAge(at: now) < WeatherService.TTL.forecast
     }
 }

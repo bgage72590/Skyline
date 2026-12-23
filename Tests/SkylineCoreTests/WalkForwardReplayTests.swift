@@ -162,17 +162,25 @@ final class WalkForwardReplayTests: XCTestCase {
 
     // MARK: Report
 
-    private static let cities: [(loc: String, name: String)] = [
-        ("40.7128,-74.0060", "New York"),
-        ("37.7749,-122.4194", "San Francisco"),
-        ("here@41.2,-73.2", "Bridgeport"),
-        ("34.0522,-118.2437", "Los Angeles"),
-        ("25.7743,-80.1937", "Miami"),
-        ("27.9475,-82.4584", "Tampa"),
-        ("26.7153,-80.0534", "Pompano Beach"),
-        ("61.2181,-149.9003", "Anchorage"),
-        ("64.8378,-147.7164", "Fairbanks"),
-    ]
+    /// The two cities the A9 bar names. The other places come from the log: which cities someone has saved
+    /// doesn't belong in a public repository.
+    private static let newYork = "40.7128,-74.0060"
+    private static let sanFrancisco = "37.7749,-122.4194"
+
+    /// New York and San Francisco, then every other place that was scored.
+    private static func places(_ scored: [String: [String: Acc]]) -> [String] {
+        [newYork, sanFrancisco] + otherPlaces(scored)
+    }
+
+    private static func otherPlaces(_ scored: [String: [String: Acc]]) -> [String] {
+        scored.keys.filter { $0 != newYork && $0 != sanFrancisco }.sorted()
+    }
+
+    private static func name(_ loc: String) -> String {
+        if loc == newYork { return "New York" }
+        if loc == sanFrancisco { return "San Francisco" }
+        return loc.hasPrefix("here@") ? "My Location" : loc
+    }
 
     private static func report(storedFair6: [VerifiedRecord], fair5: [VerifiedRecord],
                                neutral: Scored, tip: Scored, usa: Scored) -> String {
@@ -194,13 +202,13 @@ final class WalkForwardReplayTests: XCTestCase {
                                 s.bucket624["Skyline"]?.maeF ?? -1,
                                 s.bucket624["ICON"]?.maeF ?? -1,
                                 s.bucket624["Skyline"]?.n ?? 0))
-            for city in cities {
-                let row = s.city[city.loc] ?? [:]
-                let parts = ["Skyline", "NWS", "ECMWF", "ICON"].compactMap { name -> String? in
-                    guard let m = row[name]?.maeF else { return nil }
-                    return String(format: "\(name) %.3f", m)
+            for loc in places(s.city) {
+                let row = s.city[loc] ?? [:]
+                let parts = ["Skyline", "NWS", "ECMWF", "ICON"].compactMap { source -> String? in
+                    guard let m = row[source]?.maeF else { return nil }
+                    return String(format: "\(source) %.3f", m)
                 }
-                if !parts.isEmpty { lines.append("  \(city.name): " + parts.joined(separator: " | ")) }
+                if !parts.isEmpty { lines.append("  \(name(loc)): " + parts.joined(separator: " | ")) }
             }
             if let a = s.anchorage["Skyline"]?.maeF {
                 let nws = s.anchorage["NWS"]?.maeF
@@ -213,8 +221,8 @@ final class WalkForwardReplayTests: XCTestCase {
         block("tip eligibility 20/3 no rate limit", tip)
         block("USA 40/7 + daily multiplier step", usa)
 
-        let nyc = usa.city["40.7128,-74.0060"] ?? [:]
-        let sf = usa.city["37.7749,-122.4194"] ?? [:]
+        let nyc = usa.city[newYork] ?? [:]
+        let sf = usa.city[sanFrancisco] ?? [:]
         let sky = usa.overall["Skyline"]?.maeF
         let others = ["NWS", "ICON", "ECMWF", "Best Match", "GFS-HRRR"].compactMap { usa.overall[$0]?.maeF }
         let rank1 = sky != nil && others.allSatisfy { sky! <= $0 + 1e-9 }
@@ -248,9 +256,8 @@ final class WalkForwardReplayTests: XCTestCase {
                 }
             }
         }
-        let watch = ["here@41.2,-73.2", "34.0522,-118.2437", "25.7743,-80.1937", "27.9475,-82.4584"]
         var hold = true
-        for loc in watch {
+        for loc in otherPlaces(storedCity) {
             let before = storedCity[loc] ?? [:]
             let after = usa.city[loc] ?? [:]
             guard let base = before["Skyline"]?.maeF else { continue }

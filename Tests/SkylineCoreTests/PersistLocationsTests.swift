@@ -10,7 +10,7 @@ final class PersistLocationsTests: XCTestCase {
     lazy var ny = city("New York", 40.7128, -74.0060)
     lazy var sf = city("San Francisco", 37.7749, -122.4194)
     lazy var syd = city("Sydney", -33.8678, 151.2073)
-    lazy var wpb = city("West Palm Beach", 26.7153, -80.0534)
+    lazy var dal = city("Dallas", 32.7767, -96.7970)
     let home = URL(fileURLWithPath: "/Users/test")
 
     func synced(_ cities: [WeatherLocation], at t: Date? = nil) -> SyncDocument {
@@ -30,7 +30,7 @@ final class PersistLocationsTests: XCTestCase {
     // MARK: The bug
 
     func testLegacyInferenceWipesCitiesThroughSync() {
-        let last = synced([ny, sf, syd, wpb])
+        let last = synced([ny, sf, syd, dal])
         let wiped = SyncDocument.noting(locations: [ny], settings: [:], previous: last, now: t0 + 60)
         XCTAssertEqual(SyncDocument.merge(local: wiped, remote: last, now: t0 + 60).locations.map(\.id), [ny.id])
     }
@@ -58,8 +58,8 @@ final class PersistLocationsTests: XCTestCase {
     }
 
     func testBulkDeleteIsExplicitAndStaysDeleted() {
-        let last = synced([ny, sf, syd, wpb])
-        let ds = [sf.id: t0 + 30, syd.id: t0 + 30, wpb.id: t0 + 30]
+        let last = synced([ny, sf, syd, dal])
+        let ds = [sf.id: t0 + 30, syd.id: t0 + 30, dal.id: t0 + 30]
         let doc = SyncDocument.noting(locations: [ny], settings: [:], previous: last, now: t0 + 60, deletions: ds)
         XCTAssertEqual(doc.locations.map(\.id), [ny.id])
         // Recovery must not read it as a wipe, on this Mac (log) or another (deletedByUser).
@@ -163,30 +163,30 @@ final class PersistLocationsTests: XCTestCase {
     }
 
     func testRecoveryIgnoresRecordedDeletesAndLaterTombstones() {
-        let removed = [syd.id: t0, wpb.id: t0, sf.id: t0 + 500]
+        let removed = [syd.id: t0, dal.id: t0, sf.id: t0 + 500]
         let back = LocationRecovery.recover(current: [ny], legacy: [], removed: removed,
-                                            userDeleted: [wpb.id: t0], localDeletions: [:], before: t0 + 100)
-        XCTAssertEqual(back.map(\.id), [syd.id], "wpb was a user delete; sf tombstoned after the cutoff")
+                                            userDeleted: [dal.id: t0], localDeletions: [:], before: t0 + 100)
+        XCTAssertEqual(back.map(\.id), [syd.id], "dal was a user delete; sf tombstoned after the cutoff")
         XCTAssertEqual(LocationRecovery.recover(current: [ny], legacy: [], removed: [syd.id: t0],
                                                 localDeletions: [syd.id: t0], before: t0 + 1), [])
     }
 
     func testRecoveryPrefersLegacyNamesAndNeverDuplicates() {
-        let removed = [syd.id: t0, wpb.id: t0]
-        let out = LocationRecovery.recover(current: [ny], legacy: [wpb, ny], removed: removed, before: t0 + 1)
-        XCTAssertEqual(out.map(\.id), [syd.id, wpb.id].sorted())
-        XCTAssertEqual(out.first { $0.id == wpb.id }?.name, "West Palm Beach")
-        XCTAssertEqual(LocationRecovery.recover(current: [ny, syd, wpb], legacy: [], removed: removed), [])
-        XCTAssertEqual(LocationRecovery.recover(current: [], legacy: [], removed: ["here@41.2,-73.2": t0]), [])
+        let removed = [syd.id: t0, dal.id: t0]
+        let out = LocationRecovery.recover(current: [ny], legacy: [dal, ny], removed: removed, before: t0 + 1)
+        XCTAssertEqual(out.map(\.id), [syd.id, dal.id].sorted())
+        XCTAssertEqual(out.first { $0.id == dal.id }?.name, "Dallas")
+        XCTAssertEqual(LocationRecovery.recover(current: [ny, syd, dal], legacy: [], removed: removed), [])
+        XCTAssertEqual(LocationRecovery.recover(current: [], legacy: [], removed: ["here@40.0,-75.2": t0]), [])
     }
 
     func testRecoveredCitiesSurviveTheMergeOnEveryMac() {
-        var remote = synced([ny]); remote.removed = [syd.id: t0, wpb.id: t0]
+        var remote = synced([ny]); remote.removed = [syd.id: t0, dal.id: t0]
         let back = LocationRecovery.recover(current: [ny], legacy: [], removed: remote.removed, before: t0 + 1)
         let local = SyncDocument.noting(locations: [ny] + back, settings: [:], previous: remote, now: t0 + 60, deletions: [:],
                                             additions: Dictionary(uniqueKeysWithValues: back.map { ($0.id, t0) }))
         let merged = SyncDocument.merge(local: remote, remote: local, now: t0 + 60)
-        XCTAssertEqual(Set(merged.locations.map(\.id)), [ny.id, syd.id, wpb.id])
+        XCTAssertEqual(Set(merged.locations.map(\.id)), [ny.id, syd.id, dal.id])
         XCTAssertTrue(merged.removed.isEmpty)
     }
 

@@ -418,7 +418,7 @@ extension Level2Renderer {
     static let blockReferenceHalf = 10
 
     /// Fills narrow partial beam blockage. A tower or ridge near a site can take 20–30 dB out of a few
-    /// radials for their whole length (KOKX loses about 305.5°–307.5°, straight over Fairfield County),
+    /// radials for their whole length (KOKX loses about 305.5°–307.5°),
     /// which draws as a dark spoke through the rain. Each radial's mean over 20–150 km is compared with
     /// the median of its ±5° neighbourhood. A run of at most 4° that is `blockedEdgeDB` under, with a
     /// core `blockedCoreDB` under, is replaced gate by gate by interpolating across it; the radial just

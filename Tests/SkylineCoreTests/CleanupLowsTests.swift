@@ -8,10 +8,10 @@ struct CleanupLowsTests {
 
     /// QA L2: a real distance instead of grid rounding.
     @Test func duplicateCheckUsesDistance() {
-        let a = WeatherLocation(id: "a", name: "A", coordinate: Coordinate(latitude: 41.24995, longitude: -73.0))
-        let across = WeatherLocation(id: "b", name: "B", coordinate: Coordinate(latitude: 41.25020, longitude: -73.0)) // ~28 m
-        let sameCellFar = WeatherLocation(id: "c", name: "C", coordinate: Coordinate(latitude: 41.2, longitude: -73.0))
-        let far = WeatherLocation(id: "d", name: "D", coordinate: Coordinate(latitude: 41.2126, longitude: -73.0)) // ~4 km
+        let a = WeatherLocation(id: "a", name: "A", coordinate: Coordinate(latitude: 40.24995, longitude: -75.0))
+        let across = WeatherLocation(id: "b", name: "B", coordinate: Coordinate(latitude: 40.25020, longitude: -75.0)) // ~28 m
+        let sameCellFar = WeatherLocation(id: "c", name: "C", coordinate: Coordinate(latitude: 40.2, longitude: -75.0))
+        let far = WeatherLocation(id: "d", name: "D", coordinate: Coordinate(latitude: 40.2126, longitude: -75.0)) // ~4 km
         #expect(LocationList.isDuplicate(across, of: a))
         #expect(!LocationList.isDuplicate(far, of: a))
         _ = sameCellFar

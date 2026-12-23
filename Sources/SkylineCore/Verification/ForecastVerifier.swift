@@ -293,7 +293,7 @@ public actor ForecastVerifier {
 
     /// Test seam. Does not fetch. US rows sit on this verifier; other rows sit on the benchmark store.
     public func testingPrepareWinterStation(key: String, stationID: String, unitedStates: Bool,
-                                           coordinate: Coordinate = Coordinate(latitude: 41.2, longitude: -73.2)) async {
+                                           coordinate: Coordinate = Coordinate(latitude: 40.7, longitude: -74.0)) async {
         if unitedStates {
             var row = meta[key] ?? Meta(firstIssued: nil, lastIssued: nil, lastObsCheck: nil,
                                         stationID: nil, stationName: nil, stationFetched: nil)

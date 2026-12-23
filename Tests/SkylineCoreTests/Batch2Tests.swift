@@ -134,10 +134,10 @@ final class Batch2Tests: XCTestCase {
     // MARK: T7 location rounding
 
     func testCoarseCoordinate() {
-        let c = Coordinate(latitude: 41.123456, longitude: -73.987654).coarse
-        XCTAssertEqual(c.latitude, 41.12, accuracy: 1e-9)
-        XCTAssertEqual(c.longitude, -73.99, accuracy: 1e-9)
-        XCTAssertTrue(Endpoints.nwsPoint(c).absoluteString.hasSuffix("/points/41.1200,-73.9900"))
+        let c = Coordinate(latitude: 40.123456, longitude: -75.987654).coarse
+        XCTAssertEqual(c.latitude, 40.12, accuracy: 1e-9)
+        XCTAssertEqual(c.longitude, -75.99, accuracy: 1e-9)
+        XCTAssertTrue(Endpoints.nwsPoint(c).absoluteString.hasSuffix("/points/40.1200,-75.9900"))
     }
 
     func testCurrentLocationRequestsAreCoarse() async throws {

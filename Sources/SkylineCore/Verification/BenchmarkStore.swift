@@ -242,12 +242,22 @@ public actor BenchmarkStore {
         return correctionsFile.entry(loc: loc, target: target)
     }
 
-    public func saveCorrections(_ file: CorrectionsFile) {
+    /// Writes the learned corrections. Past the size cap the places used longest ago are dropped, never `loc`
+    /// (the one just updated). The save used to be skipped instead, so past about 50 places nothing learned
+    /// reached the disk and every relaunch went back to the corrections of the day the file filled up.
+    public func saveCorrections(_ file: CorrectionsFile, keeping loc: String? = nil,
+                                maxBytes: Int = BiasCorrection.correctionsMaxBytes) {
         assertOffMain()
         loadCorrectionsOnly()
+        var file = file
+        var data: Data?
+        file.dropOldestPlaces(keeping: loc) { candidate in
+            data = try? Self.encoder.encode(candidate)
+            return data.map { $0.count <= maxBytes } ?? true // unencodable: dropping places wouldn't help
+        }
         correctionsFile = file
-        guard let d = try? Self.encoder.encode(file), d.count <= BiasCorrection.correctionsMaxBytes else { return }
-        try? d.write(to: directory.appendingPathComponent("corrections.json"), options: .atomic)
+        guard let data, data.count <= maxBytes else { return }
+        try? data.write(to: directory.appendingPathComponent("corrections.json"), options: .atomic)
     }
 
     /// Clears every benchmark / correction / training file (B15).
@@ -1113,7 +1123,7 @@ public actor BenchmarkStore {
             file.upsert(entry)
             out[target] = (gated && !forceZero) ? applied : 0
         }
-        if changed { saveCorrections(file) }
+        if changed { saveCorrections(file, keeping: key) }
         else { correctionsFile = file }
         return out
     }

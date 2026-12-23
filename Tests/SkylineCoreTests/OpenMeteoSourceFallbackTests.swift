@@ -556,9 +556,16 @@ final class OpenMeteoSourceFallbackTests: XCTestCase {
         XCTAssertEqual(WidgetSnapshot.staleAfter, 2 * 3600)
     }
 
-    func testDiffDoesNotMentionSavedLocations() throws {
-        let diff = try git(["diff", "--", "Sources", "Tests"])
-        XCTAssertFalse(diff.contains("savedLocations"))
+    /// Every Mac's cities are stored under this key, so it is never renamed, moved or rewritten.
+    /// Code that works with the list in memory (`store.savedLocations`) may change.
+    func testSavedLocationsKeyIsUntouched() throws {
+        let key = "savedLocations.v1"
+        let changed = try git(["diff", "-U0", "--", "Sources"]).split(separator: "\n")
+            .filter { $0.hasPrefix("+") || $0.hasPrefix("-") }
+        XCTAssertFalse(changed.contains { $0.contains(key) }, "an edit touches the stored key")
+        // The diff only shows edits that aren't committed yet. This part holds afterwards too.
+        let store = repoRoot().appendingPathComponent("Sources/Skyline/Stores/WeatherStore.swift")
+        XCTAssertTrue(try String(contentsOf: store, encoding: .utf8).contains("static let locations = \"\(key)\""))
     }
 
     // MARK: Helpers

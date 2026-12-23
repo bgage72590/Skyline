@@ -2,7 +2,7 @@ import Foundation
 
 /// False-green fix (item 3). IEM's NEXRAD tiles (national `USCOMP-N0Q` and single-site `N0B`) are
 /// coloured from raw base reflectivity, which keeps non-precipitation echoes: on a clear October night
-/// (KBDR "CLR", 9:35 PM ET Oct 15) the N0Q mosaic read 20–33 dBZ over Fairfield (nocturnal bird
+/// (the airport reported "CLR", 9:35 PM ET Oct 15) the N0Q mosaic read 20–33 dBZ (nocturnal bird
 /// migration / clear-air returns), so a higher dBZ floor would not have removed it. NOAA's MRMS
 /// lowest-altitude composite reflectivity (`lcref`) is quality-controlled (dual-pol non-meteorological
 /// echo removal) and was empty there while still showing real rain elsewhere.
