@@ -223,8 +223,7 @@ struct ShareVariantTests {
             kind: .automatic, installer: "/i", zip: "/z", expectBuild: 2, newerThan: 1,
             dest: "/d", home: "/h", tmpdir: "/t", resultLog: "/l/skyline-share-autoupdate-q.txt")
         #expect(!automatic.installerArguments.contains("--no-relaunch"))
-        #expect(automatic.shell.contains("rm -f"))
-        #expect(!automatic.shell.contains("mv -f"))
+        #expect(automatic.shell.contains("mv -f '/l/skyline-share-autoupdate-q.txt.partial' '/l/skyline-share-autoupdate-q.txt'"))
         let manual = ShareInstallCommand.make(
             kind: .manual, installer: "/i", zip: "/z", expectBuild: 2, newerThan: 1,
             dest: "/d", home: "/h", tmpdir: "/t", resultLog: "/l/skyline-share-update-m.txt")

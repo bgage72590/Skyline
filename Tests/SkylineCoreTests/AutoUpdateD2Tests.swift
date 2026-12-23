@@ -151,17 +151,16 @@ struct AutoUpdateD2Tests {
         }
     }
 
-    @Test func manualCopyNamesTheHandInstallForEveryRefusal() {
+    @Test func manualCopyExplainsEveryRefusal() {
         let build = 41
         #expect(ManualUpdateCopy.body(reason: .notCurrent, build: build) == ManualUpdateCopy.syncing)
         #expect(ManualUpdateCopy.body(reason: .timedOut, build: build) == "Try again in a few minutes once iCloud finishes syncing.")
         #expect(ManualUpdateCopy.body(reason: .notNewer, build: build) == "This Mac already has the latest build (41).")
-        #expect(ManualUpdateCopy.body(reason: .inconsistentFolder, build: build) == ManualUpdateCopy.couldNotVerify)
-        #expect(ManualUpdateCopy.body(reason: .probeFailed, build: build) == ManualUpdateCopy.couldNotVerify)
-        #expect(ManualUpdateCopy.couldNotVerify == "Nothing changed. Get the latest Install Skyline.command from the releases folder and run it, or try again later.")
-        let bad = ManualUpdateCopy.body(reason: .badBuild, build: build)
-        #expect(bad.contains("Build 41 failed its check on this Mac"))
-        #expect(bad.contains("Install Skyline.command"))
+        #expect(ManualUpdateCopy.body(reason: .badBuild, build: build)
+            == "Build 41 failed its check on this Mac, so it won't be installed again. The next build will install as usual.")
+        #expect(ManualUpdateCopy.body(reason: .installFailed, build: build) == ManualUpdateCopy.installFailed)
+        #expect(ManualUpdateCopy.body(reason: .releasesDirRefused, build: build) == ManualUpdateCopy.noReleasesFolder)
+        #expect(ManualUpdateCopy.body(reason: .translocated, build: build) == ManualUpdateCopy.wrongPlace)
         for reason in AutoUpdateReason.allCases {
             #expect(!ManualUpdateCopy.body(reason: reason, build: build).isEmpty)
         }

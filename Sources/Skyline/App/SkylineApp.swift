@@ -35,7 +35,7 @@ struct SkylineApp: App {
         .commands {
             SceneActionCommands()
             CommandGroup(after: .appInfo) {
-                Button(updates.downloadingTitle ?? "Update Skyline…") {
+                Button(updates.busyTitle ?? "Update Skyline…") {
                     UpdateAlerts.check()
                 }
                     .disabled(updates.isPending)
@@ -228,6 +228,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 eventID: event.eventID,
                 propData: event.propData,
                 launchKindArgument: LaunchArguments.string("SkylineLaunchKind"),
+                afterAutomaticUpdate: AutoUpdater.reopenedByAutomaticUpdate(),
                 slimModeNo: LaunchArguments.slimModeNo,
                 showInDock: DockIcon.prefersDockIcon)
             SlimLaunchRuntime.decision = decision
@@ -240,6 +241,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             GlobalHotkey.runTestIfRequested()
             GlobalHotkey.showDropdownIfRequested()
             SearchTypeTest.runIfRequested()
+            // First, because the installer puts the old copy back unless this one reports in, and an alert can stay up longer than it waits.
+            UpdateHealth.arm()
             // Manual failure logs for this identity only. Automatic logs use another prefix (AU9, AU13).
             Updater.showUpdateResultIfNeeded()
             AutoUpdater.startAfterLaunch()

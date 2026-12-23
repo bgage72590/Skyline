@@ -2,7 +2,7 @@ Skyline — personal copy
 
 1. Brian shares the Skyline-Releases folder view-only. Accept it and confirm it appears as iCloud Drive/Skyline-Releases (that exact name, at the top level of iCloud Drive). If it lands somewhere else, rename or move it so that is the name and the place.
 
-2. First install: double-click Install Skyline.command. On macOS 15 and later the Control-click → Open bypass is gone. If macOS says it can't verify the file or blocks it: open System Settings → Privacy & Security, scroll to the message about Install Skyline.command, click Open Anyway, then confirm. If no block appears, it simply runs. The installer verifies Brian's local signing certificate and installs to /Applications, or to ~/Applications if you aren't an administrator.
+2. First install: double-click Install Skyline.command. On macOS 15 and later the Control-click → Open bypass is gone. If macOS says it can't verify the file or blocks it: open System Settings → Privacy & Security, scroll to the message about Install Skyline.command, click Open Anyway, then confirm. If no block appears, it simply runs. The installer verifies Brian's local signing certificate and installs to /Applications, or to ~/Applications if you aren't an administrator. If it says Skyline isn't signed by the expected certificate, don't open anything else in this folder. Someone may have changed it. Ask Brian to publish Skyline again.
 
 3. First launch: allow Location for "My Location", or the app starts on New York and you can add cities. Accuracy learning starts empty. Cities stay on this Mac.
 

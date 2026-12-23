@@ -21,4 +21,6 @@ public enum UpdateGate {
     public static func downloadingTitle(build: Int) -> String {
         "Downloading build \(build)…"
     }
+
+    public static let installingTitle = "Installing the update…"
 }
