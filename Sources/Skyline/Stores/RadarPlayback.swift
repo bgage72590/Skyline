@@ -15,7 +15,7 @@ import SkylineCore
 final class RadarPlayback {
     /// Last source the user picked (or the default for the first city). Persisted so switching cities
     /// and relaunching keep RainViewer vs NEXRAD (QA #6). NEXRAD is still forced off outside CONUS.
-    private(set) var provider: RadarProvider = RadarProvider(rawValue: UserDefaults.standard.string(forKey: "radarProvider") ?? "") ?? .nexrad
+    private(set) var provider: RadarProvider = RadarProvider(stored: UserDefaults.standard.string(forKey: "radarProvider"))
     private(set) var frames: [RadarFrame] = []
     /// Loop length (NEXRAD). Persisted; RainViewer ignores it (its free tier is fixed at ~2 h).
     private(set) var range: RadarRange = RadarRange(rawValue: UserDefaults.standard.string(forKey: "radarRange") ?? "") ?? .oneHour
@@ -148,14 +148,14 @@ final class RadarPlayback {
     /// Index of the newest observed scan ("now"); later frames are model forecasts.
     var nowIndex: Int { frames.lastIndex { !$0.isForecast } ?? max(0, frames.count - 1) }
     var hasForecastFrames: Bool { frames.last?.isForecast == true }
-    var isReady: Bool { !frames.isEmpty && progress >= 0.98 }
+    var isReady: Bool { !frames.isEmpty && progress >= RadarPolicy.readyProgress }
     /// Play was pressed but the loop is still loading: playback starts by itself when it's ready (R2).
     var isWaitingToPlay: Bool { isPlaying && !isReady && frames.count > 1 }
     var isRunning: Bool { clock.isOccupied }
 
-    /// Picks the right provider for a place and loads the frame index if stale. Keeps the user's last
-    /// choice across cities and relaunches (QA #6); falls back to RainViewer outside CONUS where NEXRAD
-    /// has holes. `load: false` when the caller awaits `loadFrames()` itself (L7: two index loads raced).
+    /// Settles the source, site and layer for a place (`RadarSelection`) and loads the frame index if stale.
+    /// Keeps the user's last choice across cities and relaunches (QA #6); RainViewer outside CONUS, where
+    /// NEXRAD has holes. `load: false` when the caller awaits `loadFrames()` itself (L7: two index loads raced).
     func configure(for location: WeatherLocation, load: Bool = true) {
         inCONUS = location.isInCONUS
         // Wipe storm arrows immediately on a city change so the old place's cells never linger.
@@ -166,21 +166,19 @@ final class RadarPlayback {
         let nearest = inCONUS ? NexradStation.nearest(to: next) : nil
         if nearest != nearestStation { nearestStation = nearest }
         updateStormPoll()
-        let newStation = siteChoice.resolvedStation(for: location.coordinate, inCONUS: inCONUS)
-        if newStation != station {
-            station = newStation
-            siteNote = nil
-            if provider == .nexrad, layer == .reflectivity, !frames.isEmpty {
-                setPlaying(false); resetFrames()
-                if load { Task { await loadFrames(force: true) } }
-                return
-            }
+        let old = RadarSelection(provider: provider, station: station, layer: layer)
+        // The persisted preference. It isn't written back when RainViewer stands in outside CONUS.
+        let saved = RadarProvider(stored: UserDefaults.standard.string(forKey: "radarProvider"))
+        let new = RadarSelection.resolved(saved: saved, site: siteChoice, layer: layer, coordinate: next, inCONUS: inCONUS)
+        if new.provider != old.provider { provider = new.provider }
+        if new.station != old.station { station = new.station; siteNote = nil }
+        if new.layer != old.layer { layer = new.layer }
+        let replaces = !frames.isEmpty && new.needsNewFrames(after: old)
+        if replaces {
+            setPlaying(false)
+            resetFrames()
         }
-        if !inCONUS, layer != .reflectivity { layer = .reflectivity; resetFrames() }
-        // Use the persisted preference; don't write it back when falling back outside CONUS.
-        let saved = RadarProvider(rawValue: UserDefaults.standard.string(forKey: "radarProvider") ?? "") ?? provider
-        let preferred = RadarProvider.resolved(saved: saved, inCONUS: inCONUS)
-        if preferred != provider { switchProvider(preferred, persist: false) } else if load { Task { await loadFrames() } }
+        if load { Task { await loadFrames(force: replaces) } }
     }
 
     private func resetFrames() {
@@ -188,6 +186,7 @@ final class RadarPlayback {
         progress = 0
         progressGate.reset()
         loadedAt = nil
+        pictureSource = nil // or the legend credits the last place's radar until the next paint
     }
 
     func setPrecipType(_ on: Bool) {
@@ -216,15 +215,13 @@ final class RadarPlayback {
         Task { await loadFrames(force: true) }
     }
 
-    func switchProvider(_ p: RadarProvider, persist: Bool = true) {
+    /// The user picked a source. Saved for US cities only when it was picked for one.
+    func switchProvider(_ p: RadarProvider) {
         guard p != provider else { return }
         provider = p
-        if persist { UserDefaults.standard.set(p.rawValue, forKey: "radarProvider") }
+        if RadarProvider.remembersPick(inCONUS: inCONUS) { UserDefaults.standard.set(p.rawValue, forKey: "radarProvider") }
         if p != .nexrad { layer = .reflectivity }
-        frames = []
-        progress = 0
-        progressGate.reset()
-        loadedAt = nil
+        resetFrames()
         Task { await loadFrames(force: true) }
     }
 
