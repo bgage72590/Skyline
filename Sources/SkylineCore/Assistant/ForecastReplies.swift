@@ -137,7 +137,7 @@ struct ForecastReplies {
 
     /// "Why is it windy?" and "what is a dew point?" have answers of their own.
     private var isDefinition: Bool {
-        q.has(#"\bwhy\b|\bexplain\b|\bmeans?\b|\bmeaning\b|^ what (is|are) (a |an )?(dew ?point|wind chill|humidity|uv|heat index|aqi)\b"#)
+        q.has(#"\bwhy\b|\bexplain\b|\bmeans?\b|\bmeaning\b|^ what (is|are) (a |an )?(dew ?point|wind chill|humidity|uv|heat index|aqi)\b"# + AskQuestion.notReading)
     }
 
     // MARK: Putting a reply together
@@ -322,14 +322,14 @@ struct ForecastReplies {
 
     private func snow() -> Reply? {
         guard q.has(#"\b(snow\w*|flurr\w*|blizzard\w*|accumulat\w*|wintry|slush\w*|sledding|plow\w*|shovel\w*)\b|\bwhite \w+day\b"#) else { return nil }
-        let about = Falling(noun: "snow", isNow: v.report.current.condition.category == .snow) { $0.kind == .snow || $0.kind == .mix }
+        let about = Falling(noun: "snow", isNow: v.report.current.condition.category == .snow) { $0.hasSnow }
         let ahead = spells(in: q.period ?? ahead).filter(about.matches)
         if q.has(#"\bwhite\b"#) {
             guard let first = ahead.first else { return say(.no, "There's no snow in the forecast \(q.period?.phrase ?? horizon)", spells(in: self.ahead).first(where: about.matches).map { v.says($0) }) }
             return say(first.isLikely && first.snowCM >= 1 ? .yes : .maybe, v.says(whole(first), chance: first.chance), v.amount(first).map { "Expect \($0)" } ?? (first.isSized ? "Only a dusting is expected" : unsized(first)))
         }
-        // "A dusting, or something I have to shovel?"
-        if q.has(#"\bdusting or\b"#), !ahead.isEmpty { return howMuch(about, ahead) }
+        // "A dusting, or something I have to shovel?", "will over 2 inches stick?"
+        if q.has(#"\bdusting or\b"#) || q.limit(Self.sizes, needsWord: false) != nil, !ahead.isEmpty { return howMuch(about, ahead) }
         // "If it snows tomorrow, will it stick?" First, whether it does.
         if q.has(#"\bif\b"#), q.period != nil, ahead.isEmpty, !about.isNow { return falling(about) }
         if q.has(#"\bmelt\w*\b|\bsnow ?man\b.*\b(last|survive|make it)\b|\bsnow (last|stay|stick) around\b"#) { return melting() }
@@ -407,6 +407,7 @@ struct ForecastReplies {
         let isHowLong = q.has(#"\bhow (long|much time)\b.*\b(until|till|before)\b"#)
         let isStart = isHowLong || q.has(#"\b(start\w*|begin\w*|arriv\w*|hit|get here|move in)\b"#)
         if !isStart, q.has(Self.endWords) {
+            if let by = byThen?.falling(it) { return isLasting ? flipped(by) : by }
             if q.has(Self.isOver), q.isYesNo { return over(hits.first ?? ahead.first) }
             // "When will the rain stop?" while it snows is about the snow.
             if q.period == nil, let now = underway, !it.matches(now) { return say(nil, "\(v.fallingNow(now)), not \(it.noun == "snow" ? "snowing" : "raining")", whenItEnds) }
@@ -416,7 +417,7 @@ struct ForecastReplies {
             return dryGap(first)
         }
         if q.has(#"\bhow many (\w+ )?days\b"#) { return whichDays(it, hits) }
-        if q.has(#"\bhow (much|many|deep)\b|\b(inches|amounts?|totals?)\b"#) { return howMuch(it, hits) }
+        if q.has(#"\bhow (much|many|deep)\b|\b(inches|amounts?|totals?)\b"#) || q.limit(Self.sizes, needsWord: false) != nil { return howMuch(it, hits) }
         if q.asksWhichDay { return whichDays(it, hits) }
         if q.asksWhen || isStart {
             guard let first = hits.first else { return nothing(it, ahead.first) }
@@ -426,7 +427,8 @@ struct ForecastReplies {
             let lead = !isHowLong || wait <= 0.5 || first.isWholeDay ? nil : hours <= 1 ? "About an hour" : hours < 48 ? "About \(hours) hours" : "About \(days) days"
             return say(.yes, lead, starts(first), later.map { v.says(whole($0), chance: $0.chance) })
         }
-        if q.has(#"\b(heavy|heavily|hard|pour(ing)?|downpours?|intense|bad)\b"#), let first = hits.first ?? ahead.first {
+        // Nothing falls hard tonight when nothing falls tonight, whatever comes tomorrow.
+        if q.has(#"\b(heavy|heavily|hard|pour(ing)?|downpours?|intense|bad)\b"#), let first = hits.first ?? (q.period == nil ? ahead.first : nil) {
             let all = shown(first, q.period)
             guard let worst = v.heaviest(all) ?? (all.heavyStart == nil ? nil : v.when(all)) else {
                 guard all.isSized else { return say(.unlikely, "The forecast doesn't call it heavy", v.says(all, chance: first.chance)) }
@@ -458,11 +460,18 @@ struct ForecastReplies {
 
     /// "What's the chance of rain at 5?", "how sure are you about the snow?"
     private func howLikely(_ it: Falling, _ hits: [WetSpell], _ ahead: [WetSpell]) -> Reply? {
-        let isSure = q.has(#"\b(how|are you|you) (sure|confident|certain|likely)\b"#)
-        guard isSure || (q.has(#"\b(chances?|probability|odds|percent)\b"#) && !q.has(#"^ (is|are|will|any|do|does|there)\b"#)) else { return nil }
+        let isSure = q.has(#"\b(how|are you|you) (sure|confident|certain|likely)\b"#), limit = q.limit("%|percent")
+        guard isSure || limit != nil || (q.has(#"\b(chances?|probability|odds|percent)\b"#) && !q.has(#"^ (is|are|will|any|do|does|there)\b"#)) else { return nil }
         let p = span
         if !v.hasChances { return say(nil, "This forecast doesn't give chances", (hits.first ?? ahead.first).map { v.says(whole($0), chance: $0.chance) } ?? looks("dry", p)) }
         let other = q.period.flatMap { spells(in: $0).first }
+        // "Is there more than a 50% chance?"
+        if let limit {
+            // The chance is for anything that falls, so it says nothing about snow in July.
+            if hits.isEmpty, it.noun == "snow" || other != nil { return limit.isBelow ? flipped(nothing(it, ahead.first)) : nothing(it, ahead.first) }
+            let chance = topChance(p)
+            return say(limit.holds(Double(chance)) ? .yes : .no, "The chance of \(it.noun) is \(chance)% \(p.phrase)", hits.first.map { v.says(shown($0, q.period), chance: $0.chance) })
+        }
         // "What are the chances it stays dry?" is the rest of the hundred.
         if !isSure, q.has(#"\b(stay\w*|be|is|it is|remain\w*|keeps?) dry\b|\b(no|not|without) (any )?rain\w*\b|\bnot (rain|snow)\b"#) {
             return say(nil, "About \(100 - topChance(p))% that it stays dry \(p.phrase.replacingOccurrences(of: "before ", with: "until "))", hits.first.map { v.says(shown($0, q.period), chance: $0.chance) } ?? nextOne(it, ahead.first))
@@ -528,7 +537,7 @@ struct ForecastReplies {
     }
 
     /// "Is the storm over?", "has it passed?"
-    static let isOver = #"\b(is|are|has|have) (it|the \w+( \w+)?|that) (all |finally |basically |pretty much )?(over|done|gone|finished|passed|cleared|moved (out|on|off)|ended|stopped)\b(?! by\b)"#
+    static let isOver = #"\b(is|are|has|have) (it|the \w+( \w+)?|that) (all |finally |basically |pretty much )?(over|done|gone|finished|passed|cleared|moved (out|on|off)|ended|stopped)\b(?! (?:by|after)\b)"#
 
     /// Not while it's still falling, and not when it hasn't come yet.
     private func over(_ spell: WetSpell?) -> Reply {
@@ -539,8 +548,14 @@ struct ForecastReplies {
     }
 
     private func fallingEnds(_ it: Falling, _ spell: WetSpell?) -> Reply {
-        guard let spell else { return say(.yes, "No \(it.noun) shows up \(horizon), so there's nothing to wait out") }
+        // "Will it last over 3 hours?"
+        let limit = q.limit(#"hours?\b(?! (?:before|after|later))"#, needsWord: !q.has(#"\b(last\w*|go on|keep up)\b"#))
+        guard let spell else { return limit != nil ? nothing(it, nil) : say(.yes, "No \(it.noun) shows up \(horizon), so there's nothing to wait out") }
         let all = whole(spell), isNow = v.isUnderway(all)
+        if let limit, !all.isWholeDay {
+            let hours = max(1, Int((all.end.timeIntervalSince(isNow ? v.now : all.start) / 3600).rounded()))
+            return say(limit.holds(Double(hours)) ? .yes : .no, "About \(hours) \(isNow ? "more " : "")hour\(hours == 1 ? "" : "s"), \(v.when(all))")
+        }
         // "Will the rain be gone by this evening?" when it isn't due until tomorrow.
         if let p = q.period, all.start >= p.end { return say(.yes, looks("dry", p), v.says(all, chance: spell.chance)) }
         if isNow {
@@ -569,18 +584,41 @@ struct ForecastReplies {
         return say(inTime ? .yes : .no, all.isWholeDay ? "\(it.noun) is in the forecast for \(v.day(all.start)), but not hour by hour yet" : "It should end around \(v.at(all.end))", start)
     }
 
+    /// "Will the rain be over after tomorrow?" It is if it ends by then, so that's about the days up to there.
+    private var byThen: ForecastReplies? {
+        guard let p = q.period, p.isAfter else { return nil }
+        let last = String(p.name.dropFirst(6))
+        return ForecastReplies(q.about(AskPeriod(shape: .days, start: v.now, end: p.start, name: last == "today" ? last : "through \(last)")))
+    }
+
+    /// "Will it last after Thursday?" is the other way around.
+    private var isLasting: Bool { q.has(#"\blast(?:s|ing)?\b"#) }
+
     /// What there is to say about the size of a spell without amounts.
     func unsized(_ spell: WetSpell) -> String { v.toldAmount(spell) ?? "This forecast doesn't say how much" }
 
+    static let sizes = #"(?:inch(?:es)?|foot|feet|ft|cm|mm|centimet\w+|millimet\w+)\b"#
+
+    /// "Will we get over 2 inches?" The total is an estimate, so a near miss is a maybe, and so is rain that may not come.
+    private func fallsPast(_ limit: AskQuestion.Limit, _ total: Double, isSnow: Bool, isLikely: Bool) -> Verdict {
+        let mm = limit.unit.hasPrefix("i") ? 25.4 : limit.unit.hasPrefix("f") ? 304.8 : limit.unit.hasPrefix("c") ? 10.0 : 1
+        let size = limit.value * mm / (isSnow ? 10 : 1)
+        // "Over an inch? Yes. About 1 inch" would contradict itself.
+        let isLevel = limit.isStrict && (isSnow ? v.snow(total) == v.snow(size) : v.rain(total) == v.rain(size))
+        if isLevel || abs(total - size) <= size * 0.1 { return .maybe }
+        return (total < size) != limit.isBelow ? .no : limit.isBelow || isLikely ? .yes : .maybe
+    }
+
     private func howMuch(_ it: Falling, _ hits: [WetSpell]) -> Reply {
-        guard let first = hits.first else { return nothing(it, nil) }
-        let isSnow = it.noun == "snow"
+        let isSnow = it.noun == "snow", limit = q.limit(Self.sizes, needsWord: false)
+        // None at all is less than an inch.
+        guard let first = hits.first else { return limit?.isBelow == true ? flipped(nothing(it, nil)) : nothing(it, nil) }
         // A whole day uses the day card's own total.
         let card = q.period.flatMap { p in p.shape == .day ? v.dailies(p.start, p.end).first : nil }
-        let total = isSnow ? card?.snowfallSum ?? hits.map(\.snowCM).reduce(0, +) : card?.precipitationSum ?? hits.map(\.rainMM).reduce(0, +)
+        let snow = card?.snowfallSum ?? hits.map(\.snowCM).reduce(0, +), total = isSnow ? snow : card?.precipitationSum ?? hits.map(\.rainMM).reduce(0, +)
         guard isSnow ? total >= 0.5 : v.isMeasurable(total) else {
             if let some = hits.first(where: { !$0.isSized }) { return say(nil, unsized(some), v.says(whole(first), chance: first.chance), v.heaviest(shown(first, q.period)).map { "It's heaviest \($0)" }) }
-            return say(nil, isSnow ? "A dusting at most" : "Hardly any", v.says(whole(first), chance: first.chance))
+            return say(limit.map { $0.isBelow ? .yes : .no }, isSnow ? "A dusting at most" : "Hardly any", v.says(whole(first), chance: first.chance))
         }
         // "How many inches Thursday?" gets told which; "how much rain?" already knows.
         let amount = (isSnow ? v.snow(total) : v.rain(total)) + (q.has(#"\b(rain\w*|snow\w*|precip\w*)\b"#) ? "" : " of \(it.noun)")
@@ -590,7 +628,7 @@ struct ForecastReplies {
         let when = q.period.map { hits.count == 1 && $0.shape != .day ? v.when(whole(first)) : $0.phrase } ?? (hits.count == 1 ? v.when(first) : horizon)
         let most = v.heaviest(shown(first, q.period)).map { "Most of it falls \($0)" }
         let kinds = hits.count > 1 && q.period?.shape != .day ? "It comes in \(hits.count == 2 ? "two" : "\(hits.count)") rounds, the first \(v.when(whole(first)))" : nil
-        return say(nil, size, "About \(amount) \(when)", kinds ?? most, first.isLikely || card != nil ? nil : "That's if it falls: the chance is \(first.chance)%")
+        return say(limit.map { fallsPast($0, total, isSnow: isSnow, isLikely: first.isLikely || card != nil) }, size, "About \(amount) \(when)", !isSnow && snow >= 0.5 ? "That counts about \(v.snow(snow)) of snow, melted" : nil, kinds ?? most, first.isLikely || card != nil ? nil : "That's if it falls: the chance is \(first.chance)%")
     }
 
     private func whichDays(_ it: Falling, _ hits: [WetSpell]) -> Reply {
@@ -631,8 +669,10 @@ struct ForecastReplies {
         let chance = topChance(p)
         let coming = next.map { v.says($0, chance: $0.chance) }
         if let other, !wantsDry, !it.matches(other) {
-            let all = shown(other, p)
-            return say(.no, "\(v.says(all, chance: other.chance)), not \(it.noun)", v.amount(all).map { "Expect \($0)" })
+            let whole = shown(other, p)
+            // "Will it snow at 5?", in the one icy hour of a snowstorm: that hour is told on its own.
+            let all = it.noun == "snow" && it.matches(whole) ? other : whole
+            return say(.no, v.says(all, chance: other.chance) + (it.matches(all) ? "" : ", not \(it.noun)"), v.amount(all).map { "Expect \($0)" })
         }
         // Asked about snow, a rain chance is no help.
         let relevant = it.noun == "rain" && chance >= HourlyDisplay.popCutoff
@@ -766,10 +806,13 @@ struct ForecastReplies {
 
     private func storm() -> Reply? {
         guard q.has(#"\b(storm\w*|nor'?easter|rough weather|bad weather)\b"#) else { return nil }
+        if q.has(Self.endWords), let by = byThen?.storm() { return isLasting ? flipped(by) : by }
         let p = q.period ?? ahead
         let isSpared = q.has(Self.spared)
         guard let spell = strongest(p) else {
-            return say(isSpared ? .yes : .no, "Nothing stormy shows up \(q.period?.phrase ?? horizon)", spells(in: ahead).first.map { v.says($0) })
+            // "Will the storm be over by Friday?" It is, with nothing stormy on Friday.
+            let isOver = q.has(Self.isOver) || q.has(#"\b(be|have) (all |completely )?(over|done|gone|finished|passed|cleared|moved (out|on|off)|ended|stopped)\b(?! (us|the|our|my)\b)"#)
+            return say(isSpared || isOver ? .yes : .no, "Nothing stormy shows up \(q.period?.phrase ?? horizon)", spells(in: ahead).first.map { v.says($0) })
         }
         let size = strength(spell)
         let worst = v.heaviest(shown(spell, p)).map { "The worst of it is \($0)" }
@@ -796,9 +839,56 @@ struct ForecastReplies {
 
     // MARK: Wind
 
+    /// "Over 20 mph", or "gusts over 20": where it is in km/h, and whether a speed is past it by the rounded number an answer shows.
+    struct WindLimit {
+        var kmh: Double
+        var isBelow: Bool
+        var holds: (Double) -> Bool
+    }
+
+    var windLimit: WindLimit? {
+        let speeds = #"mph|miles (?:per|an) hour|km/?h|kph|kilomet\w+ (?:per|an) hour|m/s|knots?|kts?"#
+        let isBare = #"\b(?:winds?|gusts?)\b(?: \w+){0,4} (?:above|below|at least|past|exceed\w*|top|hit|reach)\b"#
+        guard let limit = q.limit(speeds, needsWord: false) ?? (q.has(isBare) ? q.limit("") : nil) else { return nil }
+        let one = switch limit.unit.prefix(2) {
+        case "mp", "mi": 1.609344
+        case "km", "kp", "ki": 1.0
+        case "m/": 3.6
+        case "kn", "kt": 1.852
+        default: 1 / v.units.speed(1)
+        }
+        return WindLimit(kmh: limit.value * one, isBelow: limit.isBelow) { limit.holds(($0 / one).rounded()) }
+    }
+
+    /// "Will gusts top 40 mph?", "when is the wind under 15?" The number asked about decides, not Skyline's own idea of windy.
+    private func wind(against limit: WindLimit) -> Reply? {
+        let isNow = q.period?.shape == .now, now = v.report.current, isGust = q.has(#"\bgust\w*\b"#)
+        let p = q.period ?? ahead, stretch = q.period?.phrase ?? horizon
+        guard let wind = isNow ? ForecastVoice.Wind(steady: now.windSpeed, gust: max(now.windGust ?? 0, now.windSpeed)) : v.wind(p.start, p.end) else { return nil }
+        func hours(_ from: Date, _ to: Date) -> String { from == to ? "around \(v.at(from))" : "from \(v.range(from, to))" }
+        if q.asksWhen {
+            // The hours the wind itself gets that strong, or the gustiest ones when only gusts do.
+            let isSteady = !isGust && !limit.isBelow && limit.holds(wind.steady)
+            guard let first = v.windySpells(p.start, p.end, over: limit.kmh, isSteady: isSteady).first else { return say(nil, limit.isBelow ? "It stays under that \(stretch)" : "It doesn't, \(stretch)", "Gusts only reach \(v.speed(wind.gust))") }
+            if limit.isBelow { return say(nil, first.from <= v.now.addingTimeInterval(3600) ? "After \(v.at(first.to))" : "It's under that until gusts reach \(v.speed(first.gust)) \(hours(first.from, first.to))") }
+            return say(nil, "\(hours(first.from, first.to)), with gusts up to \(v.speed(first.gust))")
+        }
+        // A wind of 15 mph with gusts to 25 is only over 20 some of the time.
+        let steady = limit.holds(wind.steady), gust = limit.holds(wind.gust), only = gust == limit.isBelow ? "only " : ""
+        // "Over 60 with wind under 10 mph?" is only half answered here.
+        let isAll = q.number(after: #"\b(?:above|below)\b"#) == nil || !q.has(#"\b(degrees|temp\w*)\b"#)
+        let peak = isNow || !only.isEmpty || p.shape == .hour ? nil : v.gusty(p.start, p.end, over: max(limit.kmh, wind.gust * 0.8)).flatMap { $1.timeIntervalSince($0) > 18 * 3600 ? nil : ", strongest \(hours($0, $1))" }
+        if isGust { return say(noGusts != nil || !isAll ? nil : gust ? .yes : .no, noGusts, "Gusts \(only)reach \(v.speed(wind.gust))\(peak ?? " \(stretch)")") }
+        let gusts = wind.gust > wind.steady + 5 ? ", with gusts up to \(v.speed(wind.gust))" : ""
+        return say(steady != gust || !isAll ? nil : gust ? .yes : .no, steady == gust ? nil : limit.isBelow ? "Except in gusts" : "Only in gusts",
+                   "The wind \(isNow ? "is" : "\(only)reaches") \(v.speed(wind.steady))\(peak == nil ? " \(stretch)" : "")\(gusts)\(peak ?? "")")
+    }
+
     private func wind() -> Reply? {
-        guard q.has(#"\b(winds?|windy|windier|gust\w*|breez\w*|blustery|blowing)\b"#), !q.has(#"\bwind ?chill\b"#) else { return nil }
+        let limit = windLimit
+        guard limit != nil || q.has(#"\b(winds?|windy|windier|gust\w*|breez\w*|blustery|blowing)\b"#), !q.has(#"\bwind ?chill\b"#) else { return nil }
         if q.has(#"\b(direction|which way|(coming|come|blowing) from|(north|south|east|west)\w* wind)\b"#) { return windDirection() }
+        if let limit { return wind(against: limit) }
         let now = v.report.current
         if q.period?.shape == .now || (q.period == nil && q.has(#"\b(how windy is it|is it (still )?windy)\b"#)) {
             let gust = now.windGust ?? now.windSpeed

@@ -229,8 +229,8 @@ public struct QuestionSketch: Sendable, Equatable {
 /// Turns a question into what it's about and the hours or days to look at. It does not read the forecast.
 public enum QuestionSketchParser {
     public static func sketch(_ question: String, now: Date, timeZone: TimeZone) -> QuestionSketch {
-        let tokens = tokenSet(question)
-        let focus = chooseFocus(tokens)
+        let words = words(in: question), tokens = Set(words)
+        let focus = chooseFocus(words)
         let tool = toolName(for: focus)
         let cal = ForecastGrounding.calendar(timeZone)
         let explicitDay = weekdayOffset(tokens, now: now, timeZone: timeZone)
@@ -371,9 +371,10 @@ public enum QuestionSketchParser {
         )
     }
 
-    static func chooseFocus(_ tokens: Set<String>) -> QuestionFocus {
+    static func chooseFocus(_ words: [String]) -> QuestionFocus {
+        let tokens = Set(words)
         if isUnanswerable(tokens) { return .unsupported }
-        if isExplanation(tokens) { return .explanation }
+        if isExplanation(words) { return .explanation }
         if isComparison(tokens) { return .comparison }
         if practicalKind(tokens) != nil { return .outdoor }
         let confidence: Set<String> = ["sure", "confidence", "confident", "certain", "certainty", "accurate", "accuracy", "reliable", "trust", "disagree", "disagreement", "agree", "agrees", "agreeing", "agreement"]
@@ -675,14 +676,16 @@ public enum QuestionSketchParser {
         return nil
     }
 
-    private static func isExplanation(_ tokens: Set<String>) -> Bool {
-        if tokens.contains("why") || tokens.contains("explain") { return true }
-        if tokens.contains("mean") || tokens.contains("means") || tokens.contains("meaning") { return true }
-        let asksWhat = tokens.contains("what") || tokens.contains("whats")
-        if asksWhat && tokens.contains("is") && (tokens.contains("a") || tokens.contains("an")) { return true }
-        // "What is wind chill" names the idea. "What's the dew point" asks for the reading.
-        let concept = !Set(["chill", "dewpoint", "dew", "humidity", "uv", "pollen", "aqi"]).isDisjoint(with: tokens)
-        return asksWhat && tokens.contains("is") && !tokens.contains("the") && concept
+    /// Why, or what something is. The order of the words matters: "what is a dew point" has the same small words in it
+    /// as "what is the best day for a picnic", which asks for a day.
+    private static func isExplanation(_ words: [String]) -> Bool {
+        let text = AskQuestion.withoutWhy(words.joined(separator: " "))
+        if AskQuestion.matches(#"\b(?:why|explain|means?|meaning)\b"#, text) { return true }
+        // "A good day" and "a week from now" are looked up in the forecast, not defined.
+        let lookedUp = #"(?:good|better|best|great|nice|nicer|decent|perfect|ideal|safe|safer|normal|typical|average)\b|(?:\w+ )?(?:days?|time|week|weekend|morning|afternoon|evening|night|hour|couple|few)\b"#
+        if AskQuestion.matches("\\bwhat (?:s |(?:exactly |actually )?is )an? (?!\(lookedUp))", text) { return true }
+        // "What is wind chill" names the idea. "What is the dew point" asks for the reading.
+        return AskQuestion.matches(#"\bwhat (?:s |(?:exactly |actually )?is )(?!the )(?:\w+ )?(?:chill|dew(?: ?point)?+|humidity|uv|pollen|aqi)\b"# + AskQuestion.notReading, text)
     }
 
     private static func isComparison(_ tokens: Set<String>) -> Bool {
@@ -861,8 +864,11 @@ public enum QuestionSketchParser {
         return (hour, hour, meridiem)
     }
 
-    static func tokenSet(_ text: String) -> Set<String> {
-        Set(text.lowercased().split { !$0.isLetter }.map { spelling(String($0)) })
+    static func tokenSet(_ text: String) -> Set<String> { Set(words(in: text)) }
+
+    /// The question's words, in order.
+    private static func words(in text: String) -> [String] {
+        text.lowercased().split { !$0.isLetter }.map { spelling(String($0)) }
     }
 
     /// The word the question meant, when it is one of the common misspellings.
