@@ -1,8 +1,8 @@
 import XCTest
 @testable import SkylineCore
 
-/// Regression tests for batch 1 (F1–F8). Fairfield fixtures are the live responses QA captured on
-/// Sun Oct 11, 2026 at 4:57 PM ET (Open-Meteo multi-model + NWS OKX 55,65 forecast).
+/// Regression tests for batch 1 (F1–F8). The Philadelphia fixtures have the shape of live responses from
+/// Sun Oct 11, 2026 at 4:57 PM ET (Open-Meteo multi-model + NWS forecast). The weather in them is illustrative.
 final class Batch1Tests: XCTestCase {
     let ny = TimeZone(identifier: "America/New_York")!
     /// 2026-10-11 09:30 ET: after the NYC fixtures were generated (09:13 ET), before the fixture
@@ -23,27 +23,27 @@ final class Batch1Tests: XCTestCase {
 
     // MARK: F1 previous evening's rain chance
 
-    /// Live Fairfield, Mon Oct 12: NWS "Mostly Sunny" 9 % (96 % the night before). Was 73 % + Light Rain.
-    func testFairfieldMondayRainChanceAndIcon() throws {
-        let om = try OpenMeteoResponse.decode(try Fixture.data("om_fairfield"))
-        let nws = try NWSPeriod.decodeList(try Fixture.data("nws_fairfield_forecast"))
+    /// Mon Oct 12: NWS "Mostly Sunny" 9 % (96 % the night before). Was 73 % + Light Rain.
+    func testMondayRainChanceAndIconIgnoreSundayNight() throws {
+        let om = try OpenMeteoResponse.decode(try Fixture.data("om_philadelphia"))
+        let nws = try NWSPeriod.decodeList(try Fixture.data("nws_philadelphia_forecast"))
         let now = try XCTUnwrap(om.currentConditions()).time
         let hourly = ForecastBlender.blendHourly(openMeteo: om, nwsHourly: [], now: now)
         let daily = ForecastBlender.blendDaily(openMeteo: om, nwsPeriods: nws, timeZone: ny, hourly: hourly)
         let monday = try XCTUnwrap(daily.first { $0.date == day(2026, 10, 12) })
         let pop = try XCTUnwrap(monday.precipitationProbability)
-        print("[batch1] Fairfield Mon Oct 12 pop=\(pop) code=\(monday.weatherCode) \(monday.condition.description)")
+        print("[batch1] Philadelphia Mon Oct 12 pop=\(pop) code=\(monday.weatherCode) \(monday.condition.description)")
         XCTAssertLessThan(pop, 30, "Sunday night's 96 % must not leak into Monday")
         XCTAssertFalse(monday.condition.isPrecipitation, "Mostly Sunny day must not get a rain icon")
         XCTAssertEqual(monday.weatherCode, 1, "follows NWS 'Mostly Sunny'")
 
-        // F6 on the same live data: no drizzle on NWS-sunny Tue/Wed, no snow on the 53/41 °F Saturday.
+        // F6 on the same data: no drizzle on NWS-sunny Tue/Wed, no snow on the 53/41 °F Saturday.
         for d in [day(2026, 10, 13), day(2026, 10, 14)] {
             let f = try XCTUnwrap(daily.first { $0.date == d })
             XCTAssertFalse(f.condition.isPrecipitation, "\(d): \(f.condition.description) at \(f.precipitationProbability ?? -1) %")
         }
         let saturday = try XCTUnwrap(daily.first { $0.date == day(2026, 10, 17) })
-        print("[batch1] Fairfield Sat Oct 17 pop=\(saturday.precipitationProbability ?? -1) \(saturday.condition.description)")
+        print("[batch1] Philadelphia Sat Oct 17 pop=\(saturday.precipitationProbability ?? -1) \(saturday.condition.description)")
         XCTAssertNotEqual(saturday.condition.category, .snow)
         let friday = try XCTUnwrap(daily.first { $0.date == day(2026, 10, 16) })
         XCTAssertEqual(friday.condition.category, .rain, "NWS 'Rain Showers Likely' 62 %")

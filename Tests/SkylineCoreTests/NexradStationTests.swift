@@ -14,7 +14,7 @@ final class NexradStationTests: XCTestCase {
     func testNearestStation() {
         let cases: [(Double, Double, String)] = [
             (40.7128, -74.0060, "DIX"),   // Manhattan: Fort Dix is 92 km, Upton 98 km
-            (41.0534, -73.5387, "OKX"),   // Stamford
+            (40.7900, -73.1300, "OKX"),   // Islip, Long Island
             (41.8781, -87.6298, "LOT"),   // Chicago
             (39.7392, -104.9903, "FTG"),  // Denver
             (47.6062, -122.3321, "ATX"),  // Seattle
@@ -40,7 +40,7 @@ final class NexradStationTests: XCTestCase {
         XCTAssertEqual(RadarSiteChoice(stored: "KOKX"), .site("OKX"))
         XCTAssertEqual(RadarSiteChoice(stored: "ZZZZ"), .auto, "unknown ids fall back to nearest")
         for c in [RadarSiteChoice.auto, .composite, .site("DIX")] { XCTAssertEqual(RadarSiteChoice(stored: c.stored), c) }
-        let ny = Coordinate(latitude: 41.05, longitude: -73.54)
+        let ny = Coordinate(latitude: 40.79, longitude: -73.13)
         XCTAssertEqual(RadarSiteChoice.auto.resolvedStation(for: ny, inCONUS: true)?.id, "OKX")
         XCTAssertNil(RadarSiteChoice.composite.resolvedStation(for: ny, inCONUS: true))
         XCTAssertEqual(RadarSiteChoice.site("DIX").resolvedStation(for: ny, inCONUS: true)?.id, "DIX")

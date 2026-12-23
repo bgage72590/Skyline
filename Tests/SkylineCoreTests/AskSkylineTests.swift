@@ -303,14 +303,14 @@ final class AskSkylineTests: XCTestCase {
         XCTAssertEqual(sketch.dayCount, 7)
         XCTAssertEqual(sketch.dayOffset, 0)
 
-        let snapshot = fairfieldSky()
+        let snapshot = cloudySky()
         let spoken = ForecastAnswers.draft(question: question, snapshot: snapshot).spoken
         XCTAssertTrue(spoken.contains("Thursday"), spoken)
         XCTAssertFalse(spoken.contains("°"), spoken)
     }
 
     func testSkyQuestionsDoNotFallBackToAnUnrelatedFact() {
-        let cloudy = fairfieldSky()
+        let cloudy = cloudySky()
         let tomorrow = QuestionSketchParser.sketch("will it be cloudy tomorrow?", now: now, timeZone: tz)
         XCTAssertEqual(tomorrow.tool, .sky)
         XCTAssertEqual(tomorrow.focus, .sky)
@@ -555,10 +555,10 @@ final class AskSkylineTests: XCTestCase {
 
     // MARK: Fixture
 
-    /// Tuesday 2 PM, cloudy until Thursday morning, the shape of the Fairfield screenshot.
-    private func fairfieldSky() -> ForecastGroundingSnapshot {
+    /// Tuesday 2 PM, cloudy until Thursday morning, the shape of the reported screenshot.
+    private func cloudySky() -> ForecastGroundingSnapshot {
         var snapshot = extendedHours(code: 3)
-        snapshot.report.location.name = "Fairfield"
+        snapshot.report.location.name = "Philadelphia"
         snapshot.report.current.cloudCover = 80
         snapshot.report.hourly = snapshot.report.hourly.map { hour in
             var copy = hour

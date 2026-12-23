@@ -5,14 +5,13 @@ import Foundation
 public enum LocationPersistence {
     public static var bundleID: String { SkylineIdentity.bundleID }
 
-    /// Local cities first (their order), then any city from the last-synced state this process lacks,
-    /// unless this Mac recorded deleting it (a delete just before a quit or crash stays deleted).
+    /// This Mac's cities in their order, plus any city from the last-synced state this process lacks, in the
+    /// place it has there, unless this Mac recorded deleting it (a delete just before a quit or crash stays
+    /// deleted). `deleted` holds only the deletes that still count (`SyncDocument.overrules`).
     public static func launchLocations(local: [WeatherLocation], lastSynced: [WeatherLocation],
                                        deleted: [String: Date] = [:]) -> [WeatherLocation] {
-        var ids = Set(local.map(\.id))
-        var out = local.filter { deleted[$0.id] == nil }
-        for l in lastSynced where !l.isCurrentLocation && deleted[l.id] == nil && ids.insert(l.id).inserted { out.append(l) }
-        return out
+        LocationList.filling(local.filter { deleted[$0.id] == nil },
+                             from: lastSynced.filter { !$0.isCurrentLocation && deleted[$0.id] == nil })
     }
 }
 
@@ -67,7 +66,8 @@ public struct SyncEnvironment: Equatable, Sendable {
 public typealias AdditionLog = DeletionLog
 
 /// The user's deletes, written synchronously (atomic) at delete time so a quit or crash before the next
-/// push can't bring the city back. Entries age out after 180 days, like tombstones.
+/// push can't bring the city back. Entries age out after 180 days, like tombstones, or go as soon as another
+/// Mac has added the city back (`forgetOverruled`).
 public final class DeletionLog: @unchecked Sendable {
     public let url: URL
     public private(set) var entries: [String: Date]
@@ -99,6 +99,12 @@ public final class DeletionLog: @unchecked Sendable {
         guard entries.removeValue(forKey: id) != nil else { return }
         seenVersions[id] = nil
         write()
+    }
+
+    /// Drops the deletes `doc` has overruled. Left in the log, such an entry took the city out of the list
+    /// again at every launch, until the sync a moment later put it back.
+    public func forgetOverruled(by doc: SyncDocument) {
+        for (id, at) in entries where doc.overrules(deleteOf: id, at: at, seenVersion: seenVersions[id]) { forget(id) }
     }
 
     private func write() {
@@ -161,9 +167,14 @@ public enum LaunchSync {
 
     /// Reconcile (missing ≠ deleted, recorded deletes stay deleted), then, once per Mac (flag in
     /// `defaults`), add back the cities a pre-fix build tombstoned without a delete action.
+    ///
+    /// A recorded delete no longer counts once `last` shows the city added back on another Mac: it took the
+    /// city away here at launch, and the sync that followed put it back at the bottom of every Mac's list.
     public static func plan(local: [WeatherLocation], last: SyncDocument, deletions: [String: Date],
-                            legacy: [WeatherLocation], defaults: UserDefaults, now: Date = Date()) -> Plan {
-        var cities = LocationPersistence.launchLocations(local: local, lastSynced: last.locations, deleted: deletions)
+                            deletionVersions: [String: Int] = [:], legacy: [WeatherLocation],
+                            defaults: UserDefaults, now: Date = Date()) -> Plan {
+        let standing = deletions.filter { !last.overrules(deleteOf: $0.key, at: $0.value, seenVersion: deletionVersions[$0.key]) }
+        var cities = LocationPersistence.launchLocations(local: local, lastSynced: last.locations, deleted: standing)
         var recovered: [WeatherLocation] = []
         if !defaults.bool(forKey: recoveryFlagKey) {
             recovered = LocationRecovery.recover(current: cities, legacy: legacy, removed: last.removed,

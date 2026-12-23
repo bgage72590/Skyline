@@ -11,8 +11,8 @@ final class StaleFreshnessTests: XCTestCase {
     var freshThreshold: TimeInterval { DataAge.staleAfter(refreshMinutes: refreshMinutes) }
 
     func report(dataAsOf: Date, forecastAsOf: Date?, mode: ForecastMode?) -> WeatherReport {
-        let loc = WeatherLocation(id: "41.1400,-73.2600", name: "Fairfield", region: "CT", country: "United States",
-                                  coordinate: Coordinate(latitude: 41.14, longitude: -73.26),
+        let loc = WeatherLocation(id: "39.9500,-75.1700", name: "Philadelphia", region: "PA", country: "United States",
+                                  coordinate: Coordinate(latitude: 39.95, longitude: -75.17),
                                   timeZoneIdentifier: "America/New_York")
         let current = CurrentConditions(time: dataAsOf, temperature: 18, apparentTemperature: 18,
                                         humidity: 60, dewPoint: 12, weatherCode: 1, isDay: true,

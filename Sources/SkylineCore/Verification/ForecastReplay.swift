@@ -70,7 +70,6 @@ public enum ForecastReplay {
         }
     }
 
-    public static let fairfieldKey = "here@41.2,-73.2"
     public static let newYorkKey = "40.7128,-74.0060"
 
     public static func run(path: String, options: Options = Options()) throws -> Summary {
@@ -109,7 +108,7 @@ public enum ForecastReplay {
         let grid: [(String, Options)] = tuneGrid(cutoff: cutoff)
         var lines = ["TUNE training window: valid < \(iso(cutoff)). Holdout is not scored here."]
         lines.append("choice rule: among configs that do not lose temperature MAE, Brier, or amount ETS")
-        lines.append("on OVERALL, Fairfield, and New York, the lowest OVERALL temperature MAE, then Brier, then highest ETS.")
+        lines.append("on OVERALL, My Location, and New York, the lowest OVERALL temperature MAE, then Brier, then highest ETS.")
         var ranked: [(name: String, options: Options, loss: Double, ok: Bool)] = []
         for (name, options) in grid {
             let engine = Engine()
@@ -1028,10 +1027,22 @@ private final class Engine {
         return s
     }
 
+    /// The log's own My Location: the `here@…` place with the most scored hours, or nil when it has none.
+    /// Read from the log because the repository is public, and a key written here would say where someone lives.
+    var homeKey: String? {
+        temp.filter { $0.key.series == "new" && $0.key.bucket == "all" && $0.key.city.hasPrefix("here@") }
+            .max { ($0.value.n, $1.key.city) < ($1.value.n, $0.key.city) }?.key.city
+    }
+
+    /// The places a result has to hold up on by itself: everything together, My Location, and New York.
+    var focusCities: [(key: String, name: String)] {
+        [("OVERALL", "OVERALL")] + (homeKey.map { [($0, "HERE")] } ?? []) + [(ForecastReplay.newYorkKey, "NY")]
+    }
+
     func qualifies() -> Bool {
         guard slice("OVERALL").tempN > 0 else { return false }
-        for city in ["OVERALL", ForecastReplay.fairfieldKey, ForecastReplay.newYorkKey] {
-            let s = slice(city)
+        for city in focusCities {
+            let s = slice(city.key)
             guard s.tempN > 0, s.oldT.isFinite, s.newT.isFinite else { continue }
             if s.newT > s.oldT + 1e-12 { return false }
             if s.oldB.isFinite, s.newB.isFinite, s.newB > s.oldB + 0.0005 { return false }
@@ -1049,8 +1060,7 @@ private final class Engine {
     }
 
     func trainLine() -> String {
-        let cities = [("OVERALL", "OVERALL"), (ForecastReplay.fairfieldKey, "FF"), (ForecastReplay.newYorkKey, "NY")]
-        return cities.map { key, name in
+        focusCities.map { key, name in
             let s = slice(key)
             return String(format: "%@ t %.3f b %.4f e %.3f", name, s.newT * 1.8, s.newB, s.newE)
         }.joined(separator: "  ")
@@ -1206,7 +1216,7 @@ private final class Engine {
     func sameRowsTable() -> String {
         var lines = ["SAME ROWS. Each model is scored only on hours where old, new, and that model all have a value."]
         lines.append("A model needs at least 100 hours and at least a fifth of the blend's hours to be called best.")
-        let focus = ["OVERALL", ForecastReplay.fairfieldKey, ForecastReplay.newYorkKey]
+        let focus = focusCities.map { $0.key }
         lines.append("TEMPERATURE °F")
         lines.append("city\tmodel\tn\told MAE\tnew MAE\tmodel MAE")
         for city in focus {

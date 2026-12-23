@@ -2,7 +2,7 @@ import XCTest
 @testable import SkylineCore
 
 /// Dropdown review fixes (Oct 17; PM, UI/UX, code review and QA reports). The fixture is QA's
-/// screenshot-shaped report: Fairfield, 7:58 PM EDT, "Rain" in the header, a wet quarter that ended at
+/// screenshot-shaped report: Philadelphia, 7:58 PM EDT, "Rain" in the header, a wet quarter that ended at
 /// 7:45, dry nowcast after, hourly 8 PM 80 %, 9 PM 36 %, 10 PM 53 %, 11 PM 46 %, then dry.
 final class DropdownFixTests: XCTestCase {
     let tz = TimeZone(identifier: "America/New_York")!
@@ -21,7 +21,7 @@ final class DropdownFixTests: XCTestCase {
     }
 
     func screenshot(code: Int = 63, minutely mm: [Double]? = nil) -> WeatherReport {
-        let loc = WeatherLocation(name: "Fairfield", coordinate: Coordinate(latitude: 41.1468, longitude: -73.2492),
+        let loc = WeatherLocation(name: "Philadelphia", coordinate: Coordinate(latitude: 39.9526, longitude: -75.1652),
                                   timeZoneIdentifier: "America/New_York", isCurrentLocation: true)
         let current = CurrentConditions(time: now.addingTimeInterval(-13 * 60), temperature: fToC(67), apparentTemperature: fToC(68),
                                         humidity: 91, dewPoint: fToC(62), weatherCode: code, isDay: false, precipitation: 0.3,

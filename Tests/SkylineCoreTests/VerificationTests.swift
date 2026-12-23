@@ -221,8 +221,8 @@ final class VerificationTests: XCTestCase {
     }
 
     func testCurrentLocationKeyIsCoarse() {
-        let a = WeatherLocation(id: "current", name: "Here", coordinate: Coordinate(latitude: 41.141, longitude: -73.262), isCurrentLocation: true)
-        let b = WeatherLocation(id: "current", name: "Here", coordinate: Coordinate(latitude: 41.152, longitude: -73.251), isCurrentLocation: true)
+        let a = WeatherLocation(id: "current", name: "Here", coordinate: Coordinate(latitude: 39.951, longitude: -75.163), isCurrentLocation: true)
+        let b = WeatherLocation(id: "current", name: "Here", coordinate: Coordinate(latitude: 39.962, longitude: -75.152), isCurrentLocation: true)
         XCTAssertEqual(VerificationKey.key(for: a), VerificationKey.key(for: b))
         XCTAssertEqual(VerificationKey.key(for: WeatherLocation(id: "nyc", name: "NYC", coordinate: Coordinate(latitude: 40.7, longitude: -74))), "nyc")
     }

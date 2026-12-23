@@ -44,7 +44,7 @@ final class Batch5Tests: XCTestCase {
         let inside: [(String, Double, Double)] = [
             ("New York", 40.71, -74.01), ("Seattle", 47.61, -122.33), ("San Diego", 32.72, -117.16), ("El Paso", 31.76, -106.49),
             ("Detroit", 42.33, -83.05), ("Buffalo", 42.89, -78.85), ("Key West", 24.55, -81.78), ("Brownsville", 25.93, -97.48),
-            ("Duluth", 46.79, -92.10), ("Burlington VT", 44.48, -73.21), ("Caribou ME", 46.86, -68.01), ("Fairfield CT", 41.14, -73.26),
+            ("Duluth", 46.79, -92.10), ("Burlington VT", 44.48, -73.21), ("Caribou ME", 46.86, -68.01), ("Philadelphia", 39.95, -75.17),
             ("Denver", 39.74, -104.99), ("Massena", 44.93, -74.89), ("Bellingham", 48.75, -122.48), ("Nogales", 31.35, -110.94),
         ]
         let outside: [(String, Double, Double)] = [

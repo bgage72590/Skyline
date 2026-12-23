@@ -246,7 +246,7 @@ final class WinterStoreTests: XCTestCase {
                                      forecastGridData: URL(string: "https://api.weather.gov/gridpoints/OKX/1,1"),
                                      isUSA: true, measurementEnabled: true, days: days,
                                      modelKinds: String(repeating: "n", count: 48))
-        await collector.collect(snapshot) { _ in WinterStationRef(id: "KBDR") }
+        await collector.collect(snapshot) { _ in WinterStationRef(id: "KPHL") }
         let writes = await collector.store.testingWriteCount()
         XCTAssertEqual(writes, 3)
         XCTAssertFalse(client.urls.contains { $0.host == "api.weather.gov" })
@@ -432,8 +432,8 @@ final class WinterForecastPathTests: XCTestCase {
     func testProductionDaysObserveYesterdayAndThenWaitAnHour() async throws {
         let clock = TestClock(Date(timeIntervalSince1970: 1_769_450_400))
         let root = try JSONSerialization.jsonObject(with: Fixture.data("winter-iem-daily-samples")) as! [String: Any]
-        let pending = try JSONSerialization.data(withJSONObject: root["bdr_not_yet_20261128"]!)
-        let snow = try JSONSerialization.data(withJSONObject: root["bdr_20260125"]!)
+        let pending = try JSONSerialization.data(withJSONObject: root["phl_not_yet_20261128"]!)
+        let snow = try JSONSerialization.data(withJSONObject: root["phl_20260125"]!)
         let dailyBody = DailyBody(pending)
         let client = RecordingHTTPClient { url in
             let s = url.absoluteString
@@ -455,11 +455,11 @@ final class WinterForecastPathTests: XCTestCase {
                                  forecastGridData: nil, isUSA: true, measurementEnabled: true, days: days,
                                  modelKinds: String(repeating: "n", count: 48))
         }
-        await collector.collect(snapshot(day: 26)) { _ in WinterStationRef(id: "KBDR") }
+        await collector.collect(snapshot(day: 26)) { _ in WinterStationRef(id: "KPHL") }
         XCTAssertFalse(client.urls.contains { $0.host == "mesonet.agron.iastate.edu" })
         XCTAssertFalse(client.urls.contains { $0.host == "aviationweather.gov" })
         clock.now = Date(timeIntervalSince1970: 1_769_536_800)
-        await collector.collect(snapshot(day: 27)) { _ in WinterStationRef(id: "KBDR") }
+        await collector.collect(snapshot(day: 27)) { _ in WinterStationRef(id: "KPHL") }
         let waiting = await collector.store.obsDailyRows()
         XCTAssertEqual(waiting.map(\.day), ["2026-01-26"])
         XCTAssertNil(waiting.first?.snowIn)
@@ -468,12 +468,12 @@ final class WinterForecastPathTests: XCTestCase {
         XCTAssertTrue(client.urls.contains { $0.host == "aviationweather.gov" })
         let after = client.urls.count
         clock.now = Date(timeIntervalSince1970: 1_769_536_800 + 600)
-        await collector.collect(snapshot(day: 27)) { _ in WinterStationRef(id: "KBDR") }
+        await collector.collect(snapshot(day: 27)) { _ in WinterStationRef(id: "KPHL") }
         let extra = client.urls.dropFirst(after)
         XCTAssertFalse(extra.contains { $0.host == "mesonet.agron.iastate.edu" || $0.host == "aviationweather.gov" })
         dailyBody.data = snow
         clock.now = Date(timeIntervalSince1970: 1_769_536_800 + 3600)
-        await collector.collect(snapshot(day: 27)) { _ in WinterStationRef(id: "KBDR") }
+        await collector.collect(snapshot(day: 27)) { _ in WinterStationRef(id: "KPHL") }
         let settled = await collector.store.obsDailyRows()
         XCTAssertEqual(settled.first?.snowIn, 15.1)
         XCTAssertEqual(settled.first?.final, true)
@@ -548,7 +548,7 @@ final class WinterForecastPathTests: XCTestCase {
                                  forecastGridData: nil, isUSA: true, measurementEnabled: true, days: [day],
                                  modelKinds: String(repeating: "n", count: 48))
         }
-        await collector.collect(snapshot()) { _ in WinterStationRef(id: "KBDR") }
+        await collector.collect(snapshot()) { _ in WinterStationRef(id: "KPHL") }
         let obs = await collector.store.obsDailyRows()
         for day in ["2026-01-19", "2026-01-20"] {
             let row = try XCTUnwrap(obs.first { $0.day == day })
@@ -561,7 +561,7 @@ final class WinterForecastPathTests: XCTestCase {
         XCTAssertEqual(firstDaily, 4)
         for _ in 0..<48 {
             clock.now = clock.now.addingTimeInterval(3600)
-            await collector.collect(snapshot()) { _ in WinterStationRef(id: "KBDR") }
+            await collector.collect(snapshot()) { _ in WinterStationRef(id: "KPHL") }
         }
         let daily = client.urls.filter { $0.absoluteString.contains("daily.json") }
         XCTAssertLessThanOrEqual(daily.count, 12)
@@ -608,18 +608,18 @@ final class WinterForecastPathTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
         let root = try JSONSerialization.jsonObject(with: Fixture.data("winter-iem-daily-samples")) as! [String: Any]
         let empty = try JSONSerialization.data(withJSONObject: root["fai_wrong_id_empty"]!)
-        let snow = try JSONSerialization.data(withJSONObject: root["bdr_20260125"]!)
+        let snow = try JSONSerialization.data(withJSONObject: root["phl_20260125"]!)
         let client = RecordingHTTPClient { url in
             let s = url.absoluteString
             if s.contains("stations") { return Data(#"{"data":[{"network":"NY_ASOS"}]}"#.utf8) }
-            if s.contains("station=BDR") { return empty }
-            if s.contains("station=KBDR") { return snow }
+            if s.contains("station=PHL") { return empty }
+            if s.contains("station=KPHL") { return snow }
             return Data("[]".utf8)
         }
         let clock = Date(timeIntervalSince1970: 1_769_500_000)
         let verifier = ForecastVerifier(directory: dir, client: client, now: { clock })
         let key = "40.7100,-74.0100"
-        await verifier.testingPrepareWinterStation(key: key, stationID: "KBDR", unitedStates: true)
+        await verifier.testingPrepareWinterStation(key: key, stationID: "KPHL", unitedStates: true)
         let day = WinterDayCandidate(day: "2026-01-25", lead: 2, old7: 1, nbm: nil, kuchera: nil, kucheraSfc: nil,
                                     mix: nil, shown: 1, validHours: nil, applied: false)
         let snapshot = WinterSnapshot(key: key, timeZoneIdentifier: "America/New_York", issuedAt: clock,
@@ -627,8 +627,8 @@ final class WinterForecastPathTests: XCTestCase {
                                      forecastGridData: nil, isUSA: true, measurementEnabled: true, days: [day],
                                      modelKinds: String(repeating: "n", count: 48))
         await verifier.winter.collect(snapshot) { await verifier.winterStationIfLoaded(for: $0) }
-        XCTAssertTrue(client.urls.contains { $0.absoluteString.contains("station=BDR") })
-        XCTAssertTrue(client.urls.contains { $0.absoluteString.contains("station=KBDR") })
+        XCTAssertTrue(client.urls.contains { $0.absoluteString.contains("station=PHL") })
+        XCTAssertTrue(client.urls.contains { $0.absoluteString.contains("station=KPHL") })
         XCTAssertFalse(client.urls.contains { $0.absoluteString.contains("/points") })
         let obs = await verifier.winter.store.obsDailyRows()
         XCTAssertEqual(obs.first?.snowIn, 15.1)

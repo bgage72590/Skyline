@@ -101,16 +101,23 @@ struct SidebarView: View {
 
     private func row(_ location: WeatherLocation, index: Int) -> some View {
         let selected = store.selectedLocation?.id == location.id
+        let report = store.reports[location.id]
+        let units = store.units
+        let staleAfter = store.displayStaleAge(for: location.id)
+        let inMenuBar = store.menuBarLocation?.id == location.id
+        let status: String? = report != nil ? nil
+            : (store.errors[location.id] != nil ? "Couldn’t update · retrying"
+               : (store.isLoading(location) ? "Updating…" : nil))
         return Button {
             if store.selectedID != location.id { store.selectedID = location.id }
             focused = true
         } label: {
-            SidebarRow(location: location, report: store.reports[location.id],
-                       units: store.units, isSelected: selected,
-                       inMenuBar: store.menuBarLocation?.id == location.id,
-                       status: store.reports[location.id] != nil ? nil
-                           : (store.errors[location.id] != nil ? "Couldn’t update · retrying"
-                              : (store.isLoading(location) ? "Updating…" : nil)))
+            // Ticks with the clock instead of waiting for the next data refresh (L14): the city's time, and
+            // whether its data has grown old.
+            TimelineView(.everyMinute) { context in
+                SidebarRow(location: location, report: report, units: units, isSelected: selected, now: context.date,
+                           staleAfter: staleAfter, inMenuBar: inMenuBar, status: status)
+            }
         }
         .buttonStyle(.plain)
         .help(index < 9 ? "⌘\(index + 1)" : "")
@@ -234,6 +241,9 @@ struct SidebarRow: View {
     let report: WeatherReport?
     let units: DisplayUnits
     let isSelected: Bool
+    let now: Date
+    /// Data older than this is dimmed and says how old it is (`WeatherStore.displayStaleAge`).
+    let staleAfter: TimeInterval
     var inMenuBar = false
     /// Shown instead of the condition while there's no data yet ("Updating…", "Couldn’t update").
     var status: String? = nil
@@ -242,6 +252,8 @@ struct SidebarRow: View {
     static let radius: CGFloat = 14
 
     var body: some View {
+        // Same rule and same look as the city rows in the menu-bar dropdown.
+        let age = report.flatMap { MenuSummary.rowAge($0, now: now, staleAfter: staleAfter) }
         HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
@@ -260,23 +272,29 @@ struct SidebarRow: View {
                 if location.isCurrentLocation {
                     Text(location.name).font(.caption).foregroundStyle(Glass.secondaryText).lineLimit(1)
                 } else {
-                    // Ticks with the clock instead of waiting for the next data refresh (L14).
-                    TimelineView(.everyMinute) { context in
-                        Text(Fmt.time(context.date, location.timeZone))
-                            .font(.caption).foregroundStyle(Glass.secondaryText).lineLimit(1)
-                    }
+                    Text(Fmt.time(now, location.timeZone))
+                        .font(.caption).foregroundStyle(Glass.secondaryText).lineLimit(1)
                 }
                 Spacer(minLength: 2)
-                if let alert = report?.activeAlerts().first {
-                    Label(alert.event, systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(AlertsCard.color(alert.severity))
-                        .lineLimit(1)
-                } else {
-                    Text(report?.current.condition.description ?? status ?? " ")
-                        .font(.caption)
-                        .foregroundStyle(Glass.secondaryText)
-                        .lineLimit(1)
+                HStack(spacing: 5) {
+                    if let age {
+                        Label(age, systemImage: "clock").labelStyle(.titleAndIcon)
+                            .font(.caption2.weight(.medium)).foregroundStyle(.orange)
+                            .fixedSize() // a long condition or alert name is cut short, not this
+                            .help("Data from \(report.map { Fmt.dataTime($0.freshnessDate) } ?? "")")
+                            .accessibilityLabel("Updated \(age) ago")
+                    }
+                    if let alert = report?.activeAlerts().first {
+                        Label(alert.event, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(AlertsCard.color(alert.severity))
+                            .lineLimit(1)
+                    } else {
+                        Text(report?.current.condition.description ?? status ?? " ")
+                            .font(.caption)
+                            .foregroundStyle(Glass.secondaryText)
+                            .lineLimit(1)
+                    }
                 }
             }
             Spacer(minLength: 2)
@@ -290,6 +308,7 @@ struct SidebarRow: View {
                         .monospacedDigit()
                         .lineLimit(1).minimumScaleFactor(0.7)
                 }
+                .opacity(age == nil ? 1 : 0.6)
                 Spacer(minLength: 0)
                 if let today = report?.today {
                     Text("H:\(units.temperatureString(today.high, withUnit: true))  L:\(units.temperatureString(today.low, withUnit: true))")

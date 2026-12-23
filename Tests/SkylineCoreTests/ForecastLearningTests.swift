@@ -55,7 +55,9 @@ final class ForecastLearningTests: XCTestCase {
         let zone = TimeZone(secondsFromGMT: 0)!
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = zone
-        let evening = calendar.date(from: DateComponents(year: 2026, month: 1, day: 6, hour: 18))!
+        // 9 PM is the middle of the evening block, where its offset holds in full. `TimeOfDayOffsetTests` covers
+        // the hours between two middles.
+        let evening = calendar.date(from: DateComponents(year: 2026, month: 1, day: 6, hour: 21))!
         let offsets: [CorrectionTarget: Double] = [.h0to6: 0.4]
         let plain = BiasCorrection.displayedHourlyOffset(leadHours: 2, valid: evening, timeZone: zone, offsets: offsets)
         XCTAssertEqual(plain, BiasCorrection.hourlyOffset(leadHours: 2, offsets: offsets), accuracy: 1e-12)
@@ -88,7 +90,7 @@ final class ForecastLearningTests: XCTestCase {
                     }
                     let forecast = Dictionary(uniqueKeysWithValues: values.map { ($0.key.rawValue, $0.value) })
                     out.append(VerifiedRecord(
-                        ForecastRecord(loc: "41.2000,-73.2000", issued: valid.addingTimeInterval(-3 * 3600),
+                        ForecastRecord(loc: "40.0000,-75.2000", issued: valid.addingTimeInterval(-3 * 3600),
                                        valid: valid, f: forecast),
                         ObservedHour(t: 10, wet: wet)))
                 }
@@ -115,7 +117,7 @@ final class ForecastLearningTests: XCTestCase {
     }
 
     func testLearnedFilesDecodeWithoutTheNewFields() throws {
-        let row = TrainingRow(loc: "41.2,-73.2", localDay: Date(timeIntervalSince1970: 1_700_000_000),
+        let row = TrainingRow(loc: "40.0,-75.2", localDay: Date(timeIntervalSince1970: 1_700_000_000),
                               target: .h0to6, sumE: 1, n: 4, distinct: 4)
         XCTAssertFalse(row.key.contains("|b"))
         let blocked = TrainingRow(loc: row.loc, localDay: row.localDay, target: row.target,
@@ -124,36 +126,36 @@ final class ForecastLearningTests: XCTestCase {
         let encoded = try JSONEncoder().encode(row)
         let decoded = try JSONDecoder().decode(TrainingRow.self, from: encoded)
         XCTAssertNil(decoded.hourBlock)
-        let legacy = #"{"loc":"41.2,-73.2","localDay":1700000000,"target":"0-6h","sumE":1,"n":4,"distinct":4}"#
+        let legacy = #"{"loc":"40.0,-75.2","localDay":1700000000,"target":"0-6h","sumE":1,"n":4,"distinct":4}"#
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
         let oldRow = try decoder.decode(TrainingRow.self, from: Data(legacy.utf8))
         XCTAssertNil(oldRow.hourBlock)
         XCTAssertEqual(oldRow.n, 4)
 
-        let entry = CorrectionEntry(loc: "41.2,-73.2", target: .h0to6, appliedC: 0.2, targetC: 0.4, n: 3)
+        let entry = CorrectionEntry(loc: "40.0,-75.2", target: .h0to6, appliedC: 0.2, targetC: 0.4, n: 3)
         let entryData = try JSONEncoder().encode(entry)
         let entryObject = try XCTUnwrap(JSONSerialization.jsonObject(with: entryData) as? [String: Any])
         XCTAssertNil(entryObject["todAppliedC"], "a nil time-of-day map is omitted, so old writers stay stable")
-        let oldEntry = #"{"loc":"41.2,-73.2","target":"0-6h","appliedC":0.2,"targetC":0.4,"autoOff":false,"n":3}"#
+        let oldEntry = #"{"loc":"40.0,-75.2","target":"0-6h","appliedC":0.2,"targetC":0.4,"autoOff":false,"n":3}"#
         let decodedEntry = try JSONDecoder().decode(CorrectionEntry.self, from: Data(oldEntry.utf8))
         XCTAssertNil(decodedEntry.todAppliedC)
         XCTAssertEqual(decodedEntry.appliedC, 0.2, accuracy: 1e-12)
 
         let store = AppliedTemperatureWeightStore(locations: [
-            "41.2,-73.2": .init(localDay: "2026-01-06", multipliers: [.h0to6: [.ecmwf: 1.2]]),
+            "40.0,-75.2": .init(localDay: "2026-01-06", multipliers: [.h0to6: [.ecmwf: 1.2]]),
         ])
         let storeData = try JSONEncoder().encode(store)
         let storeObject = try XCTUnwrap(JSONSerialization.jsonObject(with: storeData) as? [String: Any])
         let locations = try XCTUnwrap(storeObject["locations"] as? [String: [String: Any]])
-        XCTAssertNil(locations["41.2,-73.2"]?["rainMultipliers"])
+        XCTAssertNil(locations["40.0,-75.2"]?["rainMultipliers"])
         let roundTrip = try JSONDecoder().decode(AppliedTemperatureWeightStore.self, from: storeData)
-        XCTAssertNil(roundTrip.locations["41.2,-73.2"]?.rainMultipliers)
-        XCTAssertEqual(roundTrip.locations["41.2,-73.2"]?.multipliers[.h0to6]?[.ecmwf] ?? 0, 1.2, accuracy: 1e-12)
+        XCTAssertNil(roundTrip.locations["40.0,-75.2"]?.rainMultipliers)
+        XCTAssertEqual(roundTrip.locations["40.0,-75.2"]?.multipliers[.h0to6]?[.ecmwf] ?? 0, 1.2, accuracy: 1e-12)
     }
 
     func testHistoricalRRFSHostIsSeparateAndMergeStaysShortLead() throws {
-        let coordinate = Coordinate(latitude: 41.2, longitude: -73.2)
+        let coordinate = Coordinate(latitude: 40.0, longitude: -75.2)
         let start = Date(timeIntervalSince1970: 1_700_000_000)
         let url = try XCTUnwrap(RRFSBackfill.historicalURL(coordinate: coordinate, start: start,
                                                           end: start.addingTimeInterval(86400)))
@@ -174,7 +176,7 @@ final class ForecastLearningTests: XCTestCase {
         func record(lead: TimeInterval, rrfs: Double?) -> VerifiedRecord {
             var forecast: [String: SourceValues] = ["gfs_seamless": SourceValues(t: 1)]
             if let rrfs { forecast["ncep_rrfs_conus"] = SourceValues(t: rrfs) }
-            return VerifiedRecord(ForecastRecord(loc: "41.2,-73.2", issued: valid.addingTimeInterval(-lead),
+            return VerifiedRecord(ForecastRecord(loc: "40.0,-75.2", issued: valid.addingTimeInterval(-lead),
                                                  valid: valid, f: forecast), ObservedHour(t: 2))
         }
         let merged = RRFSBackfill.merge(
@@ -188,7 +190,7 @@ final class ForecastLearningTests: XCTestCase {
     func testReplayDoesNotLearnFromTheForecastItIsScoring() {
         let valid = Date(timeIntervalSince1970: 1_700_000_000)
         let record = VerifiedRecord(
-            ForecastRecord(loc: "41.2000,-73.2000", issued: valid.addingTimeInterval(-2 * 3600), valid: valid, f: [
+            ForecastRecord(loc: "40.0000,-75.2000", issued: valid.addingTimeInterval(-2 * 3600), valid: valid, f: [
                 "nws": SourceValues(t: 10, pop: 80),
                 "ecmwf_ifs025": SourceValues(t: 10, pop: 80, p: 0),
                 "gfs_seamless": SourceValues(t: 10, pop: 80, p: 0),

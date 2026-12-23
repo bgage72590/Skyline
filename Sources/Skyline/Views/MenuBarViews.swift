@@ -79,7 +79,7 @@ struct MenuBarContentView: View {
                     Button {
                         store.selectedID = report.location.id
                         store.activeModule = nil
-                        store.radarExpanded = false
+                        store.closeRadarMap()
                         store.pendingAlertID = alert.id
                         AppExit.showMainWindow(); GlobalHotkey.closePanel()
                         NSApp.activate()
