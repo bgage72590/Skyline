@@ -45,6 +45,45 @@ enum OnDeviceModelProbe {
     }
 }
 
+/// Holds a prewarmed single-turn session ready for the next question that needs the on-device model.
+@available(macOS 26.0, *)
+private actor OnDeviceSessionCache {
+    static let shared = OnDeviceSessionCache()
+
+    private var readingSession: LanguageModelSession?
+    private var riskSession: LanguageModelSession?
+
+    func prewarm() {
+        guard OnDeviceModelProbe.read() == .available else { return }
+        if readingSession == nil {
+            let session = LanguageModelSession(instructions: Instructions { "\(AskReading.instructions)" })
+            session.prewarm()
+            readingSession = session
+        }
+        if riskSession == nil {
+            let session = LanguageModelSession(instructions: Instructions { "\(AskRisk.instructions)" })
+            session.prewarm()
+            riskSession = session
+        }
+    }
+
+    func takeReadingSession() -> LanguageModelSession {
+        if let session = readingSession {
+            readingSession = nil
+            return session
+        }
+        return LanguageModelSession(instructions: Instructions { "\(AskReading.instructions)" })
+    }
+
+    func takeRiskSession() -> LanguageModelSession {
+        if let session = riskSession {
+            riskSession = nil
+            return session
+        }
+        return LanguageModelSession(instructions: Instructions { "\(AskRisk.instructions)" })
+    }
+}
+
 @available(macOS 26.0, *)
 struct OnDeviceForecastAssistant: ForecastAssistantProvider {
     var kind: ForecastAssistantKind { .onDevice }
@@ -53,9 +92,13 @@ struct OnDeviceForecastAssistant: ForecastAssistantProvider {
         ForecastAssistantGate.availability(OnDeviceModelProbe.read())
     }
 
+    func prewarm() async {
+        await OnDeviceSessionCache.shared.prewarm()
+    }
+
     /// The model picks from fixed choices, so there is no sentence of its own to check. Skyline writes the answer.
     func read(_ question: String) async throws -> AskReading {
-        let session = LanguageModelSession(instructions: Instructions { "\(AskReading.instructions)" })
+        let session = await OnDeviceSessionCache.shared.takeReadingSession()
         let needs = try await session.respond(to: Prompt { "\(question)" }, generating: Needs.self,
                                               options: GenerationOptions(sampling: .greedy)).content
         return AskReading(subject: .init(rawValue: needs.subject) ?? .other, isOutdoors: needs.isOutdoors, needsCalm: needs.needsCalm,
@@ -63,7 +106,7 @@ struct OnDeviceForecastAssistant: ForecastAssistantProvider {
     }
 
     func risk(_ question: String) async throws -> AskRisk {
-        let session = LanguageModelSession(instructions: Instructions { "\(AskRisk.instructions)" })
+        let session = await OnDeviceSessionCache.shared.takeRiskSession()
         return .init(rawValue: try await session.respond(to: Prompt { "\(question)" }, generating: Look.self,
                                                          options: GenerationOptions(sampling: .greedy)).content.kind) ?? .danger
     }

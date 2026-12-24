@@ -1,9 +1,10 @@
 import Foundation
 
-// Ask Skyline's seam. Skyline answers from its own forecast. A question its rules don't know goes to a provider,
-// which reads what the person has in mind (`AskReading`) and never writes the answer. A cloud provider is not
-// implemented. `ForecastAssistantRouter` already knows the preference order so one can be registered later without
-// a new call path.
+// Ask Skyline's seam. Skyline answers from its own forecast, on every Mac, and its rules settle most questions on their
+// own. A question they don't know goes to a provider when there is one, which reads what the person has in mind
+// (`AskReading`) and never writes the answer. Without a provider the person still gets the forecast for that time.
+// A cloud provider is not implemented. `ForecastAssistantRouter` already knows the preference order so one can be
+// registered later without a new call path.
 
 public enum ForecastAssistantKind: String, Sendable, Equatable {
     case onDevice
@@ -62,21 +63,44 @@ public enum OnDeviceModelState: Sendable, Equatable {
 }
 
 public enum ForecastAssistantCopy {
+    /// Why there is no model to ask. Ask Skyline answers without one, so none of these says it can't.
     public static func explanation(_ reason: ForecastAssistantUnavailableReason) -> String {
         switch reason {
         case .unsupportedOS:
-            "Ask Skyline needs a newer version of macOS."
+            "The on-device model needs a newer version of macOS."
         case .deviceNotEligible:
-            "Ask Skyline isn't supported on this Mac."
+            "This Mac can't run the on-device model."
         case .appleIntelligenceNotEnabled:
-            "Ask Skyline uses the on-device model, and Apple Intelligence is turned off."
+            "Apple Intelligence is turned off."
         case .modelNotReady:
-            "Ask Skyline's on-device model isn't ready yet. Try again in a little while."
+            "The on-device model isn't ready yet."
         case .notConfigured:
-            "Ask Skyline doesn't have a cloud model set up."
+            "No cloud model is set up."
         case .unknown:
-            "Ask Skyline isn't available on this Mac right now."
+            "The on-device model isn't available right now."
         }
+    }
+
+    /// Said under an answer that is only the forecast for the time asked about.
+    static let forecastAlone = "Skyline couldn't tell what this question needs from the weather, so this is the forecast on its own."
+
+    /// The line under an answer when Skyline's rules didn't know the question and no model read it: what the answer
+    /// is, and what would help when something would. `reason` is why there was no model to ask, or nil when the one
+    /// asked didn't answer. `isForecast` is false when the answer already says it can't tell. Nil with nothing to add.
+    static func unread(_ reason: ForecastAssistantUnavailableReason?, isForecast: Bool) -> String? {
+        let help: String? = switch reason {
+        case nil:
+            "The on-device model didn't answer in time. Asking again may work."
+        case .appleIntelligenceNotEnabled?:
+            "\(explanation(.appleIntelligenceNotEnabled)) With it on, Skyline can read more into a question like this, still on this Mac."
+        case .modelNotReady?:
+            "\(explanation(.modelNotReady)) Try again in a little while."
+        // Nothing the person can change, so nothing to tell them to do.
+        case .unsupportedOS?, .deviceNotEligible?, .notConfigured?, .unknown?:
+            nil
+        }
+        let lines = [isForecast ? forecastAlone : nil, help].compactMap { $0 }
+        return lines.isEmpty ? nil : lines.joined(separator: " ")
     }
 
     /// Something that could hurt someone, and that no rule here knows about.
@@ -88,13 +112,9 @@ public enum ForecastAssistantCopy {
     }
 }
 
+/// Ask Skyline is never hidden: its own rules answer most questions on any Mac. All that depends on the Mac is whether
+/// there is a model to read the questions the rules don't know.
 public enum ForecastAssistantGate {
-    public enum Presentation: Sendable, Equatable {
-        case hidden
-        case explain(String)
-        case ready
-    }
-
     public static func availability(_ state: OnDeviceModelState) -> ForecastAssistantAvailability {
         switch state {
         case .available: .available
@@ -103,21 +123,6 @@ public enum ForecastAssistantGate {
         case .modelNotReady: .unavailable(.modelNotReady)
         case .unsupportedOS: .unavailable(.unsupportedOS)
         case .unknown: .unavailable(.unknown)
-        }
-    }
-
-    /// Permanent gaps hide the feature. Anything the user might fix, or a temporary model state, is a sentence.
-    public static func presentation(_ selection: ForecastAssistantSelection) -> Presentation {
-        switch selection {
-        case .provider:
-            return .ready
-        case .unavailable(let reason):
-            switch reason {
-            case .unsupportedOS, .deviceNotEligible:
-                return .hidden
-            case .appleIntelligenceNotEnabled, .modelNotReady, .notConfigured, .unknown:
-                return .explain(ForecastAssistantCopy.explanation(reason))
-            }
         }
     }
 }
@@ -894,16 +899,21 @@ public struct ForecastAssistantTurn: Sendable, Equatable {
     public var text: String
     /// False when the forecast itself is missing.
     public var grounded: Bool
+    /// A line to show under the answer when it is only the forecast, because Skyline's rules didn't know the question
+    /// and no model read it. Nil for an answer that settles what was asked.
+    public var note: String?
 
-    public init(text: String, grounded: Bool) {
+    public init(text: String, grounded: Bool, note: String? = nil) {
         self.text = text
         self.grounded = grounded
+        self.note = note
     }
 }
 
 public enum ForecastAssistantOutcome: Sendable, Equatable {
-    case answered(ForecastAssistantTurn, provider: ForecastAssistantKind)
-    case unavailable(ForecastAssistantUnavailableReason)
+    /// `provider` is the model that helped with this answer, by reading the question or by taking the second look.
+    /// It is nil when Skyline's own rules answered alone, which is every answer on a Mac with no model to ask.
+    case answered(ForecastAssistantTurn, provider: ForecastAssistantKind?)
     case empty
 }
 
@@ -914,44 +924,75 @@ public protocol ForecastAssistantProvider: Sendable {
     func read(_ question: String) async throws -> AskReading
     /// Whether going ahead could hurt someone, for a reason the weather doesn't decide. See `AskRisk`.
     func risk(_ question: String) async throws -> AskRisk
+    /// Gets the model ready before a question is asked, so the first one is read within the session's patience.
+    /// Nothing depends on it having finished.
+    func prewarm() async
 }
 
 public extension ForecastAssistantProvider {
     func risk(_ question: String) async throws -> AskRisk { .ordinary }
+    func prewarm() async {}
 }
 
 public enum ForecastAssistantSession {
     /// `earlier` is what this person already asked about this place, oldest first, so "what about Thursday?" has something to follow.
     /// `patience` is how long to wait for the model. It usually needs a second or two, and longer the first time.
+    ///
+    /// Skyline's own answer comes first, and for most questions that is the whole of it, so it's the same on a Mac with
+    /// no model to ask. The model only helps with a question the rules don't know, and with the second look.
     public static func ask(question: String, earlier: [String] = [], snapshot: ForecastGroundingSnapshot,
                            providers: [any ForecastAssistantProvider],
                            preference: ForecastAssistantPreference,
                            patience: Duration = .seconds(8)) async -> ForecastAssistantOutcome {
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .empty }
-        let candidates = providers.map {
-            ForecastAssistantCandidate(kind: $0.kind, availability: $0.availability())
-        }
-        let selection = ForecastAssistantRouter.select(preference: preference, candidates: candidates)
-        guard case .provider(let kind) = selection,
-              let provider = providers.first(where: { $0.kind == kind && $0.availability().isAvailable }) else {
-            if case .unavailable(let reason) = selection { return .unavailable(reason) }
-            return .unavailable(.unknown)
-        }
         let last = earlier.suffix(6).reduce(nil) { AskQuestion($1, snapshot).following($0) }
         let asked = AskQuestion(trimmed, snapshot).following(last)
         let (draft, isSettled) = ForecastAnswers.answer(asked, snapshot)
+        let replies = ForecastReplies(asked)
         var turn = ForecastAssistantTurn(text: draft.spoken, grounded: draft.canAnswer)
-        // Most questions are settled by the forecast itself. The model helps with the plans no rule knows about.
-        if !isSettled, let reading = await model(within: patience, { try await provider.read(AskReading.prompt(trimmed)) }) {
-            turn = ForecastAssistantTurn(text: ForecastReplies(asked).answer(reading).text, grounded: true)
+        // Most questions end here, settled by the forecast itself, without asking whether this Mac has a model.
+        guard !isSettled || replies.needsSecondLook(turn.text) else { return .answered(turn, provider: nil) }
+        let (provider, missing) = choose(preference, among: providers)
+        var helped = false
+        if !isSettled {
+            // The model helps with the plans no rule knows about.
+            if let provider, let reading = await model(within: patience, { try await provider.read(AskReading.prompt(trimmed)) }) {
+                turn = ForecastAssistantTurn(text: replies.answer(reading).text, grounded: true)
+                helped = true
+            } else {
+                // Nobody read it. The person still gets the forecast for that time, and a line saying that's what it is.
+                turn.note = ForecastAssistantCopy.unread(missing, isForecast: draft.spoken != ForecastAssistantCopy.uncovered())
+            }
         }
-        // A go-ahead for something no rule recognized gets a second look. Without one, it isn't given.
-        if ForecastReplies(asked).needsSecondLook(turn.text) {
-            let risk = await model(within: patience) { try await provider.risk(AskRisk.prompt(trimmed, after: earlier.last)) }
-            if risk != .ordinary { turn.text = ForecastReplies(asked).withoutGoAhead(turn.text, risk) }
+        // A go-ahead for something no rule recognized gets a second look. Without one, it isn't given, and on a Mac
+        // with no model there is nobody to take it.
+        if replies.needsSecondLook(turn.text) {
+            var risk: AskRisk?
+            if let provider { risk = await model(within: patience) { try await provider.risk(AskRisk.prompt(trimmed, after: earlier.last)) } }
+            helped = helped || risk != nil
+            if risk != .ordinary { turn.text = replies.withoutGoAhead(turn.text, risk) }
         }
-        return .answered(turn, provider: kind)
+        return .answered(turn, provider: helped ? provider?.kind : nil)
+    }
+
+    /// Gets the model ready while the person is still typing. The first question it reads would otherwise spend most of
+    /// its patience on loading. Does nothing when there is no model to ask.
+    public static func prewarm(providers: [any ForecastAssistantProvider], preference: ForecastAssistantPreference) async {
+        await choose(preference, among: providers).provider?.prewarm()
+    }
+
+    /// The model to ask, or why there isn't one. Each provider says whether it can run once, so the one picked is the one used.
+    private static func choose(_ preference: ForecastAssistantPreference, among providers: [any ForecastAssistantProvider])
+        -> (provider: (any ForecastAssistantProvider)?, missing: ForecastAssistantUnavailableReason?) {
+        let candidates = providers.map { ForecastAssistantCandidate(kind: $0.kind, availability: $0.availability()) }
+        switch ForecastAssistantRouter.select(preference: preference, candidates: candidates) {
+        case .provider(let kind):
+            guard let index = candidates.firstIndex(where: { $0.kind == kind && $0.availability.isAvailable }) else { return (nil, .unknown) }
+            return (providers[index], nil)
+        case .unavailable(let reason):
+            return (nil, reason)
+        }
     }
 
     /// What the model says, or nil when it fails or takes too long. A stuck model is left behind, because waiting for it
@@ -969,13 +1010,4 @@ public enum ForecastAssistantSession {
         }
         return await results.first { _ in true } ?? nil
     }
-}
-
-public enum AskSkylinePresets {
-    public static let questions: [String] = [
-        "Will it rain during my walk at 3?",
-        "Do I need a jacket tonight?",
-        "Best day for yard work this week?",
-        "How sure are you about Saturday?"
-    ]
 }
