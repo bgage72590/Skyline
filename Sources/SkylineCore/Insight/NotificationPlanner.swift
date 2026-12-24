@@ -6,6 +6,8 @@ public struct NotificationPrefs: Codable, Equatable, Sendable {
     public var alerts = false
     public var minimumSeverity: AlertSeverity = .severe
     public var rain = false
+    /// One notice in the evening when rain or snow is likely before morning (`NotificationPlanner.overnight`).
+    public var rainOvernight = false
     public var morningBriefing = false
     /// Minutes after local midnight (default 7:00 AM).
     public var briefingMinutes = 7 * 60
@@ -14,12 +16,13 @@ public struct NotificationPrefs: Codable, Equatable, Sendable {
     public var quietEndMinutes = 7 * 60
 
     public init() {}
-    public var anyOn: Bool { alerts || rain || morningBriefing }
+    public var anyOn: Bool { alerts || rain || rainOvernight || morningBriefing }
 
     // Tolerant decoding: a field added later (or removed) keeps the rest of the saved settings instead of
     // resetting every switch to off (Code Reviewer batch 4, NTH 5).
     enum CodingKeys: String, CodingKey {
-        case alerts, minimumSeverity, rain, morningBriefing, briefingMinutes, quietHours, quietStartMinutes, quietEndMinutes
+        case alerts, minimumSeverity, rain, rainOvernight, morningBriefing, briefingMinutes, quietHours
+        case quietStartMinutes, quietEndMinutes
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -27,6 +30,7 @@ public struct NotificationPrefs: Codable, Equatable, Sendable {
         alerts = (try? c.decodeIfPresent(Bool.self, forKey: .alerts)) ?? d.alerts
         minimumSeverity = (try? c.decodeIfPresent(AlertSeverity.self, forKey: .minimumSeverity)) ?? d.minimumSeverity
         rain = (try? c.decodeIfPresent(Bool.self, forKey: .rain)) ?? d.rain
+        rainOvernight = (try? c.decodeIfPresent(Bool.self, forKey: .rainOvernight)) ?? d.rainOvernight
         morningBriefing = (try? c.decodeIfPresent(Bool.self, forKey: .morningBriefing)) ?? d.morningBriefing
         briefingMinutes = (try? c.decodeIfPresent(Int.self, forKey: .briefingMinutes)) ?? d.briefingMinutes
         quietHours = (try? c.decodeIfPresent(Bool.self, forKey: .quietHours)) ?? d.quietHours
@@ -51,6 +55,8 @@ public struct NotificationState: Codable, Equatable, Sendable {
     /// Alert key (id / VTEC event / referenced id) → highest severity already notified, so an update only
     /// notifies again when it gets more severe (QA batch 4, must-fix 1).
     public var alertSeverity: [String: AlertSeverity] = [:]
+    /// Location id → the city's local day ("2026-10-12") whose evening rain notice went out.
+    public var overnightDay: [String: String] = [:]
     public init() {}
 
     /// "<location id>|<alert id or VTEC key>".
@@ -58,18 +64,19 @@ public struct NotificationState: Codable, Equatable, Sendable {
     /// How long a sent alert is remembered after its message ends.
     public static let alertGrace: TimeInterval = 12 * 3600
 
-    enum CodingKeys: String, CodingKey { case alerts, rain, briefingDay, alertSeverity }
+    enum CodingKeys: String, CodingKey { case alerts, rain, briefingDay, alertSeverity, overnightDay }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         alerts = (try? c.decodeIfPresent([String: Date].self, forKey: .alerts)) ?? [:]
         rain = (try? c.decodeIfPresent([String: RainNote].self, forKey: .rain)) ?? [:]
         briefingDay = (try? c.decodeIfPresent([String: String].self, forKey: .briefingDay)) ?? [:]
         alertSeverity = (try? c.decodeIfPresent([String: AlertSeverity].self, forKey: .alertSeverity)) ?? [:]
+        overnightDay = (try? c.decodeIfPresent([String: String].self, forKey: .overnightDay)) ?? [:]
     }
 }
 
 public struct PlannedNotification: Equatable, Sendable {
-    public enum Kind: String, Sendable { case alert, rainStart, rainStop, briefing }
+    public enum Kind: String, Sendable { case alert, rainStart, rainStop, rainOvernight, briefing }
     public var id: String
     public var kind: Kind
     public var title: String
@@ -256,5 +263,133 @@ public enum NotificationPlanner {
         if let today = cal.date(bySettingHour: h, minute: m, second: 0, of: now), today > now { return today }
         let tomorrow = cal.date(byAdding: .day, value: 1, to: now) ?? now.addingTimeInterval(86400)
         return cal.date(bySettingHour: h, minute: m, second: 0, of: tomorrow) ?? tomorrow
+    }
+
+    // MARK: Warnings between refreshes
+
+    /// What the alerts-only pass sends (`RefreshPlanner.AlertPoll`): warnings and nothing else. The report it
+    /// plans from has new warnings on a forecast made at the last full refresh, up to an hour ago. Rain notices
+    /// wait for a new nowcast, as they do when a saved forecast is shown.
+    public static func planAlerts(_ report: WeatherReport, locationName: String, prefs: NotificationPrefs,
+                                  state: inout NotificationState, now: Date, timeZone: TimeZone = .current,
+                                  timeLabel: (Date) -> String) -> [PlannedNotification] {
+        var prefs = prefs
+        prefs.rain = false
+        return plan(report, locationName: locationName, prefs: prefs, state: &state, now: now, timeZone: timeZone,
+                    timeLabel: timeLabel)
+    }
+
+    // MARK: Rain overnight
+
+    /// The evening notice may go out from 6 PM until 10 PM, by the city's own clock.
+    public static let eveningStartMinutes = 18 * 60
+    public static let eveningEndMinutes = 22 * 60
+    /// The night it speaks for ends with the hour that ends at 7 AM. After that it's the morning's forecast.
+    public static let overnightEndMinutes = 7 * 60
+
+    public static func isEvening(_ date: Date, timeZone: TimeZone) -> Bool {
+        let m = minutesOfDay(date, timeZone)
+        return m >= eveningStartMinutes && m < eveningEndMinutes
+    }
+
+    /// The evening notice: rain or snow that isn't falling yet and is likely before morning, in the sentence the
+    /// city page uses for it ("Rain likely around 2 AM (70%)"). The rain notice above only speaks up within the
+    /// hour, and quiet hours hold it back through the night, so rain arriving at 2 AM was never announced.
+    ///
+    /// Once per city and evening. An evening that starts dry by the forecast can still get it later, if the
+    /// forecast changes before 10 PM. A saved forecast shown after a failed refresh sends nothing.
+    /// - Parameters:
+    ///   - timeZone: the Mac's zone, for quiet hours. The evening and the night are the city's.
+    ///   - hourLabel: "2 AM" in the report's time zone.
+    public static func overnight(_ report: WeatherReport, locationName: String, prefs: NotificationPrefs,
+                                 state: inout NotificationState, now: Date, timeZone: TimeZone = .current,
+                                 hourLabel: (Date) -> String) -> PlannedNotification? {
+        guard prefs.rainOvernight, !report.isOfflineFallback, isEvening(now, timeZone: report.timeZone),
+              !isQuiet(now, prefs: prefs, timeZone: timeZone) else { return nil }
+        var cal = Calendar(identifier: .gregorian); cal.timeZone = report.timeZone
+        let c = cal.dateComponents([.year, .month, .day], from: now)
+        let day = String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+        let locID = report.location.id
+        guard state.overnightDay[locID] != day,
+              let timing = RainTiming.next(report, now: now), case let .starting(at, _, kind) = timing.kind,
+              let midnight = cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: now)),
+              let morning = cal.date(bySettingHour: overnightEndMinutes / 60, minute: overnightEndMinutes % 60,
+                                     second: 0, of: midnight),
+              at <= morning else { return nil }
+        state.overnightDay[locID] = day
+        // Hours are named by their end, so one that ends at midnight is still this evening's.
+        let when = at > midnight ? "overnight" : "tonight"
+        return PlannedNotification(id: "rain-overnight-\(locID)-\(day)", kind: .rainOvernight,
+                                   title: "\(kind) \(when) · \(locationName)",
+                                   body: RainTiming.sentence(timing, hourLabel: hourLabel) + ".", locationID: locID)
+    }
+
+    /// The next time the evening window opens in this zone (today's 6 PM if still ahead, else tomorrow's).
+    public static func nextEvening(after now: Date, timeZone: TimeZone) -> Date {
+        var cal = Calendar(identifier: .gregorian); cal.timeZone = timeZone
+        let h = eveningStartMinutes / 60, m = eveningStartMinutes % 60
+        if let today = cal.date(bySettingHour: h, minute: m, second: 0, of: now), today > now { return today }
+        let tomorrow = cal.date(byAdding: .day, value: 1, to: now) ?? now.addingTimeInterval(86400)
+        return cal.date(bySettingHour: h, minute: m, second: 0, of: tomorrow) ?? tomorrow
+    }
+}
+
+/// The buttons on a notification and where each one leads (review 2.2). The identifiers are what macOS hands back
+/// when a button is pressed, so they are fixed here and the app only maps them to windows.
+public enum NotificationAction: String, Sendable, CaseIterable {
+    case showOnMap = "skyline.action.show-on-map"
+    case fullAlert = "skyline.action.full-alert"
+    case openRadar = "skyline.action.open-radar"
+
+    public var title: String {
+        switch self {
+        case .showOnMap: "Show on Map"
+        case .fullAlert: "Full Alert"
+        case .openRadar: "Open Radar"
+        }
+    }
+
+    /// The set of buttons a kind of notification carries. The morning briefing has none.
+    public enum Category: String, Sendable, CaseIterable {
+        case alert = "skyline.category.alert"
+        case rain = "skyline.category.rain"
+
+        public var actions: [NotificationAction] {
+            switch self {
+            case .alert: [.showOnMap, .fullAlert]
+            case .rain: [.openRadar]
+            }
+        }
+    }
+
+    public static func category(for kind: PlannedNotification.Kind) -> Category? {
+        switch kind {
+        case .alert: .alert
+        case .rainStart, .rainStop, .rainOvernight: .rain
+        case .briefing: nil
+        }
+    }
+
+    /// What the app shows once the city is selected and its window is in front.
+    public enum Destination: Equatable, Sendable {
+        /// The city's forecast, as before there were buttons.
+        case forecast
+        /// The warning's full text.
+        case alertDetail(String)
+        /// The radar map, framed on the warning's outline when there is one to frame.
+        case alertOnMap(String)
+        /// The radar map.
+        case radar
+    }
+
+    /// Where a response leads. `actionID` is nil, or one macOS made up, for a click on the notification itself:
+    /// that opens a warning's text and otherwise the forecast, as it always has. A button about a warning that
+    /// carries no warning id (it never should) falls back the same way.
+    public static func destination(actionID: String?, alertID: String?) -> Destination {
+        switch actionID.flatMap(NotificationAction.init(rawValue:)) {
+        case .showOnMap?: alertID.map(Destination.alertOnMap) ?? .radar
+        case .openRadar?: .radar
+        case .fullAlert?, nil: alertID.map(Destination.alertDetail) ?? .forecast
+        }
     }
 }

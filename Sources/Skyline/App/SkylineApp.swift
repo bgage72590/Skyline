@@ -159,38 +159,82 @@ enum AppActions {
         }
     }
 
-    private static var spaceMonitor: Any?
+    private static var keyMonitor: Any?
 
-    /// Space plays/pauses the radar from anywhere in the main window, except where Space already means
-    /// something: a text field being edited, or a focused button, checkbox, slider, pop-up or segmented
-    /// control (keyboard navigation), which get the key as usual (L10). In-app event monitor only;
-    /// nothing is sent to other apps.
-    static func installSpaceShortcut(store: WeatherStore) {
-        guard spaceMonitor == nil else { return }
-        spaceMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak store] event in
-            guard event.keyCode == 49,
-                  event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
-                  let window = event.window, window.identifier?.rawValue.hasPrefix(SceneID.main) == true
-                    || window.title == "Skyline",
-                  !spaceBelongsTo(window.firstResponder), !event.isARepeat,
-                  let store, store.selectedLocation != nil else { return event }
-            store.radar.togglePlay()
+    /// Window-wide keyboard shortcuts handled via `WindowKey`: Space plays/pauses the radar, ←/→ step
+    /// frames without requiring slider focus, ⌘+/⌘− zoom the radar map, and ↑/↓ walk city search results
+    /// while the search field has focus. In-app event monitor only; nothing is sent to other apps.
+    static func installWindowKeyMonitor(store: WeatherStore) {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak store] event in
+            guard let window = event.window,
+                  window.identifier?.rawValue.hasPrefix(SceneID.main) == true || window.title == "Skyline",
+                  let store else { return event }
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let press = WindowKey.Press(
+                keyCode: event.keyCode,
+                characters: event.charactersIgnoringModifiers ?? "",
+                command: flags.contains(.command),
+                option: flags.contains(.option),
+                control: flags.contains(.control),
+                shift: flags.contains(.shift),
+                isRepeat: event.isARepeat
+            )
+            let responder = window.firstResponder
+            let isEditing = responder is NSText
+            let context = WindowKey.Context(
+                hasSelection: store.selectedLocation != nil,
+                isEditingText: isEditing,
+                isEditingSearch: isEditing && isSearchResponder(responder),
+                controlHasFocus: !isEditing && controlHasFocus(responder),
+                chartHasFocus: store.chartHasFocus,
+                radarOnScreen: store.isRadarOnScreen,
+                radarFrames: store.radar.frames.count,
+                searchResults: store.searchResults.count
+            )
+            guard let action = WindowKey.action(for: press, in: context) else { return event }
+            switch action {
+            case .toggleRadarPlay:
+                store.radar.togglePlay()
+            case .stepRadar(let delta):
+                store.radar.crossfade = false
+                store.radar.scrub(to: store.radar.index + delta)
+                store.radar.crossfade = true
+            case .zoomRadar(let factor):
+                store.radar.zoom(by: factor)
+            case .moveSearchHighlight(let delta):
+                store.moveSearchHighlight(by: delta)
+            }
             return nil
         }
     }
 
-    /// True when the focused view handles Space itself (text editing, or pressing a focused control).
-    /// Lists (the sidebar) have no Space action, so Space still plays the radar there.
-    static func spaceBelongsTo(_ responder: NSResponder?) -> Bool {
+    static func installSpaceShortcut(store: WeatherStore) {
+        installWindowKeyMonitor(store: store)
+    }
+
+    /// True when the active field editor belongs to an `NSSearchField`.
+    private static func isSearchResponder(_ responder: NSResponder?) -> Bool {
+        if let text = responder as? NSTextView, text.delegate is NSSearchField { return true }
+        var view = responder as? NSView
+        while let current = view {
+            if current is NSSearchField { return true }
+            view = current.superview
+        }
+        return false
+    }
+
+    /// True when a focused control handles Space / arrows itself (button, checkbox, slider, pop-up or
+    /// segmented control). Lists (the sidebar) have no Space action, so Space still plays the radar there.
+    private static func controlHasFocus(_ responder: NSResponder?) -> Bool {
         guard let responder else { return false }
-        if responder is NSText { return true }
         if let control = responder as? NSControl, !(control is NSTableView) {
             return control.isEnabled && control.acceptsFirstResponder
         }
         // SwiftUI plain buttons aren't NSControls. They only take focus with keyboard navigation on
         // (System Settings › Keyboard), and then the first responder is a hosted view other than the
-        // window's root view; leave Space to it (Code Reviewer batch 3). Decided with public API only (no
-        // private SwiftUI type names, Code Reviewer batch 4): any focused NSView that isn't the root,
+        // window's root view; leave Space/arrows to it (Code Reviewer batch 3). Decided with public API only
+        // (no private SwiftUI type names, Code Reviewer batch 4): any focused NSView that isn't the root,
         // a table, or part of the map.
         if NSApp.isFullKeyboardAccessEnabled, let view = responder as? NSView, !(view is NSTableView),
            view !== view.window?.contentView, Bundle(for: type(of: view)) != Bundle(for: MKMapView.self) {

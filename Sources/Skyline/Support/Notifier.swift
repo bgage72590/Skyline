@@ -7,12 +7,12 @@ import UserNotifications
 /// sees a permission prompt it didn't ask for, and test runs (stress, measurement) post nothing.
 @MainActor
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
-    /// Called when the user clicks a notification: (location id, alert id).
-    var onOpen: ((String, String?) -> Void)? {
+    /// Called when the user clicks a notification or one of its action buttons.
+    var onOpen: ((String, NotificationAction.Destination) -> Void)? {
         didSet { if let onOpen, let p = pendingOpen { pendingOpen = nil; onOpen(p.0, p.1) } }
     }
     /// A click that arrived before the store wired `onOpen` (cold launch).
-    private var pendingOpen: (String, String?)?
+    private var pendingOpen: (String, NotificationAction.Destination)?
     private(set) var authorized: Bool?
     private var center: UNUserNotificationCenter?
 
@@ -24,6 +24,16 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         if let center { return center }
         let c = UNUserNotificationCenter.current()
         c.delegate = self
+        let categories = Set(NotificationAction.Category.allCases.map { category in
+            UNNotificationCategory(
+                identifier: category.rawValue,
+                actions: category.actions.map { action in
+                    UNNotificationAction(identifier: action.rawValue, title: action.title, options: [.foreground])
+                },
+                intentIdentifiers: []
+            )
+        })
+        c.setNotificationCategories(categories)
         center = c
         return c
     }
@@ -57,6 +67,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             content.sound = .default
             content.interruptionLevel = item.timeSensitive ? .timeSensitive : .active
             content.threadIdentifier = item.locationID
+            if let category = NotificationAction.category(for: item.kind) {
+                content.categoryIdentifier = category.rawValue
+            }
             var info: [String: String] = ["location": item.locationID]
             if let a = item.alertID { info["alert"] = a }
             content.userInfo = info
@@ -72,9 +85,11 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         let info = response.notification.request.content.userInfo
         let location = info["location"] as? String
         let alert = info["alert"] as? String
+        let actionID = response.actionIdentifier == UNNotificationDefaultActionIdentifier ? nil : response.actionIdentifier
+        let destination = NotificationAction.destination(actionID: actionID, alertID: alert)
         await MainActor.run {
             guard let location else { return }
-            if let onOpen = self.onOpen { onOpen(location, alert) } else { self.pendingOpen = (location, alert) }
+            if let onOpen = self.onOpen { onOpen(location, destination) } else { self.pendingOpen = (location, destination) }
         }
     }
 }

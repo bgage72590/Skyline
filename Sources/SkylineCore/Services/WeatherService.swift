@@ -222,6 +222,16 @@ public actor WeatherService {
         return try await task.value
     }
 
+    /// The warnings alone, for the pass between full refreshes (`RefreshPlanner.AlertPoll`): one request to NWS
+    /// with the warnings' own back-off, and a copy younger than `AlertPoll.recent` answers without one. The
+    /// forecast, air quality and radar are not asked for. Nil where NWS issues no warnings.
+    public func alerts(for location: WeatherLocation) async -> (alerts: [WeatherAlert], check: AlertCheck)? {
+        guard location.isLikelyInNWSCoverage else { return nil }
+        // The same point a full refresh asks about, so the two share one saved copy.
+        let coord = location.isCurrentLocation ? location.coordinate.coarse : location.coordinate.rounded
+        return await fetchAlerts(coord, force: false, ttl: RefreshPlanner.AlertPoll.recent)
+    }
+
     public func search(_ query: String) async throws -> [PlaceSearchResult] {
         let (name, qualifier) = PlaceSearch.parse(query)
         guard name.count >= 2 else { return [] }
@@ -1406,9 +1416,10 @@ public actor WeatherService {
 
     /// Active NWS warnings for a point (with zone outlines for zone-based ones), and whether they could be checked.
     /// Independent of `/points`.
-    private func fetchAlerts(_ c: Coordinate, force: Bool) async -> (alerts: [WeatherAlert], check: AlertCheck) {
+    private func fetchAlerts(_ c: Coordinate, force: Bool,
+                             ttl: TimeInterval = TTL.alerts) async -> (alerts: [WeatherAlert], check: AlertCheck) {
         func get(_ force: Bool) async -> (alerts: [WeatherAlert], storedAt: Date)? {
-            guard let hit = try? await fetchEntry(Endpoints.nwsAlerts(c), ttl: TTL.alerts, force: force,
+            guard let hit = try? await fetchEntry(Endpoints.nwsAlerts(c), ttl: ttl, force: force,
                                                   headers: ["Accept": "application/geo+json"], maxStale: MaxStale.alerts, lane: Self.alertLane),
                   let alerts = try? NWSAlertParser.decode(hit.data, now: now()) else { return nil }
             return (alerts, hit.storedAt)

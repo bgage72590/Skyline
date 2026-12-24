@@ -106,6 +106,7 @@ struct RadarMapView: NSViewRepresentable {
         radar.setFrames(frames, maxZ: maxNativeZoom)
         radar.setOpacity(Float(opacity))
         if interactive {
+            playback.zoomHandler = { [weak c] factor in c?.zoom(by: factor) }
             playback.debugZoomHandler = { [weak c] factor in c?.zoom(by: factor) }
             playback.debugPanHandler = { [weak c] dx, dy in c?.pan(dx: dx, dy: dy) }
             playback.debugRadarZoom = { [weak radar] in radar?.currentZoom ?? -1 }

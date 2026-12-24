@@ -14,102 +14,117 @@ struct SettingsView: View {
 
     var body: some View {
         @Bindable var store = store
-        Form {
-            Section("General") {
-                Toggle("Open Skyline at login", isOn: Binding(
-                    get: { loginItem == .enabled || loginItem == .requiresApproval },
-                    set: { on in
-                        loginError = LoginItem.set(on)
-                        loginItem = LoginItem.status()
-                    }))
-                if loginItem == .requiresApproval {
-                    HStack {
-                        Text("Allow Skyline in System Settings › General › Login Items.")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Button("Open") { SMAppService.openSystemSettingsLoginItems() }
-                            .controlSize(.small)
-                    }
-                }
-                if let loginError {
-                    Text(loginError).font(.caption).foregroundStyle(.orange)
-                }
-                Toggle("Show Skyline in the Dock", isOn: $showInDock)
-                    .onChange(of: showInDock) { _, _ in DockIcon.apply() }
-                if !showInDock {
-                    Text("Skyline stays in the menu bar (no Dock icon). While the main window or Settings is open, Skyline’s menus appear in the system menu bar; Update Skyline… is also in the menu-bar dropdown. Closing the window or ⌘Q hides the Dock icon again; use Quit Skyline in the dropdown to exit.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Toggle("Open the menu-bar forecast with \(GlobalHotkey.label) from any app", isOn: $globalHotkey)
-                    .onChange(of: globalHotkey) { _, on in
-                        if on {
-                            // Taken by another app: show why and flip the toggle back off (QA batch 6 H1).
-                            if GlobalHotkey.apply() { hotkeyError = nil } else { hotkeyError = GlobalHotkey.lastError; globalHotkey = false }
-                        } else {
-                            GlobalHotkey.apply() // keeps a failure message visible after the flip back
+        TabView {
+            Form {
+                Section("General") {
+                    Toggle("Open Skyline at login", isOn: Binding(
+                        get: { loginItem == .enabled || loginItem == .requiresApproval },
+                        set: { on in
+                            loginError = LoginItem.set(on)
+                            loginItem = LoginItem.status()
+                        }))
+                    if loginItem == .requiresApproval {
+                        HStack {
+                            Text("Allow Skyline in System Settings › General › Login Items.")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Button("Open") { SMAppService.openSystemSettingsLoginItems() }
+                                .controlSize(.small)
                         }
                     }
-                if let hotkeyError {
-                    Text(hotkeyError).font(.caption).foregroundStyle(.orange)
-                }
-                Picker("Menu bar shows", selection: $store.menuBarPinID) {
-                    Text(store.currentLocation == nil ? "Automatic (first city)" : "Automatic (My Location)")
-                        .tag(String?.none)
-                    Divider()
-                    if store.currentLocation != nil {
-                        Text("My Location").tag(Optional(WeatherLocation.currentLocationID))
+                    if let loginError {
+                        Text(loginError).font(.caption).foregroundStyle(.orange)
                     }
-                    ForEach(store.savedLocations) { location in
-                        Text(location.name).tag(Optional(location.id))
+                    Toggle("Show Skyline in the Dock", isOn: $showInDock)
+                        .onChange(of: showInDock) { _, _ in DockIcon.apply() }
+                    if !showInDock {
+                        Text("Skyline stays in the menu bar (no Dock icon). While the main window or Settings is open, Skyline’s menus appear in the system menu bar; Update Skyline… is also in the menu-bar dropdown. Closing the window or ⌘Q hides the Dock icon again; use Quit Skyline in the dropdown to exit.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Toggle("Open the menu-bar forecast with \(GlobalHotkey.label) from any app", isOn: $globalHotkey)
+                        .onChange(of: globalHotkey) { _, on in
+                            if on {
+                                // Taken by another app: show why and flip the toggle back off (QA batch 6 H1).
+                                if GlobalHotkey.apply() { hotkeyError = nil } else { hotkeyError = GlobalHotkey.lastError; globalHotkey = false }
+                            } else {
+                                GlobalHotkey.apply() // keeps a failure message visible after the flip back
+                            }
+                        }
+                    if let hotkeyError {
+                        Text(hotkeyError).font(.caption).foregroundStyle(.orange)
+                    }
+                    Picker("Menu bar shows", selection: $store.menuBarPinID) {
+                        Text(store.currentLocation == nil ? "Automatic (first city)" : "Automatic (My Location)")
+                            .tag(String?.none)
+                        Divider()
+                        if store.currentLocation != nil {
+                            Text("My Location").tag(Optional(WeatherLocation.currentLocationID))
+                        }
+                        ForEach(store.savedLocations) { location in
+                            Text(location.name).tag(Optional(location.id))
+                        }
+                    }
+                }
+
+                Section("Refresh") {
+                    Picker("Refresh every", selection: $store.refreshMinutes) {
+                        Text("10 minutes").tag(10)
+                        Text("15 minutes").tag(15)
+                        Text("30 minutes").tag(30)
+                        Text("60 minutes").tag(60)
+                    }
+                    Text("With only the menu bar open, Skyline refreshes the menu-bar city about half as often.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .formStyle(.grouped)
+            .tabItem { Label("General", systemImage: "gearshape") }
+
+            Form {
+                NotificationSettings()
+            }
+            .formStyle(.grouped)
+            .tabItem { Label("Notifications", systemImage: "bell") }
+
+            Form {
+                Section("Units") {
+                    Picker("Preset", selection: $store.unitPreset) {
+                        ForEach(UnitPreference.allCases) { Text($0.label).tag($0) }
+                    }
+                    unitPicker("Temperature", $store.temperatureUnit, preset: store.unitPreset.units.temperature)
+                    unitPicker("Wind", $store.speedUnit, preset: store.unitPreset.units.speed)
+                    unitPicker("Rain", $store.precipitationUnit, preset: store.unitPreset.units.precipitation)
+                    unitPicker("Pressure", $store.pressureUnit, preset: store.unitPreset.units.pressure)
+                    unitPicker("Visibility", $store.distanceUnit, preset: store.unitPreset.units.distance)
+                    Picker("Time", selection: $store.clockStyle) {
+                        ForEach(ClockStyle.allCases) { Text($0.label).tag($0) }
                     }
                 }
             }
+            .formStyle(.grouped)
+            .tabItem { Label("Units", systemImage: "ruler") }
 
-            NotificationSettings()
+            Form {
+                #if SKYLINE_SHARE
+                ShareSyncSection()
+                #elseif SKYLINE_QA_IDENTITY
+                QASyncSection()
+                #else
+                SyncSection()
+                #endif
 
-            Section("Units") {
-                Picker("Preset", selection: $store.unitPreset) {
-                    ForEach(UnitPreference.allCases) { Text($0.label).tag($0) }
-                }
-                unitPicker("Temperature", $store.temperatureUnit, preset: store.unitPreset.units.temperature)
-                unitPicker("Wind", $store.speedUnit, preset: store.unitPreset.units.speed)
-                unitPicker("Rain", $store.precipitationUnit, preset: store.unitPreset.units.precipitation)
-                unitPicker("Pressure", $store.pressureUnit, preset: store.unitPreset.units.pressure)
-                unitPicker("Visibility", $store.distanceUnit, preset: store.unitPreset.units.distance)
-                Picker("Time", selection: $store.clockStyle) {
-                    ForEach(ClockStyle.allCases) { Text($0.label).tag($0) }
+                PrivacyEnergySection()
+
+                Section("Data sources") {
+                    Text(DataSourceCopy.settingsSentence)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
             }
-
-            Section("Updates") {
-                Picker("Refresh every", selection: $store.refreshMinutes) {
-                    Text("10 minutes").tag(10)
-                    Text("15 minutes").tag(15)
-                    Text("30 minutes").tag(30)
-                    Text("60 minutes").tag(60)
-                }
-                Text("With only the menu bar open, Skyline refreshes the menu-bar city about half as often.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-
-            #if SKYLINE_SHARE
-            ShareSyncSection()
-            #elseif SKYLINE_QA_IDENTITY
-            QASyncSection()
-            #else
-            SyncSection()
-            #endif
-
-            PrivacyEnergySection()
-
-            Section("Data sources") {
-                Text(DataSourceCopy.settingsSentence)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
+            .formStyle(.grouped)
+            .tabItem { Label("Sync & Privacy", systemImage: "icloud") }
         }
-        .formStyle(.grouped)
-        .frame(width: 480, height: 640)
-        .padding()
+        .frame(width: 500, height: 480)
+        .padding(.top, 8)
         .onAppear { loginItem = LoginItem.status() }
         // Approving Skyline in System Settings happens in another app: re-check when Skyline is active again.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -133,6 +148,7 @@ struct SettingsView: View {
 /// 15-minute nowcast, and quiet hours hold back everything except extreme warnings.
 struct NotificationSettings: View {
     @Environment(WeatherStore.self) private var store
+    @State private var showCitiesSheet = false
 
     var body: some View {
         @Bindable var store = store
@@ -147,6 +163,7 @@ struct NotificationSettings: View {
                 }
             }
             Toggle("Rain starting or stopping", isOn: on(\.rain))
+            Toggle("Rain overnight (evening notice)", isOn: on(\.rainOvernight))
             Toggle("Morning briefing", isOn: on(\.morningBriefing))
             if store.notificationPrefs.morningBriefing {
                 DatePicker("Briefing time", selection: minutes(\.briefingMinutes), displayedComponents: .hourAndMinute)
@@ -156,11 +173,14 @@ struct NotificationSettings: View {
                 DatePicker("From", selection: minutes(\.quietStartMinutes), displayedComponents: .hourAndMinute)
                 DatePicker("Until", selection: minutes(\.quietEndMinutes), displayedComponents: .hourAndMinute)
             }
-            if store.notificationPrefs.alerts || store.notificationPrefs.rain {
-                ForEach(store.allLocations) { location in
-                    Toggle(isOn: Binding(get: { store.notifies(location) }, set: { store.setNotifies(location, $0) })) {
-                        Text("Notify for \(location.name)")
-                    }
+            if store.notificationPrefs.alerts || store.notificationPrefs.rain || store.notificationPrefs.rainOvernight {
+                let notifySet = Set(store.allLocations.filter(store.notifies).map(\.id))
+                HStack {
+                    Text("Cities")
+                    Spacer()
+                    Text(NotifyCities.summary(store.allLocations, notifying: notifySet))
+                        .foregroundStyle(.secondary)
+                    Button("Cities…") { showCitiesSheet = true }
                 }
             }
             if store.notificationPermission == false {
@@ -178,8 +198,12 @@ struct NotificationSettings: View {
         } header: {
             Text("Notifications")
         } footer: {
-            Text("Rain notices use the 15-minute nowcast, so timing is approximate. Quiet hours hold back everything except extreme warnings, and the morning briefing comes for the menu-bar city.")
+            Text("Weather warnings are checked every few minutes. Rain notices use the 15-minute nowcast, and Rain overnight sends one evening notice (6–10 PM) if rain or snow is likely before morning. Quiet hours hold back everything except extreme warnings, and the morning briefing comes for the menu-bar city.")
                 .font(.caption).foregroundStyle(.secondary)
+        }
+        .sheet(isPresented: $showCitiesSheet) {
+            NotifyCitiesSheet()
+                .environment(store)
         }
     }
 
@@ -203,6 +227,42 @@ struct NotificationSettings: View {
             store.notificationPrefs[keyPath: key] = (c.hour ?? 0) * 60 + (c.minute ?? 0)
         })
     }
+}
+
+private struct NotifyCitiesSheet: View {
+    @Environment(WeatherStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Notify for Cities").font(.headline)
+                Spacer()
+                Button("All") { store.setNotifyAll(true) }
+                    .disabled(store.allLocations.allSatisfy(store.notifies))
+                Button("None") { store.setNotifyAll(false) }
+                    .disabled(store.allLocations.noneSatisfy(store.notifies))
+            }
+            List(store.allLocations) { location in
+                Toggle(isOn: Binding(get: { store.notifies(location) }, set: { store.setNotifies(location, $0) })) {
+                    Text(NotifyCities.label(location))
+                }
+            }
+            .listStyle(.inset(alternatesRowBackgrounds: true))
+            .frame(minHeight: 180, maxHeight: 300)
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(16)
+        .frame(width: 340)
+    }
+}
+
+private extension Collection {
+    func noneSatisfy(_ predicate: (Element) -> Bool) -> Bool { !contains(where: predicate) }
 }
 
 protocol UnitLabelled { var label: String { get } }

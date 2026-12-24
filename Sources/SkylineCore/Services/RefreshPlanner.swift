@@ -185,6 +185,98 @@ public enum RefreshPlanner {
         return out
     }
 
+    /// ⌥-click on Refresh: every city, each once. The one on screen and the menu-bar city come first, so the
+    /// forecast being looked at is the first to change; the rest follow in sidebar order.
+    public static func refreshAllTargets(selected: WeatherLocation?, menuBar: WeatherLocation?,
+                                         all: [WeatherLocation]) -> [WeatherLocation] {
+        var out: [WeatherLocation] = []
+        var seen = Set<String>()
+        for loc in [selected, menuBar].compactMap({ $0 }) + all {
+            if seen.insert(loc.id).inserted { out.append(loc) }
+        }
+        return out
+    }
+
+    /// The Refresh button's tooltip. It used to say "Refresh all locations (⌘R)" while ⌘R reloaded two.
+    public static func refreshHelp(selected: WeatherLocation?, menuBar: WeatherLocation?) -> String {
+        let both = manualRefreshTargets(selected: selected, menuBar: menuBar).count > 1
+        return "Refresh this city\(both ? " and the menu-bar city" : "") (⌘R). ⌥-click to refresh all."
+    }
+
+    // MARK: Warnings between refreshes
+
+    /// The alerts-only pass. A full refresh comes every "Refresh every" minutes, 10 to 60, and a warning issued just
+    /// after one used to wait for the next. This pass asks NWS for the warnings alone, one small request per city
+    /// that notifies. The forecast, air quality and radar are not asked for.
+    public enum AlertPoll {
+        /// Seconds between passes.
+        public static let interval: TimeInterval = 3 * 60
+        /// Warnings downloaded less than this long ago are current: a full refresh or the last pass has just asked.
+        /// Shorter than `interval`, or a pass that woke a second early would skip every other turn.
+        public static let recent: TimeInterval = 2 * 60
+
+        /// Whether the pass runs at all: "Weather warnings" is on and macOS lets Skyline notify.
+        public static func isOn(prefs: NotificationPrefs, authorized: Bool) -> Bool {
+            prefs.alerts && authorized
+        }
+
+        /// When a report's warnings were downloaded. Nil when they couldn't be, or where none are issued.
+        public static func checkedAt(_ report: WeatherReport?) -> Date? {
+            guard case .checked(let at)? = report?.alertCheck else { return nil }
+            return at
+        }
+
+        /// The cities to ask about now, in list order, each once.
+        /// - Parameters:
+        ///   - notifyIDs: the cities whose notifications are on.
+        ///   - reports: what each city shows. A city with nothing yet is left to its first full load.
+        ///   - lastAsked: when a pass last asked for each city, answered or not.
+        ///   - loading: cities a full refresh is loading right now; it asks for their warnings itself.
+        public static func due(now: Date, cities: [WeatherLocation], notifyIDs: Set<String>,
+                               prefs: NotificationPrefs, authorized: Bool,
+                               reports: [String: WeatherReport], lastAsked: [String: Date] = [:],
+                               loading: Set<String> = []) -> [WeatherLocation] {
+            guard isOn(prefs: prefs, authorized: authorized) else { return [] }
+            var seen = Set<String>()
+            return cities.filter { city in
+                guard notifyIDs.contains(city.id), city.isLikelyInNWSCoverage, !loading.contains(city.id),
+                      let report = reports[city.id], seen.insert(city.id).inserted else { return false }
+                let last = [checkedAt(report), lastAsked[city.id]].compactMap { $0 }.max()
+                return last.map { now.timeIntervalSince($0) >= recent } ?? true
+            }
+        }
+
+        /// The report with the warnings a pass fetched in place of its own. The forecast and the time it was made
+        /// stay as they were, so nothing about its age changes.
+        public static func merged(_ report: WeatherReport, alerts: [WeatherAlert], check: AlertCheck,
+                                  now: Date) -> WeatherReport {
+            var out = report
+            let mine = checkedAt(report)
+            switch check {
+            case .notCovered:
+                return report
+            case .checked(let at):
+                // A full refresh that finished while this was on its way has the newer list.
+                if let mine, mine >= at { return report }
+                out.alerts = alerts
+                out.alertCheck = check
+            case .failed(let last):
+                // Checked recently enough to count as current: the rule the service applies to its own copy.
+                if let mine, now.timeIntervalSince(mine) < WeatherService.alertGrace { return report }
+                let known: Date? = switch report.alertCheck {
+                case .checked(let at)?: at
+                case .failed(let at)?: at
+                case .notCovered?, nil: nil
+                }
+                // The warnings on screen stay unless the saved copy is the newer list: each has its own end time,
+                // and an old list beats none. What changes is that the page says they couldn't be checked.
+                if let last, known.map({ last > $0 }) ?? true { out.alerts = alerts }
+                out.alertCheck = .failed([known, last].compactMap { $0 }.max())
+            }
+            return out
+        }
+    }
+
     /// Only the viewed city (else the menu-bar city) schedules a daily-limit probe/retry.
     public static func retryOwner(viewed: WeatherLocation?, menuBar: WeatherLocation?) -> WeatherLocation? {
         viewed ?? menuBar
