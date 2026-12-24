@@ -36,6 +36,9 @@ public enum DropdownPlacement {
     /// Space between the status item and the top of the panel. Same inset the hotkey panel used.
     public static let gap: Double = 4
     public static let screenInset: Double = 8
+    /// The scrolling part of the dropdown keeps at least this much height (the rain card and the hourly row),
+    /// however much the rows above and below it take.
+    public static let minScrollHeight: Double = 120
 
     /// Until macOS puts a new status item in the menu bar, its window waits at the bottom left corner
     /// of the screen, and then slides up into place. A panel hung from there is below the screen, or too
@@ -47,19 +50,72 @@ public enum DropdownPlacement {
     /// `content` contributes only its width and height. `status` is the status item's current
     /// screen rect (nil before the item exists). `visible` is the visible frame of the screen
     /// that contains the item, and `screenTop` the top edge of that whole screen. The top of the
-    /// result is `status.minY - gap` for every height. While the item isn't in the menu bar, the
-    /// panel goes to the top right of the screen.
+    /// result is `status.minY - gap` for every height that fits above the bottom of `visible`. A taller
+    /// panel sits on that bottom instead and reaches up past the gap, so its last row (the footer) is
+    /// never under the Dock or off the screen. While the item isn't in the menu bar, the panel goes to
+    /// the top right of the screen.
     public static func frame(content: DropdownBox, status item: DropdownBox?, visible: DropdownBox, screenTop: Double) -> DropdownBox {
-        let status = item.flatMap { isInMenuBar($0, screenTop: screenTop) ? $0 : nil }
         let width = content.width
         let height = content.height
-        let anchorX = status?.midX ?? (visible.maxX - 200)
+        let anchorX = anchor(item, screenTop: screenTop)?.midX ?? (visible.maxX - 200)
         let rawX = anchorX - width / 2
         let low = visible.minX + screenInset
         let high = visible.maxX - width - screenInset
         let x = high >= low ? min(max(rawX, low), high) : low
-        let top = status?.minY ?? visible.maxY
-        return DropdownBox(x: x, y: top - height - gap, width: width, height: height)
+        let y = max(top(item, visible: visible, screenTop: screenTop) - height - gap, visible.minY)
+        return DropdownBox(x: x, y: y, width: width, height: height)
+    }
+
+    /// The tallest panel that fits on the status item's screen: from the gap under the item (under the top
+    /// of `visible` while the item isn't in the menu bar) down to `screenInset` above the bottom of `visible`.
+    /// The dropdown sizes its scrolling part from this, so `frame` only has to move a panel up on a screen
+    /// too short for even the smallest one.
+    public static func maxHeight(status item: DropdownBox?, visible: DropdownBox, screenTop: Double) -> Double {
+        max(0, top(item, visible: visible, screenTop: screenTop) - gap - visible.minY - screenInset)
+    }
+
+    /// How tall the dropdown's scrolling part is: its content's `natural` height when that fits in what the
+    /// screen leaves after the `fixed` rows (header, alert, headline, footer and the spacing between them),
+    /// else that room, where it scrolls. It keeps `minimum` even when the fixed rows leave less.
+    public static func scrollHeight(natural: Double, fixed: Double, maxHeight: Double,
+                                    minimum: Double = minScrollHeight) -> Double {
+        guard natural > 0 else { return 0 }
+        return min(natural, max(maxHeight - max(fixed, 0), minimum))
+    }
+
+    /// The status item, once it is in the menu bar.
+    private static func anchor(_ item: DropdownBox?, screenTop: Double) -> DropdownBox? {
+        item.flatMap { isInMenuBar($0, screenTop: screenTop) ? $0 : nil }
+    }
+
+    /// The edge the panel hangs from.
+    private static func top(_ item: DropdownBox?, visible: DropdownBox, screenTop: Double) -> Double {
+        anchor(item, screenTop: screenTop)?.minY ?? visible.maxY
+    }
+}
+
+/// The dropdown's scrolling part: whether it has to scroll at all (the scroll bar then stays visible), and
+/// whether more is waiting below what's on screen (the bottom edge then fades out).
+public struct DropdownScroll: Equatable, Sendable {
+    public var overflows: Bool
+    public var hasMoreBelow: Bool
+
+    /// Nothing to scroll: before the first measurement, and whenever the content fits.
+    public static let fits = DropdownScroll(overflows: false, hasMoreBelow: false)
+
+    /// Layout rounding leaves the content a fraction of a point taller than its viewport.
+    public static let tolerance: Double = 1
+
+    public init(overflows: Bool, hasMoreBelow: Bool) {
+        self.overflows = overflows
+        self.hasMoreBelow = hasMoreBelow
+    }
+
+    /// `visibleBottom` is the bottom edge of what's on screen, measured from the top of the content: the
+    /// viewport's height before any scrolling, the content's height at the end, and past either while it bounces.
+    public init(contentHeight: Double, viewportHeight: Double, visibleBottom: Double) {
+        let overflows = viewportHeight > 0 && contentHeight - viewportHeight > Self.tolerance
+        self.init(overflows: overflows, hasMoreBelow: overflows && contentHeight - visibleBottom > Self.tolerance)
     }
 }
 

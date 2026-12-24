@@ -5,12 +5,13 @@ import Foundation
 public enum Briefing {
     /// - Parameters:
     ///   - hourLabel: formats a time as e.g. "4 PM" in the report's time zone.
-    ///   - delta: converts a °C difference to display units (°F or °C), already rounded.
+    ///   - units: the units on screen. "Tomorrow is 4° warmer" compares the two highs as their rows print
+    ///     them (`tomorrowSentence`).
     ///   - includeRain: false where the rain card already shows the `RainTiming` line (the dropdown), so
     ///     the same sentence isn't printed twice. The sky-change sentence still shows when there's no rain.
     ///   - includeSevere: false where the severe risk has its own row (the dropdown's amber row).
     public static func headline(_ report: WeatherReport, now: Date = Date(),
-                                hourLabel: (Date) -> String, delta: (Double) -> Int,
+                                hourLabel: (Date) -> String, units: DisplayUnits,
                                 includeRain: Bool = true, includeSevere: Bool = true) -> String {
         var parts: [String] = []
         if let rain = RainTiming.next(report, now: now), rain.isRain {
@@ -18,15 +19,26 @@ public enum Briefing {
         } else {
             parts.append(nextChange(report, now: now, hourLabel: hourLabel))
         }
-        if let today = report.today(at: now), let tomorrow = report.tomorrow(at: now) {
-            let d = tomorrow.high - today.high
-            let shown = delta(abs(d))
-            if shown >= 3 { parts.append("Tomorrow is \(shown)° \(d > 0 ? "warmer" : "cooler").") }
+        if let today = report.today(at: now), let tomorrow = report.tomorrow(at: now),
+           let sentence = tomorrowSentence(todayHigh: today.high, tomorrowHigh: tomorrow.high, units: units) {
+            parts.append(sentence)
         }
         if includeSevere, let outlook = activeSevere(report, now: now) {
             parts.append(outlook.sentence(now: now, timeZone: report.timeZone) + ".")
         }
         return parts.joined(separator: " ")
+    }
+
+    /// Smallest gap between the two highs, in whole degrees of the units shown, that gets a sentence.
+    public static let tomorrowMinDifference = 3
+
+    /// "Tomorrow is 4° warmer." Each high is rounded the way its row prints it, and those two whole numbers are
+    /// subtracted, so the sentence always agrees with them. Rounding the difference instead said "5° warmer"
+    /// beside highs of 59° and 63° (58.6 and 63.3). Nil when they're less than `tomorrowMinDifference` apart.
+    public static func tomorrowSentence(todayHigh: Double, tomorrowHigh: Double, units: DisplayUnits) -> String? {
+        let difference = units.temperatureNumber(tomorrowHigh) - units.temperatureNumber(todayHigh)
+        guard abs(difference) >= tomorrowMinDifference else { return nil }
+        return "Tomorrow is \(abs(difference))° \(difference > 0 ? "warmer" : "cooler")."
     }
 
     static func activeSevere(_ report: WeatherReport, now: Date) -> SevereOutlook? {

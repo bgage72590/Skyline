@@ -12,7 +12,7 @@ struct BriefingBar: View {
         let tz = report.timeZone
         let text = Briefing.headline(report, now: Date(),
                                      hourLabel: { Fmt.hour($0, tz) },
-                                     delta: { Int(units.temperatureDelta($0).rounded()) })
+                                     units: units)
         HStack(alignment: .center, spacing: 10) {
             WeatherSymbol(condition: report.current.condition, isDay: report.current.isDay, size: 18)
             Text(units.temperatureString(report.current.temperature, withUnit: true))
@@ -199,8 +199,7 @@ struct NowcastCard: View {
     /// The nowcast sentence, unless the pinned briefing above already says it (UI/UX #8); then the
     /// peak instead ("Heaviest around 5:15 PM").
     private func subtitle(_ samples: [NowcastCurve.Sample], tz: TimeZone) -> String? {
-        let briefing = Briefing.headline(report, now: Date(), hourLabel: { Fmt.hour($0, tz) },
-                                         delta: { Int(units.temperatureDelta($0).rounded()) })
+        let briefing = Briefing.headline(report, now: Date(), hourLabel: { Fmt.hour($0, tz) }, units: units)
         guard TextTidy.isRepeated(report.nowcastSummary(at: Date()), in: briefing) else {
             return report.nowcastSummary(at: Date()).map { $0 + "." }
         }

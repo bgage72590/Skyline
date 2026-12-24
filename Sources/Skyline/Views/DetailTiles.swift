@@ -320,9 +320,7 @@ struct PressureTile: View {
 
     /// hPa change over the next 3 hours (positive = rising).
     private func pressureTrend() -> Double? {
-        let hours = report.upcomingHours(count: 4).compactMap(\.pressure)
-        guard let first = hours.first, let last = hours.last, hours.count > 1 else { return nil }
-        return last - first
+        PressureTrend.change(report, now: Date())
     }
 }
 
@@ -358,11 +356,7 @@ struct PressureGauge: View {
                     .stroke(.white, style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
                 }
                 VStack(spacing: 0) {
-                    if let trend, abs(trend) >= 0.5 {
-                        Image(systemName: trend > 0 ? "arrow.up" : "arrow.down").font(.caption.weight(.bold))
-                    } else {
-                        Image(systemName: "equal").font(.caption.weight(.bold))
-                    }
+                    Image(systemName: (PressureTrend(change: trend) ?? .steady).symbol).font(.caption.weight(.bold))
                     Text(valueText).font(.system(size: 20, weight: .semibold)).monospacedDigit()
                     Text(unitText).font(.caption2).opacity(0.8)
                 }

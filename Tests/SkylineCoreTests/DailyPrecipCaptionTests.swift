@@ -169,8 +169,8 @@ final class DailyPrecipCaptionTests: XCTestCase {
         XCTAssertTrue(widget.contains("DailyPrecipCaption"))
         XCTAssertFalse(widget.contains("(d.snowfallSum ?? 0) >= 0.5"))
         XCTAssertFalse(widget.contains("(snowfallSum ?? 0) >= 0.5"))
-        XCTAssertTrue(menu.contains("HourlyDisplay.popText(day)"))
-        XCTAssertFalse(menu.contains("dailyCaption"))
+        XCTAssertTrue(menu.contains("dailyCaption"))
+        XCTAssertFalse(menu.contains("HourlyDisplay.popText(day)"))
     }
 
     private func blendDay(_ json: String) throws -> DailyForecast {

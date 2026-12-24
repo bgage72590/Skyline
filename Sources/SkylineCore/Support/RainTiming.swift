@@ -56,12 +56,17 @@ public enum RainTiming {
         }
     }
 
+    /// The hour's chance as the hourly row prints it, a whole percent. The rules below compare this number and
+    /// not the raw one: at 39.6 the row said 40% under a rain icon while the line skipped that hour as "under
+    /// 40" and named the next one ("Rain likely around 1 AM (47%)").
+    static func shownChance(_ h: HourlyForecast) -> Double? { h.precipitationProbability.map { $0.rounded() } }
+
     static func isWet(_ h: HourlyForecast) -> Bool {
-        (h.precipitationProbability ?? 0) >= wetPoP || h.condition.isPrecipitation || isMeasurableWithoutAChance(h)
+        (shownChance(h) ?? 0) >= wetPoP || h.condition.isPrecipitation || isMeasurableWithoutAChance(h)
     }
 
     static func isLikely(_ h: HourlyForecast) -> Bool {
-        h.precipitationProbability.map { $0 >= likelyPoP } ?? (h.condition.isPrecipitation || isMeasurableWithoutAChance(h))
+        shownChance(h).map { $0 >= likelyPoP } ?? (h.condition.isPrecipitation || isMeasurableWithoutAChance(h))
     }
 
     private static func isMeasurableWithoutAChance(_ h: HourlyForecast) -> Bool {
@@ -203,6 +208,28 @@ public enum HourlyDisplay {
                      precipitationProbability: day.precipitationProbability, units: units, winter: day.winter)
     }
 
+    /// The chance a daily row prints, worked out when the row is drawn. Today's is the highest among today's
+    /// hours that aren't over yet. The stored value was raised to the wettest hour when the forecast was
+    /// downloaded (`ForecastBlender.raiseDailyChances`) and keeps the daily models' whole-day number, so by
+    /// evening the row could say 80% over an hourly row with nothing above 20%. Every other day, and a today
+    /// whose remaining hours give no chance (MET Norway, or a forecast that has run out of hours), keeps the
+    /// stored value. The report itself is never changed.
+    public static func rowChance(_ day: DailyForecast, in report: WeatherReport, now: Date) -> Double? {
+        guard DailyDateLabel.isToday(day: day.date, now: now, timeZone: report.timeZone) else {
+            return day.precipitationProbability
+        }
+        return report.remainingHoursToday(at: now).compactMap(\.precipitationProbability).max()
+            ?? day.precipitationProbability
+    }
+
+    /// The caption under a daily row's icon in the 10-day card and the dropdown: `dailyCaption` with the
+    /// chance from `rowChance`, so a snow or ice amount still wins and only Today's percent follows the clock.
+    public static func dailyCaption(_ day: DailyForecast, in report: WeatherReport, units: DisplayUnits,
+                                     now: Date) -> DailyPrecipCaption? {
+        dailyCaption(weatherCode: day.weatherCode, snowfallSum: day.snowfallSum,
+                     precipitationProbability: rowChance(day, in: report, now: now), units: units, winter: day.winter)
+    }
+
     public static func dailyCaption(_ day: WidgetSnapshot.Day, units: DisplayUnits) -> DailyPrecipCaption? {
         dailyCaption(weatherCode: day.weatherCode, snowfallSum: day.snowfallSum,
                      precipitationProbability: day.precipitationProbability, units: units,
@@ -210,7 +237,7 @@ public enum HourlyDisplay {
     }
 }
 
-/// What the 10-day card and the large widget print under the daily icon.
+/// What the 10-day card, the dropdown and the large widget print under the daily icon.
 public enum DailyPrecipCaption: Equatable, Sendable {
     case chance(String)
     case snow(String)
@@ -221,6 +248,12 @@ public enum DailyPrecipCaption: Equatable, Sendable {
         switch self {
         case .chance(let text), .snow(let text), .mix(let text), .ice(let text): return text
         }
+    }
+
+    /// False for a percent, true for a snow, mix or ice amount ("0.6 in snow"), which is about twice as wide.
+    public var isAmount: Bool {
+        if case .chance = self { return false }
+        return true
     }
 
     /// VoiceOver. A snow amount is `Snow, 0.6 in` — the unit string once, not the visible word again.
