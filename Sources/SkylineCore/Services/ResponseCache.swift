@@ -9,10 +9,19 @@ public actor ResponseCache {
     }
 
     private let directory: URL?
-    /// Recently used entries (the disk holds the rest). Capped so a long session can't grow it forever.
+    /// Recently used entries (the disk holds the rest). Capped by count and by size, so neither a long session nor a
+    /// few large answers can grow it.
     private var memory: [String: Entry] = [:]
     private var recency: [String] = []
+    /// Bytes of the bodies in `memory`.
+    private var memoryBytes = 0
     public static let memoryLimit = 48
+    /// All the bodies in memory together. A count alone let 48 forecasts of up to 2 MB each stay, every one of
+    /// them on disk too and already decoded into a report.
+    public static let memoryByteLimit = 4 * 1024 * 1024
+    /// A body larger than this is read from the disk each time it is asked for. A city's forecast is one, and it
+    /// is asked for once a refresh.
+    public static let memoryEntryByteLimit = 256 * 1024
     private let now: @Sendable () -> Date
 
     /// `directory == nil` gives a memory-only cache (used by tests).
@@ -38,6 +47,7 @@ public actor ResponseCache {
         let cutoff = now().addingTimeInterval(-maxAge)
         memory = memory.filter { $0.value.storedAt >= cutoff }
         recency.removeAll { memory[$0] == nil }
+        memoryBytes = memory.values.reduce(0) { $0 + $1.data.count }
         guard let directory else { return }
         sweepWrites = []
         defer { sweepWrites = nil }
@@ -70,6 +80,8 @@ public actor ResponseCache {
 
     /// Number of entries held in memory (for tests).
     public var memoryCount: Int { memory.count }
+    /// Bytes of the bodies held in memory (for tests).
+    public var memoryByteCount: Int { memoryBytes }
 
     /// Returns cached data younger than `maxAge`, else nil.
     public func fresh(_ key: String, maxAge: TimeInterval) -> Data? {
@@ -89,18 +101,17 @@ public actor ResponseCache {
 
     public func store(_ data: Data, for key: String) {
         let e = Entry(storedAt: now(), data: data)
-        remember(e, for: key)
-        guard let url = fileURL(key) else { return }
+        guard let url = fileURL(key) else { remember(e, for: key, onDisk: false); return }
         sweepWrites?.insert(url.lastPathComponent)
-        if let encoded = try? PropertyListEncoder().encode(e) {
-            try? encoded.write(to: url, options: .atomic)
-        }
+        let encoded = try? PropertyListEncoder().encode(e)
+        let written = encoded.map { (try? $0.write(to: url, options: .atomic)) != nil } ?? false
+        // A body that didn't reach the disk is only here, so it stays here whatever its size.
+        remember(e, for: key, onDisk: written)
     }
 
     /// Drops a key from memory and disk (quota markers, tests). Does not change the on-disk format.
     public func remove(_ key: String) {
-        memory[key] = nil
-        if let i = recency.firstIndex(of: key) { recency.remove(at: i) }
+        forget(key)
         guard let url = fileURL(key) else { return }
         try? FileManager.default.removeItem(at: url)
     }
@@ -109,17 +120,28 @@ public actor ResponseCache {
         if let e = memory[key] { touch(key); return e }
         guard let url = fileURL(key), let raw = try? Data(contentsOf: url),
               let e = try? PropertyListDecoder().decode(Entry.self, from: raw) else { return nil }
-        remember(e, for: key)
+        remember(e, for: key, onDisk: true)
         return e
     }
 
-    private func remember(_ e: Entry, for key: String) {
+    private func remember(_ e: Entry, for key: String, onDisk: Bool) {
+        // Also when it replaces a smaller one: the older body must not be what the next read finds.
+        guard !onDisk || e.data.count <= Self.memoryEntryByteLimit else { forget(key); return }
+        memoryBytes += e.data.count - (memory[key]?.data.count ?? 0)
         memory[key] = e
         touch(key)
         // Memory-only caches (tests) have nowhere else to keep entries, so only disk-backed ones evict.
-        while directory != nil, recency.count > Self.memoryLimit {
-            memory[recency.removeFirst()] = nil
+        // The one just used stays: it may be the only copy.
+        while directory != nil, recency.count > 1,
+              recency.count > Self.memoryLimit || memoryBytes > Self.memoryByteLimit {
+            forget(recency[0])
         }
+    }
+
+    private func forget(_ key: String) {
+        guard let e = memory.removeValue(forKey: key) else { return }
+        memoryBytes -= e.data.count
+        if let i = recency.firstIndex(of: key) { recency.remove(at: i) }
     }
 
     private func touch(_ key: String) {

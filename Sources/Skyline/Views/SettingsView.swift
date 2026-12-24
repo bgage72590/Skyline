@@ -404,14 +404,12 @@ struct PrivacyEnergySection: View {
     }
 }
 
-/// "142 requests since launch (about 18 an hour) · CPU 0.1% on average" from this process's own counters.
+/// "142 requests since launch (about 18 an hour) · CPU 0.1% on average · Memory 187 MB" from this process's own counters.
 enum EnergyLine {
     static func text(now: Date) -> String {
         let stats = RequestStats.shared
-        var line = "\(stats.total) requests since launch"
-        if let h = stats.perHour(now: now) { line += " (about \(Int(h.rounded())) an hour)" }
-        if let cpu = averageCPU() { line += String(format: " · CPU %.1f%% on average", cpu) }
-        return line
+        return UsageLine.text(requests: stats.total, perHour: stats.perHour(now: now),
+                              averageCPU: averageCPU(), footprintBytes: MemoryFootprint.bytes())
     }
 
     /// CPU time used / time since launch, in % of one core.

@@ -107,8 +107,14 @@ public enum AccuracySync {
     /// own issuances are >= 3 h apart, so they never collapse. Computed from the whole set every time, so
     /// it doesn't depend on merge order.
     public static func collapsedForScoring(_ records: [VerifiedRecord]) -> [VerifiedRecord] {
+        collapsedForScoring { yield in
+            for v in records { yield(v) }
+        }
+    }
+
+    static func collapsedForScoring(_ produce: ((VerifiedRecord) -> Void) -> Void) -> [VerifiedRecord] {
         var groups: [GroupKey: [VerifiedRecord]] = [:]
-        for v in records { groups[GroupKey(loc: v.r.loc, valid: v.r.valid), default: []].append(v) }
+        produce { v in groups[GroupKey(loc: v.r.loc, valid: v.r.valid), default: []].append(v) }
         var out: [VerifiedRecord] = []
         out.reserveCapacity(groups.count)
         for (_, members) in groups {

@@ -15,18 +15,6 @@ enum StressTest {
         Task { await run(store: store, seconds: seconds) }
     }
 
-    /// Physical footprint (what Activity Monitor shows as "Memory"), in MB.
-    static func footprintMB() -> Int {
-        var info = task_vm_info_data_t()
-        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
-        let kr = withUnsafeMutablePointer(to: &info) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
-            }
-        }
-        return kr == KERN_SUCCESS ? Int(info.phys_footprint >> 20) : -1
-    }
-
     private static func log(_ s: String) {
         print("[stress] \(s)")
         fflush(stdout)
@@ -39,7 +27,7 @@ enum StressTest {
         var counts: [String: Int] = [:]
         let start = Date()
         var lastLog = start
-        var peakMB = footprintMB()
+        var peakMB = MemoryFootprint.megabytes()
         log("starting for \(Int(seconds))s")
         // The run randomises the persisted opacity; put the user's value back afterwards.
         let savedOpacity = UserDefaults.standard.object(forKey: RadarOpacity.key)
@@ -50,7 +38,7 @@ enum StressTest {
         var growth: [String: Int] = [:]   // MB of footprint growth attributed to each action kind
         while Date().timeIntervalSince(start) < seconds {
             let radar = store.radar
-            let before = counts, m0 = footprintMB()
+            let before = counts, m0 = MemoryFootprint.megabytes()
             let action = Int.random(in: 0..<100, using: &rng)
             switch action {
             case 0..<18:
@@ -96,14 +84,14 @@ enum StressTest {
                 }
             }
             try? await Task.sleep(for: .milliseconds(Int.random(in: 120...450, using: &rng)))
-            let m1 = footprintMB()
+            let m1 = MemoryFootprint.megabytes()
             peakMB = max(peakMB, m1)
             if let kind = counts.first(where: { before[$0.key] != $0.value })?.key {
                 growth[kind, default: 0] += m1 - m0
             }
             if Date().timeIntervalSince(lastLog) >= 15 {
                 lastLog = Date()
-                log("t=\(Int(Date().timeIntervalSince(start)))s mem=\(footprintMB())MB peak=\(peakMB)MB maps=\(RadarMapContainer.live) tiles=\(RadarLayerView.liveTiles) actions=\(counts.values.reduce(0, +)) frames=\(radar.frames.count) progress=\(radar.progress) expanded=\(store.radarExpanded) playing=\(radar.isPlaying)")
+                log("t=\(Int(Date().timeIntervalSince(start)))s mem=\(MemoryFootprint.megabytes())MB peak=\(peakMB)MB maps=\(RadarMapContainer.live) tiles=\(RadarLayerView.liveTiles) actions=\(counts.values.reduce(0, +)) frames=\(radar.frames.count) progress=\(radar.progress) expanded=\(store.radarExpanded) playing=\(radar.isPlaying)")
             }
         }
         if let savedOpacity { UserDefaults.standard.set(savedOpacity, forKey: RadarOpacity.key) }
@@ -111,7 +99,7 @@ enum StressTest {
         if store.radar.provider != .nexrad { store.radar.switchProvider(.nexrad) }
         log("done: " + counts.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))
         log("growth by action (MB, net): " + growth.sorted { $0.value > $1.value }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))
-        log("memory: end=\(footprintMB())MB peak=\(peakMB)MB")
+        log("memory: end=\(MemoryFootprint.megabytes())MB peak=\(peakMB)MB")
         log("STRESS OK (no crash)")
         try? await Task.sleep(for: .seconds(1))
         if UserDefaults.standard.bool(forKey: "SkylineStressQuit") { NSApp.terminate(nil) }

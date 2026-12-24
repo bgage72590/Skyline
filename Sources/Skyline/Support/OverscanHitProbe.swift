@@ -63,7 +63,7 @@ enum OverscanHitProbe {
         // phases). Combined with hitOK/!steals this proves the map is out of the hit path while
         // the forecast still scrolls. Never call scrollWheel on a random hit view — NSResponder
         // forwards up the chain and can reach MKMapView even when hitTest excluded it.
-        ScrollProbe.pendingScrollToDaily = true
+        store.scrollToDailyRequest += 1
         try? await Task.sleep(for: .seconds(1.5))
 
         let regionAfter = container.map.region

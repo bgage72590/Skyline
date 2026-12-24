@@ -4,36 +4,103 @@ import Foundation
 /// sit in a dictionary of optionals; packed, it takes about 270 bytes. Nothing is rounded, and a city's records come
 /// back in the order they were added.
 ///
+/// When backed by a per-city shard cache (`loadOrBuild`), only tiny per-city metadata (`count`, `earliestIssued`)
+/// stays resident at idle, while individual city arrays load on demand from raw binary shards and are released
+/// immediately after use or via `evictResident()`. `verified.jsonl` remains the source of truth on disk.
+///
 /// A value type, so a copy can be read off the verifier's actor while the actor adds to its own.
 struct VerifiedHistory: Sendable {
-    private var cities: [String: City] = [:]
+    private struct CityMeta: Codable, Sendable, Equatable {
+        var count: Int
+        var earliestIssued: Double?
+    }
 
-    var count: Int { cities.values.reduce(0) { $0 + $1.masks.count } }
+    private struct ShardManifest: Codable, Sendable {
+        var version: Int = 1
+        var jsonlSize: UInt64
+        var jsonlMtime: Double
+        var cutoff: Double
+        var cities: [String: CityMeta]
+    }
+
+    private var resident: [String: City] = [:]
+    private var meta: [String: CityMeta] = [:]
+    /// Keys whose records exist only in memory (e.g. test-seeded via `seedVerified`); never evicted to disk.
+    private var unpersistedKeys: Set<String> = []
+    private var shardDirectory: URL?
+    private var sourceJSONL: URL?
+    private var manifestCutoff: Double = 0
+
+    var count: Int { meta.values.reduce(0) { $0 + $1.count } }
     /// The cities with records, in a fixed order.
-    var keys: [String] { cities.keys.sorted() }
+    var keys: [String] { meta.keys.sorted() }
+    /// Number of cities currently holding packed arrays in memory (exposed for tests/diagnostics).
+    var residentCityCount: Int { resident.count }
 
-    func count(for key: String) -> Int { cities[key]?.masks.count ?? 0 }
+    func count(for key: String) -> Int { meta[key]?.count ?? 0 }
 
     mutating func append(_ record: VerifiedRecord) {
-        cities[record.r.loc, default: City()].append(record)
+        let key = record.r.loc
+        var city = cityForMutation(key)
+        city.append(record)
+        storeMutatedCity(city, for: key)
+    }
+
+    /// Appends an in-memory-only record (for test seeding) that is never written to shards or evicted.
+    mutating func appendInMemoryOnly(_ record: VerifiedRecord) {
+        let key = record.r.loc
+        var city = cityForMutation(key)
+        unpersistedKeys.insert(key)
+        city.append(record)
+        resident[key] = city
+        meta[key] = CityMeta(count: city.masks.count, earliestIssued: city.earliestIssued?.timeIntervalSinceReferenceDate)
+    }
+
+    /// Streams one city's records without allocating an intermediate `[VerifiedRecord]` array.
+    func forEach(for key: String, since: Date = .distantPast, _ body: (VerifiedRecord) -> Void) {
+        guard meta[key] != nil, let city = cityForRead(key) else { return }
+        city.forEach(loc: key, since: since, body)
+    }
+
+    /// Streams all cities' records in deterministic key order, one city at a time.
+    func forEachAll(_ body: (VerifiedRecord) -> Void) {
+        for key in keys {
+            forEach(for: key, body)
+        }
     }
 
     /// One city's records, all of them or those valid from `since` on.
     func records(for key: String, since: Date = .distantPast) -> [VerifiedRecord] {
-        cities[key]?.records(loc: key, since: since) ?? []
+        guard meta[key] != nil, let city = cityForRead(key) else { return [] }
+        return city.records(loc: key, since: since)
+    }
+
+    /// Cross-Mac collapsed records for scoring, streamed directly from the packed city without allocating an
+    /// uncollapsed `[VerifiedRecord]` array first.
+    func collapsedForScoring(for key: String) -> [VerifiedRecord] {
+        guard meta[key] != nil, let city = cityForRead(key) else { return [] }
+        return AccuracySync.collapsedForScoring { yield in
+            city.forEach(loc: key, since: .distantPast, yield)
+        }
     }
 
     /// The newest `limit` records of all cities valid from `since` on, plus any others valid in the oldest hour of those.
     func newest(_ limit: Int, since: Date) -> [VerifiedRecord] {
         var from = since
-        let hours = cities.values.flatMap { $0.validTimes(from: since) }
+        var hours: [Double] = []
+        for key in keys {
+            guard let city = cityForRead(key) else { continue }
+            hours.append(contentsOf: city.validTimes(from: since))
+        }
         if hours.count > limit, limit > 0 {
             from = Date(timeIntervalSinceReferenceDate: hours.sorted()[hours.count - limit])
         }
         return keys.flatMap { records(for: $0, since: from) }
     }
 
-    func earliestIssued(for key: String) -> Date? { cities[key]?.earliestIssued }
+    func earliestIssued(for key: String) -> Date? {
+        meta[key]?.earliestIssued.map { Date(timeIntervalSinceReferenceDate: $0) }
+    }
 
     /// Drops records valid before `cutoff`.
     mutating func removeAll(validBefore cutoff: Date) {
@@ -47,11 +114,20 @@ struct VerifiedHistory: Sendable {
 
     private mutating func keep(_ wanted: (_ issued: Double, _ valid: Double) -> Bool) -> Set<String> {
         var changed = Set<String>()
-        for key in cities.keys {
-            guard let kept = cities[key]?.keeping(wanted) else { continue }
-            cities[key] = kept.masks.isEmpty ? nil : kept
+        for key in Array(meta.keys) {
+            let city = cityForMutation(key)
+            guard let kept = city.keeping(wanted) else { continue }
+            if kept.masks.isEmpty {
+                resident[key] = nil
+                meta[key] = nil
+                unpersistedKeys.remove(key)
+                removeShard(for: key)
+            } else {
+                storeMutatedCity(kept, for: key)
+            }
             changed.insert(key)
         }
+        if !changed.isEmpty { persistManifestIfBacked() }
         return changed
     }
 
@@ -69,12 +145,131 @@ struct VerifiedHistory: Sendable {
     mutating func merge(_ incoming: [VerifiedRecord]) -> Merged {
         var out = Merged()
         for (key, records) in Dictionary(grouping: incoming, by: \.r.loc) {
-            let (added, rewrote) = cities[key, default: City()].merge(records, loc: key)
+            var city = cityForMutation(key)
+            let (added, rewrote) = city.merge(records, loc: key)
             if rewrote { out.rewrote = true }
-            if rewrote || !added.isEmpty { out.cities.insert(key) }
+            if rewrote || !added.isEmpty {
+                out.cities.insert(key)
+                storeMutatedCity(city, for: key)
+            }
             out.added += added
         }
         return out
+    }
+
+    /// Forgets one city entirely (in-memory METAR weight inputs that no longer apply).
+    mutating func removeCity(_ key: String) {
+        resident[key] = nil
+        meta[key] = nil
+        unpersistedKeys.remove(key)
+        removeShard(for: key)
+    }
+
+    /// Releases all shard-backed cities' packed arrays from memory while keeping metadata and any unpersisted
+    /// (test-seeded) cities intact.
+    mutating func evictResident() {
+        guard shardDirectory != nil else { return }
+        if unpersistedKeys.isEmpty {
+            resident.removeAll(keepingCapacity: false)
+        } else {
+            for key in Array(resident.keys) where !unpersistedKeys.contains(key) {
+                resident[key] = nil
+            }
+        }
+    }
+
+    /// Updates the shard manifest's `verified.jsonl` file stamp after appending or rewriting `verified.jsonl`,
+    /// so the next launch can open directly from shards without re-parsing JSONL.
+    mutating func updateManifestStamp(for jsonlURL: URL, cutoff: Date) {
+        self.sourceJSONL = jsonlURL
+        self.manifestCutoff = cutoff.timeIntervalSinceReferenceDate
+        persistManifestIfBacked()
+    }
+
+    // MARK: - Shard backing helpers
+
+    private func cityForRead(_ key: String) -> City? {
+        if let city = resident[key] { return city }
+        guard let dir = shardDirectory else { return nil }
+        if let loaded = City.readBinary(from: Self.shardURL(for: key, in: dir)) {
+            return loaded
+        }
+        // Fault-tolerant fallback if a shard file was deleted externally: stream just this city from verified.jsonl.
+        if let jsonl = sourceJSONL, let rebuilt = Self.readSingleCity(key, from: jsonl, since: Date(timeIntervalSinceReferenceDate: manifestCutoff)) {
+            return rebuilt
+        }
+        return nil
+    }
+
+    private mutating func cityForMutation(_ key: String) -> City {
+        if let city = resident[key] { return city }
+        if let loaded = cityForRead(key) { return loaded }
+        return City()
+    }
+
+    private mutating func storeMutatedCity(_ city: City, for key: String) {
+        resident[key] = city
+        meta[key] = CityMeta(count: city.masks.count, earliestIssued: city.earliestIssued?.timeIntervalSinceReferenceDate)
+        if let dir = shardDirectory, !unpersistedKeys.contains(key) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = Self.shardURL(for: key, in: dir)
+            if !city.writeBinary(to: url) { try? FileManager.default.removeItem(at: url) }
+        }
+    }
+
+    private func removeShard(for key: String) {
+        guard let dir = shardDirectory else { return }
+        try? FileManager.default.removeItem(at: Self.shardURL(for: key, in: dir))
+    }
+
+    private func persistManifestIfBacked() {
+        guard let dir = shardDirectory, let jsonl = sourceJSONL, unpersistedKeys.isEmpty else { return }
+        let stamp = Self.fileStamp(for: jsonl)
+        let manifest = ShardManifest(
+            version: 1,
+            jsonlSize: stamp.size,
+            jsonlMtime: stamp.mtime,
+            cutoff: manifestCutoff,
+            cities: meta
+        )
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(manifest) {
+            try? data.write(to: dir.appendingPathComponent("manifest.json"), options: .atomic)
+        }
+    }
+
+    private static func fileStamp(for url: URL) -> (size: UInt64, mtime: Double) {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return (0, 0) }
+        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate ?? 0
+        return (size, mtime)
+    }
+
+    private static func shardURL(for key: String, in directory: URL) -> URL {
+        // Deterministic 64-bit FNV-1a hash so city coordinates/keys are safe filenames.
+        var hash: UInt64 = 14695981039346656037
+        for byte in key.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        return directory.appendingPathComponent(String(format: "%016llx.vbin", hash))
+    }
+
+    private static func readSingleCity(_ key: String, from url: URL, since cutoff: Date) -> City? {
+        guard let file = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        let newline = UInt8(ascii: "\n")
+        var city = City()
+        file.withUnsafeBytes { bytes in
+            for line in bytes.split(separator: newline) {
+                guard let record = try? decoder.decode(VerifiedRecord.self, from: Data(line)),
+                      record.r.loc == key,
+                      record.r.valid >= cutoff else { continue }
+                city.append(record)
+            }
+        }
+        return city.masks.isEmpty ? nil : city
     }
 }
 
@@ -101,6 +296,47 @@ extension VerifiedHistory {
             for line in kept { trimmed.append(contentsOf: line); trimmed.append(newline) }
             return trimmed
         }
+        return (history, trimmed)
+    }
+
+    /// Loads per-city binary shard metadata when `verified.jsonl` is unchanged since the last build (0 MB resident
+    /// heap, no JSON parsing), or streams `verified.jsonl` once to build per-city `.vbin` shards and immediately
+    /// evicts all resident city arrays.
+    static func loadOrBuild(jsonlURL: URL, shardDirectory: URL, since cutoff: Date) -> (history: VerifiedHistory, trimmed: Data?) {
+        let fm = FileManager.default
+        let stamp = fileStamp(for: jsonlURL)
+        let manifestURL = shardDirectory.appendingPathComponent("manifest.json")
+        if let data = try? Data(contentsOf: manifestURL),
+           let manifest = try? JSONDecoder().decode(ShardManifest.self, from: data),
+           manifest.version == 1,
+           manifest.jsonlSize == stamp.size,
+           abs(manifest.jsonlMtime - stamp.mtime) < 0.001,
+           abs(manifest.cutoff - cutoff.timeIntervalSinceReferenceDate) < 1 {
+            let allShardsExist = manifest.cities.keys.allSatisfy {
+                fm.fileExists(atPath: shardURL(for: $0, in: shardDirectory).path)
+            }
+            if allShardsExist {
+                var history = VerifiedHistory()
+                history.meta = manifest.cities
+                history.shardDirectory = shardDirectory
+                history.sourceJSONL = jsonlURL
+                history.manifestCutoff = manifest.cutoff
+                return (history, nil)
+            }
+        }
+
+        // Rebuild shards from verified.jsonl (source of truth).
+        var (history, trimmed) = read(jsonlURL, since: cutoff)
+        try? fm.createDirectory(at: shardDirectory, withIntermediateDirectories: true)
+        history.shardDirectory = shardDirectory
+        history.sourceJSONL = jsonlURL
+        history.manifestCutoff = cutoff.timeIntervalSinceReferenceDate
+        for (key, city) in history.resident {
+            let url = shardURL(for: key, in: shardDirectory)
+            if !city.writeBinary(to: url) { try? FileManager.default.removeItem(at: url) }
+        }
+        history.persistManifestIfBacked()
+        history.evictResident()
         return (history, trimmed)
     }
 }
@@ -188,13 +424,18 @@ private struct City {
                                              valid: Date(timeIntervalSinceReferenceDate: times[2 * row + 1]), f: f), o)
     }
 
-    func records(loc: String, since: Date = .distantPast) -> [VerifiedRecord] {
-        var out: [VerifiedRecord] = []
+    func forEach(loc: String, since: Date = .distantPast, _ body: (VerifiedRecord) -> Void) {
+        let cutoff = since.timeIntervalSinceReferenceDate
         var at = 0
         for row in masks.indices {
-            if times[2 * row + 1] >= since.timeIntervalSinceReferenceDate { out.append(record(row, valuesAt: at, loc: loc)) }
+            if times[2 * row + 1] >= cutoff { body(record(row, valuesAt: at, loc: loc)) }
             at += Self.numbers(in: masks[row])
         }
+    }
+
+    func records(loc: String, since: Date = .distantPast) -> [VerifiedRecord] {
+        var out: [VerifiedRecord] = []
+        forEach(loc: loc, since: since) { out.append($0) }
         return out
     }
 
@@ -259,5 +500,100 @@ private struct City {
         self = City()
         for (row, record) in all.enumerated() { append(changed[row] ?? record) }
         return (added, true)
+    }
+
+    // MARK: - Binary shard serialization (exact Double / UInt64 layout)
+
+    private static let binaryMagic: UInt32 = 0x56484331 // "VHC1"
+
+    func writeBinary(to url: URL) -> Bool {
+        let othersData: Data
+        if others.isEmpty {
+            othersData = Data()
+        } else {
+            guard let encoded = try? JSONEncoder().encode(others) else { return false }
+            othersData = encoded
+        }
+        let headerBytes = 5 * MemoryLayout<UInt32>.size
+        let timesBytes = times.count * MemoryLayout<Double>.size
+        let masksBytes = masks.count * MemoryLayout<UInt64>.size
+        let valuesBytes = values.count * MemoryLayout<Double>.size
+        var data = Data(capacity: headerBytes + timesBytes + masksBytes + valuesBytes + othersData.count)
+        func appendU32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        appendU32(Self.binaryMagic)
+        appendU32(UInt32(times.count))
+        appendU32(UInt32(masks.count))
+        appendU32(UInt32(values.count))
+        appendU32(UInt32(othersData.count))
+        times.withUnsafeBytes { data.append(contentsOf: $0) }
+        masks.withUnsafeBytes { data.append(contentsOf: $0) }
+        values.withUnsafeBytes { data.append(contentsOf: $0) }
+        if !othersData.isEmpty { data.append(othersData) }
+        do {
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    static func readBinary(from url: URL) -> City? {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+        let headerBytes = 5 * MemoryLayout<UInt32>.size
+        guard data.count >= headerBytes else { return nil }
+        return data.withUnsafeBytes { raw -> City? in
+            guard let base = raw.baseAddress else { return nil }
+            func readU32(_ index: Int) -> UInt32 {
+                var val: UInt32 = 0
+                memcpy(&val, base.advanced(by: index * 4), 4)
+                return UInt32(littleEndian: val)
+            }
+            guard readU32(0) == Self.binaryMagic else { return nil }
+            let timesCount = Int(readU32(1))
+            let masksCount = Int(readU32(2))
+            let valuesCount = Int(readU32(3))
+            let othersCount = Int(readU32(4))
+            guard timesCount == masksCount * 2 else { return nil }
+            let timesBytes = timesCount * MemoryLayout<Double>.size
+            let masksBytes = masksCount * MemoryLayout<UInt64>.size
+            let valuesBytes = valuesCount * MemoryLayout<Double>.size
+            let expected = headerBytes + timesBytes + masksBytes + valuesBytes + othersCount
+            guard data.count == expected else { return nil }
+
+            var city = City()
+            var offset = headerBytes
+            if timesCount > 0 {
+                city.times = Array(repeating: 0, count: timesCount)
+                _ = city.times.withUnsafeMutableBytes { dst in
+                    memcpy(dst.baseAddress!, base.advanced(by: offset), timesBytes)
+                }
+                offset += timesBytes
+            }
+            if masksCount > 0 {
+                city.masks = Array(repeating: 0, count: masksCount)
+                _ = city.masks.withUnsafeMutableBytes { dst in
+                    memcpy(dst.baseAddress!, base.advanced(by: offset), masksBytes)
+                }
+                offset += masksBytes
+            }
+            if valuesCount > 0 {
+                city.values = Array(repeating: 0, count: valuesCount)
+                _ = city.values.withUnsafeMutableBytes { dst in
+                    memcpy(dst.baseAddress!, base.advanced(by: offset), valuesBytes)
+                }
+                offset += valuesBytes
+            }
+            if othersCount > 0 {
+                let slice = Data(bytes: base.advanced(by: offset), count: othersCount)
+                guard let decoded = try? JSONDecoder().decode([Int: [String: SourceValues]].self, from: slice) else {
+                    return nil
+                }
+                city.others = decoded
+            }
+            return city
+        }
     }
 }

@@ -78,7 +78,9 @@ public actor BenchmarkStore {
     private let directory: URL
     private let client: HTTPClient
     private let now: @Sendable () -> Date
-    private var loaded = false
+    private var metadataLoaded = false
+    private var historyLoaded = false
+    private var didStartupMaintenance = false
     /// Files that don't match memory: rows were dropped, a line didn't decode, or the file isn't there yet.
     /// Only `prune` rewrites them. A dropped row that is read again after a crash is dropped again.
     private var stale: Set<String> = []
@@ -96,8 +98,8 @@ public actor BenchmarkStore {
     /// Compact training rows (Accuracy PR 2). Cap 200/city×target, 180 d, 2 MB hard ceiling.
     private var training: [TrainingRow] = []
     private var lastTrainingPruneAt: Date?
-    /// METAR→AdaptiveWeighting pairs (non-US only; never written to verified.jsonl).
-    private var metarVerified: [VerifiedRecord] = []
+    /// METAR→AdaptiveWeighting pairs (non-US only; never written to verified.jsonl), packed to save heap.
+    private var metarVerified = VerifiedHistory()
     /// Eagerly-loaded correction state (tiny); must not pull large jsonl history.
     private var correctionsFile = CorrectionsFile()
     private var correctionsLoaded = false
@@ -125,14 +127,36 @@ public actor BenchmarkStore {
     // MARK: Public API
 
     public func summary(for key: String) -> BenchmarkSummary? {
-        load()
+        loadMetadata()
+        // Summaries saved before `pairedHourly` existed get it from the one-time startup backfill, which reads the
+        // hourly pairs. Once that has run, a summary is answered from metadata alone.
+        if !didStartupMaintenance, summaries.isEmpty || summaries.values.contains(where: { $0.pairedHourly == nil }) {
+            load()
+        }
         return summaries[key]
     }
 
     public func station(for key: String) -> MetarStationPick? {
-        load()
+        loadMetadata()
         return meta[key]?.station
     }
+
+    /// Flushes any dirty history files and releases all 7 in-memory jsonl collections so idle heap drops near zero.
+    /// Metadata (`summaries`, `meta`, `global`, `metCache`, `correctionsFile`) stays resident.
+    public func releaseIdleHistory() {
+        guard historyLoaded else { return }
+        writeStale()
+        metars.removeAll(keepingCapacity: false)
+        dailyIssues.removeAll(keepingCapacity: false)
+        dailyObs.removeAll(keepingCapacity: false)
+        hourlyBench.removeAll(keepingCapacity: false)
+        metPending.removeAll(keepingCapacity: false)
+        training.removeAll(keepingCapacity: false)
+        metarVerified = VerifiedHistory()
+        historyLoaded = false
+    }
+
+    var isHistoryLoadedForTesting: Bool { historyLoaded }
 
     public func metarCount(for key: String) -> Int {
         load()
@@ -212,12 +236,12 @@ public actor BenchmarkStore {
 
     public func metarVerifiedCount(for key: String) -> Int {
         load()
-        return metarVerified.filter { $0.r.loc == key }.count
+        return metarVerified.count(for: key)
     }
 
     public func metarVerifiedRecords(for key: String) -> [VerifiedRecord] {
         load()
-        return metarVerified.filter { $0.r.loc == key }
+        return metarVerified.records(for: key)
     }
 
     public func distinctMetarDays(for key: String) -> Int {
@@ -269,9 +293,10 @@ public actor BenchmarkStore {
     public func reset() {
         assertOffMain()
         metars = []; dailyIssues = []; dailyObs = []; hourlyBench = []; metPending = []
-        training = []; metarVerified = []; metCache = [:]; summaries = [:]
+        training = []; metarVerified = VerifiedHistory(); metCache = [:]; summaries = [:]
         meta = [:]; global = GlobalMeta()
-        correctionsFile = CorrectionsFile(); correctionsLoaded = true; loaded = true
+        correctionsFile = CorrectionsFile(); correctionsLoaded = true
+        metadataLoaded = true; historyLoaded = true; didStartupMaintenance = true
         lastPruneAt = nil; lastTrainingPruneAt = nil; bytesWrittenSeam = 0
         stale = []
         for name in Self.fileNames {
@@ -282,13 +307,13 @@ public actor BenchmarkStore {
     // MARK: Fix 3 — US station seed helpers
 
     public func shouldSkipUSStationSeed(key: String, now: Date) -> Bool {
-        load()
+        loadMetadata()
         if let until = meta[key]?.noUSStationSeedUntil, now < until { return true }
         return false
     }
 
     public func noteUSStationSeedFailure(key: String, until: Date) {
-        load()
+        loadMetadata()
         meta[key, default: Meta()].noUSStationSeedUntil = until
         saveMeta()
     }
@@ -296,7 +321,7 @@ public actor BenchmarkStore {
     // MARK: Fix 4 — MET Norway pending
 
     public func metNorwayFetchedAt(for key: String) -> Date? {
-        load()
+        loadMetadata()
         return metCache[key]?.fetchedAt
     }
 
@@ -720,7 +745,7 @@ public actor BenchmarkStore {
     /// Tells which pairs hourly correction still learns from: the recent Skyline pairs of a city without a verified
     /// history. A US city learns from verified.jsonl instead, and its pairs here are only for the comparison.
     private func learningPairs(in cities: Set<String>) -> (BenchmarkHourlyPair) -> Bool {
-        let checkedByMetar = Set(metarVerified.map(\.r.loc))
+        let checkedByMetar = Set(metarVerified.keys)
         let learners = cities.filter { checkedByMetar.contains($0) || !AppliedTemperatureWeightStore.isUSALocationKey($0) }
         let since = now().addingTimeInterval(-Double(BenchmarkRetention.learningDays) * Self.secondsPerDay)
         return { $0.kind == .skyline && $0.valid >= since && learners.contains($0.loc) }
@@ -837,14 +862,18 @@ public actor BenchmarkStore {
         assertOffMain()
         struct K: Hashable { var loc: String; var issued: Date; var valid: Date }
         let cities = Set(rows.map(\.r.loc))
-        var seen = Set(metarVerified.lazy.filter { cities.contains($0.r.loc) }
-            .map { K(loc: $0.r.loc, issued: $0.r.issued, valid: $0.r.valid) })
+        var seen = Set<K>()
+        for city in cities {
+            metarVerified.forEach(for: city) { rec in
+                seen.insert(K(loc: rec.r.loc, issued: rec.r.issued, valid: rec.r.valid))
+            }
+        }
         let fresh = rows.filter {
             $0.r.leadHours >= BiasCorrection.minLeadHoursForLearning
                 && seen.insert(K(loc: $0.r.loc, issued: $0.r.issued, valid: $0.r.valid)).inserted
         }
         guard !fresh.isEmpty else { return }
-        metarVerified.append(contentsOf: fresh)
+        for rec in fresh { metarVerified.append(rec) }
         append(fresh, to: "metar-verified.jsonl")
         pruneIfDue()
     }
@@ -1212,7 +1241,7 @@ public actor BenchmarkStore {
         keep(&dailyIssues, in: "daily-issues.jsonl") { $0.issued >= cutoff }
         keep(&dailyObs, in: "daily-obs.jsonl") { $0.localDay >= cutoff }
         keep(&hourlyBench, in: "hourly.jsonl") { $0.valid >= cutoff }
-        keep(&metarVerified, in: "metar-verified.jsonl") { $0.r.valid >= cutoff }
+        keepMetarVerified { $0.r.valid >= cutoff }
         // DST daily-date compat: drop pre-ship skewed issue days (and their daily training rows). It compares the
         // days of one issue, so it goes before any of them is dropped as replaced.
         applyDSTDailyDateCompatScrub()
@@ -1224,7 +1253,7 @@ public actor BenchmarkStore {
         cap(&dailyIssues, in: "daily-issues.jsonl", per: \.loc, time: \.issued)
         cap(&dailyObs, in: "daily-obs.jsonl", per: \.loc, time: \.localDay)
         cap(&hourlyBench, in: "hourly.jsonl", per: { "\($0.loc)|\($0.kind.rawValue)" }, time: \.valid)
-        cap(&metarVerified, in: "metar-verified.jsonl", per: \.r.loc, time: \.r.valid)
+        capMetarVerified()
         pruneMetPending()
         writeStale()
         trimToSize(learning: learning, at: stamp)
@@ -1244,8 +1273,11 @@ public actor BenchmarkStore {
         let pairSize = rowSize("hourly.jsonl", hourlyBench.count)
         let stationRows = BenchmarkRetention.Kind(
             ages: metars.map { age($0.time) }, bytesPerRow: rowSize("metars.jsonl", metars.count), neededDays: 8, leastDays: 3)
+        var checkedAges: [Int] = []
+        checkedAges.reserveCapacity(metarVerified.count)
+        metarVerified.forEachAll { checkedAges.append(age($0.r.valid)) }
         let checkedRows = BenchmarkRetention.Kind(
-            ages: metarVerified.map { age($0.r.valid) },
+            ages: checkedAges,
             bytesPerRow: rowSize("metar-verified.jsonl", metarVerified.count), neededDays: 10)
         let learningRows = BenchmarkRetention.Kind(
             ages: hourlyBench.filter(learning).map { age($0.valid) }, bytesPerRow: pairSize,
@@ -1256,7 +1288,7 @@ public actor BenchmarkStore {
         let room = Double(Self.maxTotalBytes) * BenchmarkRetention.lowWater - Double(total - trimmed)
         let window = BenchmarkRetention.window(for: [stationRows, checkedRows, learningRows, comparisonRows], room: room)
         keep(&metars, in: "metars.jsonl") { age($0.time) < stationRows.days(window) }
-        keep(&metarVerified, in: "metar-verified.jsonl") { age($0.r.valid) < checkedRows.days(window) }
+        keepMetarVerified { age($0.r.valid) < checkedRows.days(window) }
         keep(&hourlyBench, in: "hourly.jsonl") {
             age($0.valid) < (learning($0) ? learningRows : comparisonRows).days(window)
         }
@@ -1307,18 +1339,10 @@ public actor BenchmarkStore {
         #endif
     }
 
-    private func load() {
-        guard !loaded else { return }
-        loaded = true
+    private func loadMetadata() {
+        guard !metadataLoaded else { return }
+        metadataLoaded = true
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        metars = readAll(MetarObservationRecord.self, from: "metars.jsonl")
-        dailyIssues = readAll(DailyForecastIssue.self, from: "daily-issues.jsonl")
-        dailyObs = readAll(DailyObservedExtremes.self, from: "daily-obs.jsonl")
-        hourlyBench = readAll(BenchmarkHourlyPair.self, from: "hourly.jsonl")
-        metPending = readAll(MetPendingSample.self, from: "met-pending.jsonl")
-        training = readAll(TrainingRow.self, from: "training.jsonl")
-        metarVerified = readAll(VerifiedRecord.self, from: "metar-verified.jsonl")
-        dropRepeatedRows()
         if let data = try? Data(contentsOf: directory.appendingPathComponent("meta.json")),
            let m = try? Self.decoder.decode([String: Meta].self, from: data) { meta = m }
         if let data = try? Data(contentsOf: directory.appendingPathComponent("global.json")),
@@ -1327,12 +1351,75 @@ public actor BenchmarkStore {
            let c = try? Self.decoder.decode([String: MetNorwayCacheEntry].self, from: data) { metCache = c }
         if let data = try? Data(contentsOf: directory.appendingPathComponent("summaries.json")),
            let s = try? Self.decoder.decode([String: BenchmarkSummary].self, from: data) { summaries = s }
-        applyDSTDailyDateCompatScrub()
-        pruneTrainingIfDue(force: true)
-        if stale.isEmpty { pruneIfDue() } else { prune() }
-        // 147 summaries omit pairedHourly. Rebuild from hourly pairs already on disk so the
-        // comparison box does not stay hidden until the next observation.
-        backfillPairedHourlyIfNeeded()
+    }
+
+    private func load() {
+        loadMetadata()
+        guard !historyLoaded else { return }
+        historyLoaded = true
+        metars = readAll(MetarObservationRecord.self, from: "metars.jsonl")
+        dailyIssues = readAll(DailyForecastIssue.self, from: "daily-issues.jsonl")
+        dailyObs = readAll(DailyObservedExtremes.self, from: "daily-obs.jsonl")
+        hourlyBench = readAll(BenchmarkHourlyPair.self, from: "hourly.jsonl")
+        metPending = readAll(MetPendingSample.self, from: "met-pending.jsonl")
+        training = readAll(TrainingRow.self, from: "training.jsonl")
+        metarVerified = readPackedVerified(from: "metar-verified.jsonl")
+        if !didStartupMaintenance {
+            didStartupMaintenance = true
+            dropRepeatedRows()
+            applyDSTDailyDateCompatScrub()
+            pruneTrainingIfDue(force: true)
+            if stale.isEmpty { pruneIfDue() } else { prune() }
+            // 147 summaries omit pairedHourly. Rebuild from hourly pairs already on disk so the
+            // comparison box does not stay hidden until the next observation.
+            backfillPairedHourlyIfNeeded()
+        }
+    }
+
+    private func readPackedVerified(from name: String) -> VerifiedHistory {
+        var history = VerifiedHistory()
+        let url = directory.appendingPathComponent(name)
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return history }
+        let lines = data.split(separator: UInt8(ascii: "\n"))
+        var decoded = 0
+        for line in lines {
+            if let rec = try? Self.decoder.decode(VerifiedRecord.self, from: Data(line)) {
+                history.append(rec)
+                decoded += 1
+            }
+        }
+        if decoded < lines.count { stale.insert(name) }
+        return history
+    }
+
+    private func keepMetarVerified(where passes: (VerifiedRecord) -> Bool) {
+        let before = metarVerified.count
+        var rebuilt = VerifiedHistory()
+        metarVerified.forEachAll { rec in
+            if passes(rec) { rebuilt.append(rec) }
+        }
+        guard rebuilt.count != before else { return }
+        metarVerified = rebuilt
+        stale.insert("metar-verified.jsonl")
+    }
+
+    private func capMetarVerified() {
+        let limit = BenchmarkStore.maxRecordsPerCity
+        var changed = false
+        var rebuilt = VerifiedHistory()
+        for key in metarVerified.keys {
+            let count = metarVerified.count(for: key)
+            if count <= limit {
+                metarVerified.forEach(for: key) { rebuilt.append($0) }
+            } else {
+                changed = true
+                let kept = metarVerified.records(for: key).sorted { $0.r.valid < $1.r.valid }.suffix(limit)
+                for rec in kept { rebuilt.append(rec) }
+            }
+        }
+        guard changed else { return }
+        metarVerified = rebuilt
+        stale.insert("metar-verified.jsonl")
     }
 
     /// One-time upgrade: any summary still missing `pairedHourly`, or hourly pairs with no such summary.
@@ -1361,7 +1448,7 @@ public actor BenchmarkStore {
         keep(&training, in: "training.jsonl") { trained.insert($0.key).inserted }
         struct K: Hashable { var loc: String; var issued: Date; var valid: Date }
         var checked = Set<K>()
-        keep(&metarVerified, in: "metar-verified.jsonl") {
+        keepMetarVerified {
             checked.insert(K(loc: $0.r.loc, issued: $0.r.issued, valid: $0.r.valid)).inserted
         }
     }
@@ -1447,7 +1534,15 @@ public actor BenchmarkStore {
         write(hourlyBench, "hourly.jsonl")
         write(metPending, "met-pending.jsonl")
         write(training, "training.jsonl")
-        write(metarVerified, "metar-verified.jsonl")
+        if stale.contains("metar-verified.jsonl") && (wanted == nil || wanted == "metar-verified.jsonl") {
+            stale.remove("metar-verified.jsonl")
+            var out = Data()
+            metarVerified.forEachAll { item in
+                guard let d = try? Self.encoder.encode(item) else { return }
+                out.append(d); out.append(UInt8(ascii: "\n"))
+            }
+            try? out.write(to: directory.appendingPathComponent("metar-verified.jsonl"), options: .atomic)
+        }
     }
 
     private func saveMeta() {

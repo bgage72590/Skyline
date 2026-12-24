@@ -261,6 +261,8 @@ struct ForecastColumn: View {
 
     var body: some View {
         let units = store.units
+        // Read here so this body is what observes it; it changes only when a scroll is asked for.
+        let scrollRequest = store.scrollToDailyRequest
         ScrollViewReader { proxy in
         ScrollView {
             LazyVStack(spacing: 14, pinnedViews: [.sectionHeaders]) {
@@ -319,19 +321,12 @@ struct ForecastColumn: View {
             .onGeometryChange(for: CGFloat.self) { $0.frame(in: .scrollView).minY } action: { ScrollProbe.heroMinY = $0 }
         }
         .scrollIndicators(.never)
+        // A one-shot scroll request arrives as a change, so nothing here waits in a loop for one.
+        .onChange(of: scrollRequest) { _, _ in
+            proxy.scrollTo(ScrollProbe.dailyID, anchor: .top)
+        }
         .task {
-            // Serve overscan hit-test scroll requests; also run the optional scroll-preservation QA.
-            // QA hook `-SkylineScrollToCard outlook|notes`: brings that card on screen after ~3 s.
-            let card = UserDefaults.standard.string(forKey: "SkylineScrollToCard")
-            for i in 0..<120 { // ~30 s
-                if i == 12, let card { proxy.scrollTo("forecast-\(card)", anchor: .center) }
-                if ScrollProbe.pendingScrollToDaily {
-                    ScrollProbe.pendingScrollToDaily = false
-                    proxy.scrollTo(ScrollProbe.dailyID, anchor: .top)
-                }
-                try? await Task.sleep(for: .milliseconds(250))
-                if Task.isCancelled { break }
-            }
+            // QA hooks only. Without their launch arguments this ends at once.
             await ScrollProbe.runIfRequested(store: store, report: report, proxy: proxy)
         }
         }
@@ -343,20 +338,21 @@ struct ForecastColumn: View {
 /// QA hook `-SkylineScrollTest YES`: scrolls the forecast column to the 10-day card, opens and closes a
 /// day's detail, expands and collapses the radar, and prints the offset before/after each step
 /// (`[scrolltest] … PASS|FAIL`). With `-SkylineStressQuit YES` it quits afterwards. Inert otherwise.
+/// QA hook `-SkylineScrollToCard outlook|notes|models`: brings that card on screen after ~3 s.
 @MainActor
 enum ScrollProbe {
     static let dailyID = "forecast-daily"
     /// Hero's minY in the scroll view's coordinate space (= −offset). Plain static; never observed.
     static var heroMinY: CGFloat = 0
-    /// Set by OverscanHitProbe; ForecastColumn scrolls to the 10-day card once, then clears it.
-    static var pendingScrollToDaily = false
     private static var ran = false
 
+    /// Runs once for each forecast column that appears. Neither hook asked for: returns without waiting.
     static func runIfRequested(store: WeatherStore, report: WeatherReport, proxy: ScrollViewProxy) async {
-        // Serve a one-shot scroll request from the overscan hit-test probe (no observed state).
-        if pendingScrollToDaily {
-            pendingScrollToDaily = false
-            proxy.scrollTo(dailyID, anchor: .top)
+        if let card = UserDefaults.standard.string(forKey: "SkylineScrollToCard") {
+            try? await Task.sleep(for: .seconds(3))
+            // A column replaced meanwhile (another city, wide↔narrow) has a task of its own.
+            guard !Task.isCancelled else { return }
+            proxy.scrollTo("forecast-\(card)", anchor: .center)
         }
         guard UserDefaults.standard.bool(forKey: "SkylineScrollTest"), !ran else { return }
         func log(_ s: String) { print("[scrolltest] \(s)"); fflush(stdout) }

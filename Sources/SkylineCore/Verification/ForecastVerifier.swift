@@ -84,7 +84,9 @@ public actor ForecastVerifier {
     private var historyHold: (@Sendable () async -> Void)?
     /// How far back `verified` was last cut.
     private var historyCutoff = Date.distantPast
-    private var pending: [ForecastRecord] = []
+    /// ~4.5 days of 3-hourly, 21-lead issuances waiting per city (21 × 8 × 4.5 ≈ 756).
+    static let maxPendingPerCity = 750
+    private var pending = PendingHistory()
     private var verified = VerifiedHistory()
     private var meta: [String: Meta] = [:]
     private var cachedScores: [String: AccuracyScorer.Scores] = [:]
@@ -108,8 +110,10 @@ public actor ForecastVerifier {
     /// Ready, switch on, but this key's offsets never landed (the first kick was lost).
     private static let lostCorrectionsKickRetry: TimeInterval = 10 * 60
     private var cachedStatuses: [String: [CorrectionStatus]] = [:]
-    /// In-memory METAR→weights inputs (never verified.jsonl). Populated by runMeasurement.
-    private var metarWeightInputs: [String: [VerifiedRecord]] = [:]
+    /// In-memory METAR→weights inputs (never verified.jsonl), packed like the verified history. Filled by
+    /// runMeasurement and the test seam, and read by every weights path, including the synchronous
+    /// `weightsIfLoaded`, which can't ask the benchmark store.
+    private var metarWeightInputs = VerifiedHistory()
     private var metarWeightEligible: Set<String> = []
     /// Whether `cachedWeights[key]` was computed with the METAR merge; a mismatch (e.g. switch OFF) recomputes (H2).
     private var cachedWeightsMerged: [String: Bool] = [:]
@@ -198,11 +202,8 @@ public actor ForecastVerifier {
         let t = issued
         pending.append(contentsOf: records)
         // Cap: never keep more than ~4 days of issuances waiting per location.
-        let mine = pending.filter { $0.loc == key }
-        if mine.count > 3000 {
-            let drop = Set(mine.sorted { $0.valid < $1.valid }.prefix(mine.count - 3000).map { $0 })
-            pending.removeAll { drop.contains($0) }
-            writeAll(pending, to: "pending.jsonl")
+        if pending.capCity(key, limit: Self.maxPendingPerCity) {
+            writePending()
         } else {
             append(records, to: "pending.jsonl")
         }
@@ -223,7 +224,7 @@ public actor ForecastVerifier {
 
         let t = now()
         if let last = meta[key]?.lastObsCheck, t.timeIntervalSince(last) < Self.observationInterval { return }
-        let due = pending.filter { $0.loc == key && $0.valid <= t.addingTimeInterval(-20 * 60) }
+        let due = pending.records(for: key, validAtOrBefore: t.addingTimeInterval(-20 * 60))
         guard !due.isEmpty else { return }
         meta[key, default: Meta()].lastObsCheck = t
         // Never start a fresh stations GET while a launch seed for this key is in flight.
@@ -248,22 +249,24 @@ public actor ForecastVerifier {
     private func pairPending(with obs: [StationObservation], key: String) {
         let t = now()
         var newPairs: [VerifiedRecord] = []
-        var keep: [ForecastRecord] = []
         let latest = obs.map(\.time).max() ?? .distantPast
-        for r in pending {
-            guard r.loc == key, r.valid <= t.addingTimeInterval(-20 * 60) else { keep.append(r); continue }
+        let dueCutoff = t.addingTimeInterval(-20 * 60)
+        let expiryCutoff = t.addingTimeInterval(-36 * 3600)
+        let pendingChanged = pending.filterCity(key) { r in
+            guard r.valid <= dueCutoff else { return true }
             if r.valid <= latest, let o = ObservationAggregator.observe(obs, validTime: r.valid) {
                 newPairs.append(VerifiedRecord(r, o))
-            } else if r.valid > t.addingTimeInterval(-36 * 3600) {
-                keep.append(r) // observations may still arrive
+                return false
             }
+            return r.valid > expiryCutoff // observations may still arrive
         }
-        pending = keep
-        writeAll(pending, to: "pending.jsonl")
+        if pendingChanged { writePending() }
         if !newPairs.isEmpty {
             forgetOldHistory()
             for pair in newPairs { verified.append(pair) }
             append(newPairs, to: "verified.jsonl")
+            verified.updateManifestStamp(for: directory.appendingPathComponent("verified.jsonl"), cutoff: historyCutoff)
+            verified.evictResident()
             unsyncedPairs += newPairs.count
             notePairs(key)
         }
@@ -337,12 +340,12 @@ public actor ForecastVerifier {
     /// too. Learning starts over (neutral weights until 3 days are collected again).
     /// Accuracy PR 2 (B15): also clears benchmark/, corrections, training, metar-verified, and caches.
     public func reset() async {
-        pending = []; verified = VerifiedHistory(); meta = [:]; cachedScores = [:]; cachedWeights = [:]
+        pending = PendingHistory(); verified = VerifiedHistory(); meta = [:]; cachedScores = [:]; cachedWeights = [:]
         cachedWeightsMerged = [:]; cachedAppliedDay = [:]
         appliedTemperature = AppliedTemperatureWeightStore()
         cachedOffsets = [:]; cachedTod = [:]; cachedStatuses = [:]; correctionsReady = false
         lastCorrectionsKick = [:]
-        metarWeightInputs = [:]; metarWeightEligible = []
+        metarWeightInputs = VerifiedHistory(); metarWeightEligible = []
         heldOutPools = [:]
         lastNWSObs = [:]
         clearPopLearning()
@@ -350,7 +353,7 @@ public actor ForecastVerifier {
         stateLoaded = true
         historyLoaded = true
         historyReading = nil
-        for name in ["pending.jsonl", "verified.jsonl", "meta.json", AppliedTemperatureWeightStore.fileName] {
+        for name in ["pending.jsonl", "verified.jsonl", "meta.json", "verified-shards", AppliedTemperatureWeightStore.fileName] {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
         }
         await benchmark.reset()
@@ -409,8 +412,9 @@ public actor ForecastVerifier {
         if let incoming = file.reset?.clamped(now: t), AccuracyReset.winner(accuracyReset, incoming) != accuracyReset {
             accuracyReset = incoming
             saveResetAt()
-            pending.removeAll { $0.issued < incoming.at }
-            writeAll(pending, to: "pending.jsonl")
+            if pending.removeAll(issuedBefore: incoming.at) {
+                writePending()
+            }
             for key in meta.keys {
                 if let f = meta[key]?.firstIssued, f < incoming.at { meta[key]?.firstIssued = nil }
             }
@@ -429,9 +433,12 @@ public actor ForecastVerifier {
         cities.formUnion(merged.cities)
         if resetWon || dropped || merged.rewrote {
             writeVerified()
+            verified.updateManifestStamp(for: directory.appendingPathComponent("verified.jsonl"), cutoff: historyCutoff)
         } else if !merged.added.isEmpty {
             append(merged.added, to: "verified.jsonl")
+            verified.updateManifestStamp(for: directory.appendingPathComponent("verified.jsonl"), cutoff: historyCutoff)
         }
+        verified.evictResident()
         if resetWon {
             cachedScores = [:]; cachedWeights = [:]
             heldOutPools = [:]
@@ -467,14 +474,31 @@ public actor ForecastVerifier {
     /// `timeZoneIdentifier`, when passed, is the city zone for the rate-limit calendar day.
     public func weights(_ key: String, timeZoneIdentifier: String? = nil) async -> BlendWeights {
         await loadHistory()
-        return learnedWeights(key, timeZoneIdentifier: timeZoneIdentifier)
+        let extra = await metarExtraForWeights(key, timeZoneIdentifier: timeZoneIdentifier)
+        return learnedWeights(key, timeZoneIdentifier: timeZoneIdentifier, metarExtra: extra)
     }
 
-    private func learnedWeights(_ key: String, timeZoneIdentifier: String? = nil) -> BlendWeights {
+    /// Loads METAR→weights inputs on demand only when `cachedWeights[key]` would be recomputed, so `ForecastVerifier`
+    /// does not retain a duplicate per-city `[VerifiedRecord]` array after weights are computed.
+    private func metarExtraForWeights(_ key: String, timeZoneIdentifier: String? = nil) async -> [VerifiedRecord]? {
+        if metarWeightInputs.count(for: key) > 0 { return metarWeightInputs.records(for: key) }
+        guard BiasCorrection.Switch.isEnabled(), metarWeightEligible.contains(key) else { return nil }
+        if let timeZoneIdentifier { statusTimeZoneIdentifier[key] = timeZoneIdentifier }
+        let usa = AppliedTemperatureWeightStore.isUSALocationKey(key)
+        let dayStamp = usa ? appliedLocalDay(for: key) : ""
+        if cachedWeights[key] != nil, (cachedWeightsMerged[key] ?? false) == true,
+           !usa || cachedAppliedDay[key] == dayStamp { return nil }
+        let rows = await benchmark.metarVerifiedRecords(for: key)
+        await benchmark.releaseIdleHistory()
+        return rows
+    }
+
+    private func learnedWeights(_ key: String, timeZoneIdentifier: String? = nil,
+                                metarExtra: [VerifiedRecord]? = nil) -> BlendWeights {
         if let timeZoneIdentifier { statusTimeZoneIdentifier[key] = timeZoneIdentifier }
         // Accuracy PR 2 (B17): non-US METAR pairs feed AdaptiveWeighting inputs when gated.
         // US cities stay byte-identical (no merge).
-        let extra = metarWeightInputs[key] ?? []
+        let extra = metarExtra ?? metarWeightInputs.records(for: key)
         let merge = BiasCorrection.Switch.isEnabled() && metarWeightEligible.contains(key) && !extra.isEmpty
         let usa = AppliedTemperatureWeightStore.isUSALocationKey(key)
         let dayStamp = usa ? appliedLocalDay(for: key) : ""
@@ -483,7 +507,7 @@ public actor ForecastVerifier {
         if let w = cachedWeights[key], (cachedWeightsMerged[key] ?? false) == merge,
            !usa || cachedAppliedDay[key] == dayStamp { return w }
         // Learn from every member's full record (see `dedupingNOAAFamily(dropDuplicates:)`); display stays de-duplicated.
-        var records = AccuracySync.collapsedForScoring(verified.records(for: key))
+        var records = verified.collapsedForScoring(for: key)
         if merge {
             records = AccuracySync.collapsedForScoring(records + extra)
         }
@@ -530,8 +554,8 @@ public actor ForecastVerifier {
 
     private func rrfsDistinctDays(_ key: String) -> Int {
         var days = Set<Int>()
-        for rec in verified.records(for: key) {
-            guard rec.r.values(.rrfs)?.t != nil || rec.r.values(.rrfs)?.p != nil else { continue }
+        verified.forEach(for: key) { rec in
+            guard rec.r.values(.rrfs)?.t != nil || rec.r.values(.rrfs)?.p != nil else { return }
             days.insert(Int(rec.r.valid.timeIntervalSince1970 / 86400))
         }
         return days.count
@@ -727,10 +751,11 @@ public actor ForecastVerifier {
         let winner = candidates.min { ($0.tempMAE ?? .infinity) < ($1.tempMAE ?? .infinity) }
         let days = m?.firstIssued.map { t.timeIntervalSince($0) / 86400 } ?? 0
         // "Ready" means exactly "the learned weights are in use" (same thresholds, same weighted n).
-        let w = learnedWeights(key)
+        let extra = await metarExtraForWeights(key)
+        let w = learnedWeights(key, metarExtra: extra)
         let temperatureReady = w.multipliers[.temperature]?.values.contains { !$0.isEmpty } == true
         return AccuracyReport(status: temperatureReady ? .ready : .collecting, daysCollected: days, verifiedPairs: s.pairs,
-                              pendingForecasts: pending.filter { $0.loc == key }.count,
+                              pendingForecasts: pending.count(for: key),
                               stationID: m?.stationID, stationName: m?.stationName,
                               overall: s.overall, byBucket: s.byBucket,
                               recentWinner: winner?.source, recentWinnerMAE: winner?.tempMAE,
@@ -754,9 +779,34 @@ public actor ForecastVerifier {
         guard enabled else { return summary }
         await loadHistory()
         let stored = await benchmark.hourlyPairs(for: key)
-        summary.pairedHourly = Self.derivedPairedHourly(stored: stored, verified: verified.records(for: key),
+        summary.pairedHourly = Self.derivedPairedHourly(stored: stored, verified: verified,
                                                         key: key, now: now())
+        await benchmark.releaseIdleHistory()
         return summary
+    }
+
+    /// Display-only pairing streamed directly from packed history without unpacking all records into an array.
+    static func derivedPairedHourly(stored: [BenchmarkHourlyPair], verified: VerifiedHistory,
+                                    key: String, now: Date) -> PairedHourly {
+        let cutoff = now.addingTimeInterval(-BenchmarkStore.retentionDays * 86400)
+        var derived: [BenchmarkHourlyPair] = []
+        verified.forEach(for: key, since: cutoff) { rec in
+            guard let observed = rec.o.t else { return }
+            if let forecast = rec.r.values(.blend)?.t {
+                derived.append(BenchmarkHourlyPair(loc: key, issued: rec.r.issued, valid: rec.r.valid,
+                                                   kind: .skyline, forecastC: forecast, observedC: observed,
+                                                   uncorrectedC: forecast))
+            }
+            if let forecast = rec.r.values(.nws)?.t {
+                derived.append(BenchmarkHourlyPair(loc: key, issued: rec.r.issued, valid: rec.r.valid,
+                                                   kind: .nws, forecastC: forecast, observedC: observed))
+            }
+            if let forecast = rec.r.values(.bestMatch)?.t {
+                derived.append(BenchmarkHourlyPair(loc: key, issued: rec.r.issued, valid: rec.r.valid,
+                                                   kind: .bestMatch, forecastC: forecast, observedC: observed))
+            }
+        }
+        return BenchmarkScorer.pairedHourly(stored + derived, loc: key)
     }
 
     /// Display-only pairing from history the caller already holds. No file read and no write.
@@ -823,7 +873,7 @@ public actor ForecastVerifier {
         if let newest = obs.map(\.time).max() {
             // A temperature has to be this close to the valid time, so later hours can't have one yet.
             let reach = newest.addingTimeInterval(ObservationAggregator.instantTolerance)
-            for r in pending where r.loc == key && r.valid <= reach {
+            for r in pending.records(for: key, validAtOrBefore: reach) {
                 guard let o = ObservationAggregator.observe(obs, validTime: r.valid), let ot = o.t else { continue }
                 checked.insert(PendingHour(issued: r.issued, valid: r.valid))
                 if let bt = r.values(.blend)?.t {
@@ -866,27 +916,32 @@ public actor ForecastVerifier {
             let days = await benchmark.distinctMetarDays(for: key)
             if siting, days >= 7 {
                 metarWeightEligible.insert(key)
-                metarWeightInputs[key] = await benchmark.metarVerifiedRecords(for: key)
+                metarWeightInputs.removeCity(key)
                 cachedWeights[key] = nil
                 invalidatePopCaches(key)
+                let extra = await benchmark.metarVerifiedRecords(for: key)
+                for rec in extra { metarWeightInputs.appendInMemoryOnly(rec) }
+                _ = learnedWeights(key, timeZoneIdentifier: timeZoneIdentifier, metarExtra: extra)
             } else {
                 if metarWeightEligible.remove(key) != nil {
                     cachedWeights[key] = nil
                     invalidatePopCaches(key)
                 }
-                metarWeightInputs[key] = nil
+                metarWeightInputs.removeCity(key)
             }
         } else {
             if metarWeightEligible.remove(key) != nil {
                 cachedWeights[key] = nil
                 invalidatePopCaches(key)
             }
-            metarWeightInputs[key] = nil
+            metarWeightInputs.removeCity(key)
         }
         _ = await corrections(key, timeZoneIdentifier: timeZoneIdentifier, cityElevationM: elev)
         if popCalibrationNeedsRefresh(key) {
             calibrateRain(key, timeZoneIdentifier: timeZoneIdentifier)
         }
+        verified.evictResident()
+        await benchmark.releaseIdleHistory()
     }
 
     private struct PendingHour: Hashable { var issued: Date; var valid: Date }
@@ -895,18 +950,18 @@ public actor ForecastVerifier {
     /// against METARs, and used to stay: every refresh offered the same pairs to the benchmark store again.
     private func stopWaiting(for checked: Set<PendingHour>, key: String) {
         let tooOld = now().addingTimeInterval(-36 * 3600)
-        let waiting = pending.filter {
-            $0.loc != key || ($0.valid > tooOld && !checked.contains(PendingHour(issued: $0.issued, valid: $0.valid)))
+        let changed = pending.filterCity(key) {
+            $0.valid > tooOld && !checked.contains(PendingHour(issued: $0.issued, valid: $0.valid))
         }
-        guard waiting.count != pending.count else { return }
-        pending = waiting
-        writeAll(pending, to: "pending.jsonl")
+        guard changed else { return }
+        writePending()
     }
 
     /// Test seam (B17/H2): METAR→weights inputs as `runMeasurement` would set them for an eligible city.
     func seedMetarWeightInputs(_ records: [VerifiedRecord], key: String) {
         metarWeightEligible.insert(key)
-        metarWeightInputs[key] = records
+        metarWeightInputs.removeCity(key)
+        for rec in records { metarWeightInputs.appendInMemoryOnly(rec) }
         cachedWeights[key] = nil
         invalidatePopCaches(key)
     }
@@ -942,7 +997,7 @@ public actor ForecastVerifier {
     }
 
     func pendingCount(for key: String) async -> Int {
-        await loadHistory(); return pending.filter { $0.loc == key }.count
+        await loadHistory(); return pending.count(for: key)
     }
 
     func verifiedCount(for key: String) async -> Int {
@@ -974,11 +1029,13 @@ public actor ForecastVerifier {
     func testingSeedVerified(_ records: [VerifiedRecord]) async {
         await loadHistory()
         for rec in records {
-            verified.append(rec)
+            verified.appendInMemoryOnly(rec)
             heldOutPools[rec.r.loc] = nil
             notePopPairs(rec.r.loc)
         }
     }
+
+    func testingResidentVerifiedCityCount() -> Int { verified.residentCityCount }
 
     // MARK: Internals
 
@@ -1015,10 +1072,10 @@ public actor ForecastVerifier {
         var seen = Set<Dedup>()
         var pairs: [Pair] = []
         let minLead = BiasCorrection.minLeadHoursForLearning
-        for rec in verified.records(for: key) {
-            guard rec.r.leadHours >= minLead else { continue }
-            guard let bt = rec.r.values(.blend)?.t, bt.isFinite, let ot = rec.o.t, ot.isFinite else { continue }
-            guard seen.insert(Dedup(issued: rec.r.issued, valid: rec.r.valid)).inserted else { continue }
+        verified.forEach(for: key) { rec in
+            guard rec.r.leadHours >= minLead else { return }
+            guard let bt = rec.r.values(.blend)?.t, bt.isFinite, let ot = rec.o.t, ot.isFinite else { return }
+            guard seen.insert(Dedup(issued: rec.r.issued, valid: rec.r.valid)).inserted else { return }
             let day = cal.startOfDay(for: rec.r.valid)
             let target = CorrectionTarget(bucket: LeadBucket(leadHours: rec.r.leadHours))
             let block = BiasCorrection.localHourBlock(rec.r.valid, timeZone: tz)
@@ -1067,7 +1124,7 @@ public actor ForecastVerifier {
 
     private func scores(_ key: String) -> AccuracyScorer.Scores {
         if let s = cachedScores[key] { return s }
-        let s = AccuracyScorer.score(AccuracySync.collapsedForScoring(verified.records(for: key)), now: now())
+        let s = AccuracyScorer.score(verified.collapsedForScoring(for: key), now: now())
         cachedScores[key] = s
         return s
     }
@@ -1305,7 +1362,7 @@ public actor ForecastVerifier {
             popRefreshGeneration[key] = popPairGeneration[key] ?? 0
             return
         }
-        let records = AccuracySync.collapsedForScoring(verified.records(for: key))
+        let records = verified.collapsedForScoring(for: key)
         let tz = timeZone(forWeightKey: key)
         let assessed = PopCalibration.assess(records: records, timeZone: tz, now: now())
         let previous = popCal.entry(for: key)
@@ -1377,7 +1434,7 @@ public actor ForecastVerifier {
 
     func testingPendingRecords() async -> [ForecastRecord] {
         await loadHistory()
-        return pending
+        return pending.allRecords()
     }
 
     /// Makes the read of the history wait for `hold`, so a test can see what is answered meanwhile.
@@ -1388,7 +1445,7 @@ public actor ForecastVerifier {
         guard !popWeightsReadOnly else { return [:] }
         let day = appliedLocalDay(for: key)
         if cachedPopApplied[key] == day, let cached = cachedPopWeights[key] { return cached }
-        let records = AccuracySync.collapsedForScoring(verified.records(for: key))
+        let records = verified.collapsedForScoring(for: key)
         let proposal = PopWeightLearner.proposal(records: records, now: now())
         let previous = appliedPop.locations[key]
         let limited = AdaptiveWeighting.rateLimitedWeights(
@@ -1460,7 +1517,7 @@ public actor ForecastVerifier {
     // MARK: Files
 
     private struct SavedHistory: Sendable {
-        var pending: [ForecastRecord]
+        var pending: PendingHistory
         var verified: VerifiedHistory
         /// `verified.jsonl` without its old lines, when it's due a rewrite.
         var trimmed: Data?
@@ -1473,11 +1530,18 @@ public actor ForecastVerifier {
         guard !historyLoaded else { return }
         let t = now()
         let cutoff = t.addingTimeInterval(-Self.retentionDays * 86400)
+        let pendingCutoff = t.addingTimeInterval(-2 * 86400)
         let reading = historyReading ?? Task.detached(priority: .utility) { [directory, historyHold] in
             await historyHold?()
-            let pending = Self.readAll(ForecastRecord.self, from: directory.appendingPathComponent("pending.jsonl"))
-                .filter { $0.valid > t.addingTimeInterval(-2 * 86400) }
-            let saved = VerifiedHistory.read(directory.appendingPathComponent("verified.jsonl"), since: cutoff)
+            var pending = PendingHistory.read(directory.appendingPathComponent("pending.jsonl"))
+            for key in pending.keys {
+                pending.filterCity(key) { $0.valid > pendingCutoff }
+            }
+            let saved = VerifiedHistory.loadOrBuild(
+                jsonlURL: directory.appendingPathComponent("verified.jsonl"),
+                shardDirectory: directory.appendingPathComponent("verified-shards", isDirectory: true),
+                since: cutoff
+            )
             return SavedHistory(pending: pending, verified: saved.history, trimmed: saved.trimmed)
         }
         historyReading = reading
@@ -1489,7 +1553,11 @@ public actor ForecastVerifier {
         historyCutoff = cutoff
         pending = saved.pending
         verified = saved.verified
-        try? saved.trimmed?.write(to: directory.appendingPathComponent("verified.jsonl"), options: .atomic)
+        if let trimmed = saved.trimmed {
+            let url = directory.appendingPathComponent("verified.jsonl")
+            try? trimmed.write(to: url, options: .atomic)
+            verified.updateManifestStamp(for: url, cutoff: cutoff)
+        }
     }
 
     /// Once a day, lets go of pairs that have grown too old to use. The file is trimmed at the next launch.
@@ -1559,9 +1627,21 @@ public actor ForecastVerifier {
         try? lines(items).write(to: directory.appendingPathComponent(name), options: .atomic)
     }
 
+    private func writePending() {
+        var data = Data()
+        pending.forEach { item in
+            guard let d = try? Self.encoder.encode(item) else { return }
+            data.append(d); data.append(UInt8(ascii: "\n"))
+        }
+        try? data.write(to: directory.appendingPathComponent("pending.jsonl"), options: .atomic)
+    }
+
     private func writeVerified() {
         var data = Data()
-        for key in verified.keys { data.append(lines(verified.records(for: key))) }
+        verified.forEachAll { item in
+            guard let d = try? Self.encoder.encode(item) else { return }
+            data.append(d); data.append(UInt8(ascii: "\n"))
+        }
         try? data.write(to: directory.appendingPathComponent("verified.jsonl"), options: .atomic)
     }
 
