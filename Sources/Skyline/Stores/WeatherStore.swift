@@ -1565,8 +1565,7 @@ extension WeatherStore {
         if let today = report.today {
             parts.append("High \(units.temperatureString(today.high)), low \(units.temperatureString(today.low)).")
         }
-        parts.append(Briefing.headline(report, now: Date(), hourLabel: { Fmt.hour($0, tz) },
-                                       delta: { Int(self.units.temperatureDelta($0).rounded()) }))
+        parts.append(Briefing.headline(report, now: Date(), hourLabel: { Fmt.hour($0, tz) }, units: units))
         if let alert = report.activeAlerts().first { parts.append(IntentText.alertPhrase(alert, now: Date(), timeZone: tz)) }
         return parts.joined(separator: " ")
     }

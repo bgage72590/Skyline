@@ -43,7 +43,7 @@ final class WintryWordsTests: XCTestCase {
 
     func testTheHeadlineSaysTheSame() {
         let snowy = report((0..<14).map { hour($0, -3, chance: $0 >= 6 ? 80 : 5, code: $0 >= 6 ? 73 : 3) })
-        let headline = Briefing.headline(snowy, now: now, hourLabel: label, delta: { Int($0.rounded()) })
+        let headline = Briefing.headline(snowy, now: now, hourLabel: label, units: .metric)
         XCTAssertEqual(headline, "Snow likely around 3 PM (80%).")
         XCTAssertFalse(IntentText.weather(snowy, name: "NYC", units: .metric, now: now).lowercased().contains("rain"))
     }

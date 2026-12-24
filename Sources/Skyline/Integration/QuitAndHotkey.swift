@@ -228,6 +228,25 @@ enum GlobalHotkey {
         return panel.place(under: statusButton()?.window?.frame)
     }
 
+    /// Screen geometry for the status item's display (the same screen `HotkeyPanel.place` uses).
+    static func screenGeometry(for statusFrame: NSRect? = statusButton()?.window?.frame) -> (status: DropdownBox?, visible: DropdownBox, screenTop: Double) {
+        let screen = NSScreen.screens.first { screen in
+            guard let statusFrame else { return false }
+            return screen.frame.intersects(statusFrame)
+        } ?? NSScreen.main
+        let visibleRect = screen?.visibleFrame ?? NSScreen.screens.first?.visibleFrame ?? .zero
+        let visible = DropdownBox(x: visibleRect.origin.x, y: visibleRect.origin.y, width: visibleRect.width, height: visibleRect.height)
+        let status = statusFrame.map { DropdownBox(x: $0.origin.x, y: $0.origin.y, width: $0.width, height: $0.height) }
+        let screenTop = screen.map { Double($0.frame.maxY) } ?? visible.maxY
+        return (status, visible, screenTop)
+    }
+
+    /// Tallest dropdown panel that fits on the status item's screen.
+    static var maxPanelHeight: CGFloat {
+        let g = screenGeometry()
+        return CGFloat(DropdownPlacement.maxHeight(status: g.status, visible: g.visible, screenTop: g.screenTop))
+    }
+
     /// Skyline's status item. The button we install is identified even when macOS 27 leaves its
     /// action nil (the expanded-interface session handles the click). Other status-bar windows
     /// in the process are only a fallback.
@@ -395,17 +414,10 @@ final class HotkeyPanel: NSPanel {
     @discardableResult
     func place(under statusFrame: NSRect?) -> Bool {
         let size = resolvedSize()
-        let screen = NSScreen.screens.first { screen in
-            guard let statusFrame else { return false }
-            return screen.frame.intersects(statusFrame)
-        } ?? NSScreen.main
-        let visibleRect = screen?.visibleFrame ?? NSScreen.screens.first?.visibleFrame ?? .zero
-        let visible = DropdownBox(x: visibleRect.origin.x, y: visibleRect.origin.y, width: visibleRect.width, height: visibleRect.height)
-        let status = statusFrame.map { DropdownBox(x: $0.origin.x, y: $0.origin.y, width: $0.width, height: $0.height) }
-        let screenTop = screen.map { Double($0.frame.maxY) } ?? visible.maxY
-        let isUnderIcon = status.map { DropdownPlacement.isInMenuBar($0, screenTop: screenTop) } ?? false
+        let g = GlobalHotkey.screenGeometry(for: statusFrame)
+        let isUnderIcon = g.status.map { DropdownPlacement.isInMenuBar($0, screenTop: g.screenTop) } ?? false
         let placed = DropdownPlacement.frame(
-            content: DropdownBox(x: 0, y: 0, width: size.width, height: size.height), status: status, visible: visible, screenTop: screenTop)
+            content: DropdownBox(x: 0, y: 0, width: size.width, height: size.height), status: g.status, visible: g.visible, screenTop: g.screenTop)
         let next = NSRect(x: placed.x, y: placed.y, width: placed.width, height: placed.height)
         if abs(frame.origin.x - next.origin.x) < 0.5,
            abs(frame.origin.y - next.origin.y) < 0.5,

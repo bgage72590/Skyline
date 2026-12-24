@@ -41,7 +41,7 @@ final class DropdownFixTests: XCTestCase {
     }
 
     func headline(_ r: WeatherReport, at t: Date? = nil, includeRain: Bool = true) -> String {
-        Briefing.headline(r, now: t ?? now, hourLabel: label, delta: { Int(($0 * 9 / 5).rounded()) }, includeRain: includeRain)
+        Briefing.headline(r, now: t ?? now, hourLabel: label, units: imperial, includeRain: includeRain)
     }
 
     // MARK: One rain-timing rule
@@ -153,7 +153,7 @@ final class DropdownFixTests: XCTestCase {
         let from = now.addingTimeInterval(-6 * 3600), until = now.addingTimeInterval(10 * 3600)
         r.severeOutlooks = [SevereOutlook(day: 1, risk: .slight, validFrom: from, validUntil: until)]
         XCTAssertEqual(MenuSummary.severeRow(r, now: now), "Severe storms possible tonight · level 2 of 5")
-        XCTAssertFalse(Briefing.headline(r, now: now, hourLabel: label, delta: { Int($0) }, includeSevere: false).contains("severe"))
+        XCTAssertFalse(Briefing.headline(r, now: now, hourLabel: label, units: .metric, includeSevere: false).contains("severe"))
         r.severeOutlooks = [SevereOutlook(day: 1, risk: .marginal, validFrom: from, validUntil: until)]
         XCTAssertNil(MenuSummary.severeRow(r, now: now), "level 1 stays in the sentence only")
         r.severeOutlooks = [SevereOutlook(day: 1, risk: .enhanced, validFrom: from, validUntil: now.addingTimeInterval(-1))]
@@ -249,7 +249,7 @@ final class DropdownFixTests: XCTestCase {
     }
 
     func testGustIsLabelledAsThePeak() {
-        XCTAssertEqual(MenuSummary.gustCaption("29 mph"), "24-h peak gust 29 mph")
+        XCTAssertEqual(MenuSummary.gustCaption("29 mph"), "24-h peak 29\u{00A0}mph")
     }
 
     func testFeelsLikeOnlyWhenThreeDegreesOff() {

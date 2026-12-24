@@ -64,7 +64,7 @@ final class CityDayTests: XCTestCase {
     func testTheHeadlineComparesTodayWithTomorrow() throws {
         let zone = "America/New_York", report = report(in: "America/New_York")
         func headline(_ now: Date) -> String {
-            Briefing.headline(report, now: now, hourLabel: { _ in "" }, delta: { Int($0.rounded()) })
+            Briefing.headline(report, now: now, hourLabel: { _ in "" }, units: .metric)
         }
         XCTAssertTrue(try headline(time(11, 23, 30, in: zone)).hasSuffix("Tomorrow is 6° warmer."))
         XCTAssertTrue(try headline(time(12, 0, 30, in: zone)).hasSuffix("Tomorrow is 5° cooler."))

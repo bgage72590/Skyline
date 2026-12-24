@@ -613,7 +613,7 @@ struct DailyCard: View {
                               spokenLabel: WinterDisplay.conditionLabel(weatherCode: day.weatherCode,
                                                                         winter: day.winter,
                                                                         analysed: day.winterAnalysed == true))
-                let caption: DailyPrecipCaption? = HourlyDisplay.dailyCaption(day, units: units)
+                let caption: DailyPrecipCaption? = HourlyDisplay.dailyCaption(day, in: report, units: units, now: Date())
                 if let caption {
                     switch caption {
                     case .snow(let text), .mix(let text):
@@ -632,6 +632,7 @@ struct DailyCard: View {
                         Text(text)
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(Color(red: 0.55, green: 0.82, blue: 1.0))
+                            .lineLimit(1).fixedSize()
                     }
                 }
             }
