@@ -86,6 +86,7 @@ struct LocationDetailView: View {
                 let latest = widthBox.width
                 let wide = isWide ? latest >= Self.wideOff : latest >= Self.wideOn
                 if wide != isWide { isWide = wide }
+                if store.isWideLayout != wide { store.isWideLayout = wide }
                 let column = Self.columnWidth(forDetailWidth: latest, current: columnWidth)
                 if column != columnWidth { columnWidth = column }
             }
@@ -318,7 +319,7 @@ struct ForecastColumn: View {
             // QA probe: the content's top in scroll-view space (= −offset) into an unobserved box.
             .onGeometryChange(for: CGFloat.self) { $0.frame(in: .scrollView).minY } action: { ScrollProbe.heroMinY = $0 }
         }
-        .scrollIndicators(.never)
+        .scrollIndicators(.automatic)
         .task {
             // Serve overscan hit-test scroll requests; also run the optional scroll-preservation QA.
             // QA hook `-SkylineScrollToCard outlook|notes`: brings that card on screen after ~3 s.

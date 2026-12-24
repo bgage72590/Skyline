@@ -397,29 +397,77 @@ struct RadarOptions: View {
     let radar: RadarPlayback
     @Binding var opacity: Double
     @AppStorage(RadarSmoothing.key) private var smoothing = RadarSmoothing.defaultValue
+    @State private var showLayers = false
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 8) {
-            Picker("Source", selection: Binding(get: { radar.provider }, set: { radar.switchProvider($0) })) {
-                ForEach(RadarProvider.allCases) { Text($0.displayName).tag($0) }
+        VStack(alignment: .trailing, spacing: 6) {
+            HStack(spacing: 8) {
+                Picker("Source", selection: Binding(get: { radar.provider }, set: { radar.switchProvider($0) })) {
+                    ForEach(RadarProvider.allCases) { Text($0.displayName).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 184)
+                .accessibilityLabel("Radar source")
+
+                Button {
+                    showLayers.toggle()
+                } label: {
+                    Label("Layers", systemImage: "slider.horizontal.3")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(.white.opacity(showLayers ? 0.24 : 0.12)))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("Radar layers, loop length, map style, opacity and smoothing")
+                .popover(isPresented: $showLayers, arrowEdge: .bottom) {
+                    layersPopover
+                }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 280)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .glassChip(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
             if radar.provider == .nexrad && !radar.inCONUS {
                 // QA 4: say why there are holes instead of silently showing a US-only mosaic.
                 Text("NEXRAD covers the US only. RainViewer shows this area.")
                     .font(.caption).foregroundStyle(.yellow)
-                    .frame(width: 280, alignment: .trailing)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .glassChip(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
+            if let error = radar.errorMessage {
+                Text(error).font(.caption).foregroundStyle(.red)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .glassChip(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+        .onAppear {
+            let q = RadarSmoothing.quantize(smoothing)
+            if smoothing != q { smoothing = q }
+        }
+        .onChange(of: smoothing) { _, newValue in
+            let q = RadarSmoothing.quantize(newValue)
+            if q != newValue { smoothing = q; return }
+            radar.setSmoothing(q)
+        }
+    }
+
+    private var layersPopover: some View {
+        VStack(alignment: .leading, spacing: 10) {
             if radar.provider == .nexrad && radar.inCONUS {
-                Picker("Layer", selection: Binding(get: { radar.layer }, set: { radar.setLayer($0) })) {
-                    ForEach(RadarLayer.allCases) { Text($0.label).tag($0) }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Layer").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                    Picker("Layer", selection: Binding(get: { radar.layer }, set: { radar.setLayer($0) })) {
+                        ForEach(RadarLayer.allCases) { Text($0.label).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 280)
+                    .help("Radar loop, or rainfall totals for the last hour / 24 hours (MRMS)")
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 280)
-                .help("Radar loop, or rainfall totals for the last hour / 24 hours (MRMS)")
             }
             if radar.provider == .nexrad && radar.inCONUS && radar.layer == .reflectivity {
                 RadarSitePicker(radar: radar)
@@ -440,7 +488,8 @@ struct RadarOptions: View {
                         .help(RadarPrecipTag.toggleHelp)
                 }
                 HStack(spacing: 6) {
-                    Text("Loop").font(.caption2.weight(.semibold)).foregroundStyle(Glass.secondaryText)
+                    Text("Loop").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                    Spacer()
                     Picker("Loop length", selection: Binding(get: { radar.range }, set: { radar.setRange($0) })) {
                         ForEach(RadarRange.allCases) { Text($0.label).tag($0) }
                     }
@@ -450,32 +499,23 @@ struct RadarOptions: View {
                 }
                 .help("How far back the radar loop goes")
             }
-            VStack(alignment: .trailing, spacing: 2) {
-                Text("Map").font(.caption2.weight(.semibold)).opacity(0.75)
+            Divider()
+            HStack {
+                Text("Map").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                Spacer()
                 RadarMapStyleControl()
             }
-            VStack(alignment: .trailing, spacing: 2) {
-                Text("Radar opacity").font(.caption2.weight(.semibold)).opacity(0.75)
+            HStack {
+                Text("Radar opacity").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                Spacer()
                 RadarOpacityControl(opacity: $opacity)
             }
             if RadarSmoothing.showsControl(for: radar.layer) {
                 RadarSmoothingControl(smoothing: $smoothing)
             }
-            if let error = radar.errorMessage {
-                Text(error).font(.caption).foregroundStyle(.red)
-            }
         }
-        .padding(10)
-        .glassChip(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .onAppear {
-            let q = RadarSmoothing.quantize(smoothing)
-            if smoothing != q { smoothing = q }
-        }
-        .onChange(of: smoothing) { _, newValue in
-            let q = RadarSmoothing.quantize(newValue)
-            if q != newValue { smoothing = q; return }
-            radar.setSmoothing(q)
-        }
+        .padding(14)
+        .frame(width: 308)
     }
 }
 

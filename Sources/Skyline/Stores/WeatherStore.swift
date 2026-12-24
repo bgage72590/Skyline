@@ -70,6 +70,7 @@ final class WeatherStore {
 
     var searchText = ""
     var searchResults: [PlaceSearchResult] = []
+    var highlightedSearchIndex: Int?
     var isSearching = false
     /// Why the last search failed (offline, rate limit, timeout); nil after a search that answered (QA #2).
     var searchError: String?
@@ -105,6 +106,15 @@ final class WeatherStore {
     var alertDetail: WeatherAlert?
     /// True while the user drags a chart or radar scrubber (the living background pauses).
     var isScrubbing = false
+    /// True while a chart scrubber has keyboard focus (so ←/→ step the chart instead of the radar).
+    @ObservationIgnored var chartHasFocus = false
+    /// Mirrors the detail view's wide-layout state for window-wide shortcuts and notification routing.
+    @ObservationIgnored var isWideLayout = false
+
+    /// True when the interactive radar map and timeline are currently visible in the main window.
+    var isRadarOnScreen: Bool {
+        selectedLocation != nil && (isWideLayout || radarExpanded) && activeModule == nil
+    }
     /// Menu-bar dropdown is on screen. Read by the share auto-update gate.
     /// Cleared from panel notifications as well as SwiftUI disappear, because `onDisappear` can stick.
     /// The timeout below clears it only when `menuExtraPanelPresence` says the panel is hidden or gone.
@@ -190,7 +200,12 @@ final class WeatherStore {
             encoder.outputFormatting = .sortedKeys
             if let data = try? encoder.encode(notificationPrefs) { defaults.set(data, forKey: Keys.notifyPrefs) }
             scheduleBriefing()
-            if notificationPrefs.alerts != oldValue.alerts || notificationPrefs.rain != oldValue.rain { startRefreshLoop() }
+            scheduleOvernightRain()
+            startAlertPoll()
+            if notificationPrefs.alerts != oldValue.alerts || notificationPrefs.rain != oldValue.rain
+                || notificationPrefs.rainOvernight != oldValue.rainOvernight {
+                startRefreshLoop()
+            }
         }
     }
     /// Locations that notify. nil = just the menu-bar city (the default until the user picks).
@@ -206,6 +221,9 @@ final class WeatherStore {
     @ObservationIgnored let widgetPublisher = WidgetPublisher()
     @ObservationIgnored private var notificationState = NotificationState()
     @ObservationIgnored private var briefingTask: Task<Void, Never>?
+    @ObservationIgnored private var overnightTask: Task<Void, Never>?
+    @ObservationIgnored private var alertPollTask: Task<Void, Never>?
+    @ObservationIgnored private var alertLastAsked: [String: Date] = [:]
     @ObservationIgnored private var permissionObserver: NSObjectProtocol?
 
     @ObservationIgnored private let defaults: UserDefaults
@@ -249,7 +267,7 @@ final class WeatherStore {
     /// Minutes between the refresh loop's wake-ups as things are now. What counts as old on screen follows it.
     private var loopMinutes: Int {
         RefreshPlanner.loopMinutes(refreshMinutes: refreshMinutes, windowOpen: isMainWindowOpen,
-                                   notifying: notificationPrefs.alerts || notificationPrefs.rain)
+                                   notifying: notificationPrefs.alerts || notificationPrefs.rain || notificationPrefs.rainOvernight)
     }
 
     /// The app's store: sync only in the real bundle or with the isolated `-SkylineSyncFile` override,
@@ -448,7 +466,8 @@ final class WeatherStore {
     }
 
     private func notifyIDsForPlanner() -> Set<String> {
-        (notificationPrefs.alerts || notificationPrefs.rain) ? Set(allLocations.filter(notifies).map(\.id)) : []
+        (notificationPrefs.alerts || notificationPrefs.rain || notificationPrefs.rainOvernight)
+            ? Set(allLocations.filter(notifies).map(\.id)) : []
     }
 
     /// True when the report's data is old, came from the offline cache, or its last refresh failed.
@@ -670,7 +689,8 @@ final class WeatherStore {
             self.retryTasks[id] = nil
             guard let current = self.allLocations.first(where: { $0.id == id }),
                   self.isMainWindowVisible || self.menuBarLocation?.id == id || self.reports[id] == nil
-                    || ((self.notificationPrefs.alerts || self.notificationPrefs.rain) && self.notifies(current)) else {
+                    || ((self.notificationPrefs.alerts || self.notificationPrefs.rain || self.notificationPrefs.rainOvernight)
+                        && self.notifies(current)) else {
                 self.quietRetries.abandoned(id)
                 return
             }
@@ -793,6 +813,15 @@ final class WeatherStore {
         } else {
             await refreshDue()
         }
+    }
+
+    /// ⌥-click on Refresh: reloads every location, starting with the selected and menu-bar cities.
+    func refreshEveryLocation() async {
+        locationProvider.refresh()
+        radar.refresh()
+        let targets = RefreshPlanner.refreshAllTargets(
+            selected: selectedLocation, menuBar: menuBarLocation, all: allLocations)
+        await refresh(locations: targets, force: true)
     }
 
     /// Called by the periodic loop, after wake, when the window is shown, and on launch.
@@ -994,6 +1023,7 @@ final class WeatherStore {
                 try? await Task.sleep(for: .seconds(5))
                 self?.locationProvider.refresh()
                 await self?.refreshDue()
+                await self?.pollAlerts()
             }
         }
     }
@@ -1232,6 +1262,7 @@ final class WeatherStore {
         let query = SearchSubmit.normalized(searchText)
         guard query.count >= 2 else {
             searchResults = []
+            highlightedSearchIndex = nil
             resultsQuery = ""
             searchError = nil
             isSearching = false
@@ -1256,12 +1287,14 @@ final class WeatherStore {
             searchError = nil
             if addFirst, let first = SearchSubmit.autoAdd(results) { add(first); return }
             searchResults = results
+            highlightedSearchIndex = nil
             resultsQuery = query
             submitFoundNothingToAdd = addFirst && !results.isEmpty
         } catch {
             guard !Task.isCancelled else { return }
             isSearching = false
             searchResults = []
+            highlightedSearchIndex = nil
             resultsQuery = ""
             searchError = PlaceSearch.errorMessage(error)
         }
@@ -1288,6 +1321,7 @@ final class WeatherStore {
         }
         searchText = ""
         searchResults = []
+        highlightedSearchIndex = nil
         resultsQuery = ""
         Task { await load(location) }
     }
@@ -1353,12 +1387,18 @@ final class WeatherStore {
         if moved.map(\.id) != savedLocations.map(\.id) { savedLocations = moved }
     }
 
-    /// Return in the search field adds the first result, searching right away if the debounced search
-    /// hasn't answered yet (T19).
+    /// Moves the highlighted city search row with ↑ (−1) / ↓ (+1).
+    func moveSearchHighlight(by delta: Int) {
+        highlightedSearchIndex = SearchSubmit.moved(highlightedSearchIndex, by: delta, count: searchResults.count)
+    }
+
+    /// Return in the search field adds the highlighted result (or the first result), searching right away
+    /// if the debounced search hasn't answered yet (T19).
     func submitSearch() {
         let query = SearchSubmit.normalized(searchText)
-        if let first = SearchSubmit.pick(results: searchResults, resultsQuery: resultsQuery, currentText: searchText) {
-            add(first); return
+        if let picked = SearchSubmit.pick(results: searchResults, highlighted: highlightedSearchIndex,
+                                          resultsQuery: resultsQuery, currentText: searchText) {
+            add(picked); return
         }
         guard query.count >= 2 else { return } // the list already says "Type at least 2 letters"
         // Results are for older text (still inside the debounce) or missing: search the current text now.
@@ -1465,10 +1505,15 @@ extension WeatherStore {
         notifyLocationIDs = ids
     }
 
+    func setNotifyAll(_ enabled: Bool) {
+        notifyLocationIDs = enabled ? Set(allLocations.map(\.id)) : []
+    }
+
     /// Settings turns a notification on: ask macOS once (system prompt), remember the answer.
     func ensureNotificationPermission() async {
         let granted = await notifier.requestAuthorization()
         if notificationPermission != granted { notificationPermission = granted }
+        startAlertPoll()
         if granted { for location in allLocations { if let r = reports[location.id] { considerNotifications(r, for: location) } } }
     }
 
@@ -1481,16 +1526,27 @@ extension WeatherStore {
         let allowed = status.map { $0 == .authorized || $0 == .provisional }
         guard notificationPermission != allowed else { return }
         notificationPermission = allowed
+        startAlertPoll()
         if allowed == true { for location in allLocations { if let r = reports[location.id] { considerNotifications(r, for: location) } } }
     }
 
     func setUpNotifications() {
-        notifier.onOpen = { [weak self] locationID, alertID in
+        notifier.onOpen = { [weak self] locationID, destination in
             guard let self else { return }
             if self.allLocations.contains(where: { $0.id == locationID }) { self.selectedID = locationID }
             self.activeModule = nil
-            self.closeRadarMap()
-            if let alertID { self.pendingAlertID = alertID }
+            switch destination {
+            case .forecast:
+                self.closeRadarMap()
+            case .alertDetail(let alertID):
+                self.closeRadarMap()
+                self.pendingAlertID = alertID
+            case .alertOnMap(let alertID):
+                self.focusedAlertID = alertID
+                if !self.isWideLayout { self.radarExpanded = true }
+            case .radar:
+                if !self.isWideLayout { self.radarExpanded = true }
+            }
             NSApp.activate()
             // On a cold launch the scenes may not have registered their window opener yet: retry briefly.
             Task { @MainActor in
@@ -1501,6 +1557,8 @@ extension WeatherStore {
             }
         }
         scheduleBriefing()
+        scheduleOvernightRain()
+        startAlertPoll()
         permissionObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in await self?.checkNotificationPermission() }
         }
@@ -1517,7 +1575,7 @@ extension WeatherStore {
         var prefs = notificationPrefs
         var state = notificationState
         if preview {
-            prefs.alerts = true; prefs.rain = true; prefs.morningBriefing = true
+            prefs.alerts = true; prefs.rain = true; prefs.rainOvernight = true; prefs.morningBriefing = true
             prefs.minimumSeverity = .minor; prefs.quietHours = false
             prefs.briefingMinutes = max(0, NotificationPlannerClock.minutesNow() - 1)
             state = NotificationState()
@@ -1532,6 +1590,10 @@ extension WeatherStore {
         if preview || notifies(location) {
             planned = NotificationPlanner.plan(report, locationName: name, prefs: prefs, state: &state, now: Date(),
                                                timeLabel: { Self.notificationTime($0, tz) })
+            if let o = NotificationPlanner.overnight(report, locationName: name, prefs: prefs, state: &state,
+                                                     now: Date(), hourLabel: { Fmt.hour($0, tz) }) {
+                planned.append(o)
+            }
         }
         if location.id == menuBarLocation?.id && !report.isOfflineFallback || preview,
            let b = NotificationPlanner.briefing(report, locationName: name, summary: briefingSummary(report), prefs: prefs,
@@ -1585,6 +1647,80 @@ extension WeatherStore {
                 self.considerNotifications(report, for: location)
             }
             self.scheduleBriefing()
+        }
+    }
+
+    /// Lightweight alerts-only polling pass between full refreshes (`RefreshPlanner.AlertPoll`):
+    /// one NWS alerts request per notifying city every 3 minutes while "Weather warnings" is on.
+    func startAlertPoll() {
+        alertPollTask?.cancel()
+        alertPollTask = nil
+        guard RefreshPlanner.AlertPoll.isOn(prefs: notificationPrefs, authorized: notifier.authorized == true) else { return }
+        alertPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(RefreshPlanner.AlertPoll.interval), tolerance: .seconds(15))
+                guard !Task.isCancelled, let self else { return }
+                await self.pollAlerts()
+            }
+        }
+    }
+
+    func pollAlerts() async {
+        let now = Date()
+        let notifyIDs = Set(allLocations.filter(notifies).map(\.id))
+        let due = RefreshPlanner.AlertPoll.due(
+            now: now, cities: allLocations, notifyIDs: notifyIDs,
+            prefs: notificationPrefs, authorized: notifier.authorized == true,
+            reports: reports, lastAsked: alertLastAsked, loading: loadingIDs
+        )
+        guard !due.isEmpty else { return }
+        for city in due {
+            guard !Task.isCancelled else { return }
+            alertLastAsked[city.id] = Date()
+            guard let result = await service.alerts(for: city),
+                  let current = reports[city.id] else { continue }
+            let merged = RefreshPlanner.AlertPoll.merged(current, alerts: result.alerts, check: result.check, now: Date())
+            if merged != current {
+                reports[city.id] = merged
+            }
+            considerAlertPollNotifications(merged, for: city)
+        }
+    }
+
+    private func considerAlertPollNotifications(_ report: WeatherReport, for location: WeatherLocation) {
+        guard notificationPrefs.alerts, notifier.authorized == true, notifies(location) else { return }
+        var state = notificationState
+        let tz = report.timeZone
+        let planned = NotificationPlanner.planAlerts(
+            report, locationName: location.name, prefs: notificationPrefs, state: &state,
+            now: Date(), timeLabel: { Self.notificationTime($0, tz) }
+        )
+        guard state != notificationState else { return }
+        notificationState = state
+        if let data = try? JSONEncoder().encode(state) { defaults.set(data, forKey: Keys.notifyState) }
+        notifier.post(planned)
+    }
+
+    /// Wakes once per evening when the 6 PM window opens for notifying cities so "Rain overnight" can fire
+    /// without waiting for a slow refresh interval.
+    func scheduleOvernightRain() {
+        overnightTask?.cancel()
+        overnightTask = nil
+        guard notificationPrefs.rainOvernight else { return }
+        let now = Date()
+        let notifying = allLocations.filter(notifies)
+        let zones = notifying.isEmpty ? [TimeZone.current] : notifying.map(\.timeZone)
+        let next = zones.map { NotificationPlanner.nextEvening(after: now, timeZone: $0) }.min()
+            ?? NotificationPlanner.nextEvening(after: now, timeZone: .current)
+        overnightTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(1, next.timeIntervalSinceNow + 5)), tolerance: .seconds(60))
+            guard !Task.isCancelled, let self else { return }
+            for location in self.allLocations where self.notifies(location) {
+                if let report = self.reports[location.id], !report.isOfflineFallback {
+                    self.considerNotifications(report, for: location)
+                }
+            }
+            self.scheduleOvernightRain()
         }
     }
 
