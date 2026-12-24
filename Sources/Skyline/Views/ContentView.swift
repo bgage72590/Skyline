@@ -25,7 +25,7 @@ struct ContentView: View {
         .onAppear {
             AppActions.register(openWindow, openSettings)
             AppActions.register(dismissWindow)
-            AppActions.installSpaceShortcut(store: store)
+            AppActions.installWindowKeyMonitor(store: store)
         }
     }
 
@@ -63,11 +63,18 @@ struct ContentView: View {
                     .help(store.radarExpanded ? "Back to the forecast" : "Give the radar map the whole window")
                 }
                 Button {
-                    Task { await store.refreshAll(force: true) }
+                    let all = NSEvent.modifierFlags.contains(.option)
+                    Task {
+                        if all {
+                            await store.refreshEveryLocation()
+                        } else {
+                            await store.refreshAll(force: true)
+                        }
+                    }
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
-                .help("Refresh all locations (⌘R)")
+                .help(RefreshPlanner.refreshHelp(selected: store.selectedLocation, menuBar: store.menuBarLocation))
                 .disabled(!store.loadingIDs.isEmpty)
             }
         }

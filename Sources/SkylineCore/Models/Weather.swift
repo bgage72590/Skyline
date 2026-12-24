@@ -519,6 +519,13 @@ public struct WeatherReport: Codable, Hashable, Sendable {
     /// The hours that aren't over yet, the one under way first.
     public func remainingHours(at now: Date) -> [HourlyForecast] { hourly.filter { end(of: $0) > now } }
 
+    /// The hours of the city's day at `now` that aren't over yet, the one under way first. An hour belongs to the
+    /// day it ends in, as in `ForecastBlender.raiseDailyChances`, so the last one is the hour that ends at midnight.
+    public func remainingHoursToday(at now: Date) -> [HourlyForecast] {
+        guard let midnight = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)) else { return [] }
+        return remainingHours(at: now).filter { end(of: $0) <= midnight }
+    }
+
     /// The entry for the hour under way. Nil when the forecast has none for it.
     public func hourUnderWay(at now: Date) -> HourlyForecast? {
         hourly.first { end(of: $0) > now && end(of: $0) <= now.addingTimeInterval(3600) }

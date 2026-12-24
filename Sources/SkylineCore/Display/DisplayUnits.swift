@@ -74,11 +74,15 @@ public struct DisplayUnits: Codable, Hashable, Sendable {
         temperature == .fahrenheit ? celsius * 9 / 5 + 32 : celsius
     }
 
+    /// The whole number `temperatureString` prints: 62 for "62°". A sentence that compares two temperatures on
+    /// screen subtracts these, so it can't disagree with them.
+    public func temperatureNumber(_ celsius: Double) -> Int { Int(temperature(celsius).rounded()) }
+
     /// Rounded temperature with a degree sign, e.g. "62°". `withUnit` appends the unit letter with no
     /// space, Apple Weather's "62°F" / "62°C".
     public func temperatureString(_ celsius: Double?, withUnit: Bool = false) -> String {
         guard let celsius else { return "--" }
-        let number = "\(Int(temperature(celsius).rounded()))°"
+        let number = "\(temperatureNumber(celsius))°"
         guard withUnit else { return number }
         return number + (temperature == .fahrenheit ? "F" : "C")
     }

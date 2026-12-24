@@ -140,7 +140,7 @@ final class Batch5Tests: XCTestCase {
             let n = body.split(separator: " ").compactMap { Int($0) }.first
             XCTAssertEqual(line, "Rain starting in about \(n!) min", "at +\(Int(offset))s: \(body)")
             // The briefing text uses the same clock.
-            let briefing = Briefing.headline(r, now: now, hourLabel: hourLabel, delta: { Int($0.rounded()) })
+            let briefing = Briefing.headline(r, now: now, hourLabel: hourLabel, units: .metric)
             XCTAssertTrue(briefing.hasPrefix("Rain starting in about \(n!) min."), briefing)
         }
     }
@@ -174,7 +174,7 @@ final class Batch5Tests: XCTestCase {
             return k >= 7 ? hour(t, code: 63, pop: 80, precip: 2) : hour(t)
         }
         func headline(_ r: WeatherReport) -> String {
-            Briefing.headline(r, now: fixtureTime, hourLabel: hourLabel, delta: { Int($0) })
+            Briefing.headline(r, now: fixtureTime, hourLabel: hourLabel, units: .metric)
         }
         // Brian (Oct 17): hours are named by their END time, like the hourly row's columns. The first wet
         // hour is the one ending 4 PM (k = 7 from 9 AM), so "around 4 PM", the same column as the row.
@@ -203,10 +203,10 @@ final class Batch5Tests: XCTestCase {
         let day1 = DailyForecast(date: fixtureTime.addingTimeInterval(86400), weatherCode: 3, high: 20, low: 9)
         var r = report(daily: [day0, day1])
         r.severeOutlooks = [SevereOutlook(day: 1, risk: .slight, validFrom: fixtureTime, validUntil: fixtureTime.addingTimeInterval(20 * 3600))]
-        let text = Briefing.headline(r, now: fixtureTime, hourLabel: hourLabel, delta: { Int(($0 * 9 / 5).rounded()) })
+        let text = Briefing.headline(r, now: fixtureTime, hourLabel: hourLabel, units: .imperial)
         XCTAssertEqual(text, "Cloudy. Tomorrow is 9° warmer. Slight risk of severe storms today (level 2 of 5).")
         r.severeOutlooks = [SevereOutlook(day: 1, risk: .slight, validFrom: fixtureTime, validUntil: fixtureTime.addingTimeInterval(-60))]
-        XCTAssertFalse(Briefing.headline(r, now: fixtureTime, hourLabel: hourLabel, delta: { Int($0) }).contains("severe"), "expired")
+        XCTAssertFalse(Briefing.headline(r, now: fixtureTime, hourLabel: hourLabel, units: .metric).contains("severe"), "expired")
         XCTAssertTrue(Briefing.rainDueSoon(report(minutely: quarters([0, 0.3], from: fixtureTime)), now: fixtureTime))
         XCTAssertFalse(Briefing.rainDueSoon(report(minutely: quarters([0, 0], from: fixtureTime)), now: fixtureTime))
         let peak = Briefing.peak([(fixtureTime, 3), (fixtureTime.addingTimeInterval(3600), 7), (fixtureTime.addingTimeInterval(30 * 3600), 9)], from: fixtureTime)

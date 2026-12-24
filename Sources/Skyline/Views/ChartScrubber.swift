@@ -56,6 +56,8 @@ struct ChartScrubber: ViewModifier {
             .focusable()
             .focused($focused)
             .focusEffectDisabled()
+            .onChange(of: focused) { _, isFocused in store.chartHasFocus = isFocused }
+            .onDisappear { if focused { store.chartHasFocus = false } }
             .onKeyPress(.leftArrow) { step(-1); return .handled }
             .onKeyPress(.rightArrow) { step(1); return .handled }
             .onKeyPress(.escape) {

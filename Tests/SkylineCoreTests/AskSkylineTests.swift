@@ -16,22 +16,23 @@ final class AskSkylineTests: XCTestCase {
         calendar.date(from: DateComponents(year: 2026, month: 6, day: 16, hour: 14))!
     }
 
-    func testPresetsPickTheToolTheQuestionNeeds() {
+    /// Four everyday questions, one for each kind of answer. They were the fixed starter questions until those
+    /// started coming from the forecast (`AskStarterPromptTests`).
+    private static let everyday = ["Will it rain during my walk at 3?", "Do I need a jacket tonight?", "Best day for yard work this week?", "How sure are you about Saturday?"]
+
+    func testEverydayQuestionsPickTheToolTheyNeed() {
         let expected: [ForecastToolName] = [.rainTiming, .hourlyWindow, .dailySummary, .confidence]
-        XCTAssertEqual(AskSkylinePresets.questions.count, expected.count)
-        XCTAssertGreaterThanOrEqual(AskSkylinePresets.questions.count, 2)
-        XCTAssertLessThanOrEqual(AskSkylinePresets.questions.count, 4)
-        for (question, tool) in zip(AskSkylinePresets.questions, expected) {
+        for (question, tool) in zip(Self.everyday, expected) {
             XCTAssertEqual(QuestionSketchParser.sketch(question, now: now, timeZone: tz).tool, tool, question)
         }
-        let rain = QuestionSketchParser.sketch(AskSkylinePresets.questions[0], now: now, timeZone: tz)
+        let rain = QuestionSketchParser.sketch(Self.everyday[0], now: now, timeZone: tz)
         XCTAssertEqual(rain, QuestionSketch(tool: .rainTiming, dayOffset: 0, startHour: 15, hours: 2, dayCount: 1, focus: .rain, form: .yesNo))
-        let jacket = QuestionSketchParser.sketch(AskSkylinePresets.questions[1], now: now, timeZone: tz)
+        let jacket = QuestionSketchParser.sketch(Self.everyday[1], now: now, timeZone: tz)
         XCTAssertEqual(jacket, QuestionSketch(tool: .hourlyWindow, dayOffset: 0, startHour: 18, hours: 6, dayCount: 1, focus: .jacket, form: .yesNo))
-        let yard = QuestionSketchParser.sketch(AskSkylinePresets.questions[2], now: now, timeZone: tz)
+        let yard = QuestionSketchParser.sketch(Self.everyday[2], now: now, timeZone: tz)
         XCTAssertEqual(yard.dayOffset, 0)
         XCTAssertEqual(yard.dayCount, 7)
-        let saturday = QuestionSketchParser.sketch(AskSkylinePresets.questions[3], now: now, timeZone: tz)
+        let saturday = QuestionSketchParser.sketch(Self.everyday[3], now: now, timeZone: tz)
         XCTAssertEqual(saturday.dayOffset, 4)
         XCTAssertEqual(saturday.tool, .confidence)
     }
@@ -143,25 +144,25 @@ final class AskSkylineTests: XCTestCase {
         XCTAssertFalse(missing.canAnswer)
     }
 
-    func testPresetAnswersAreNaturalSentences() {
+    func testEverydayAnswersAreNaturalSentences() {
         let snapshot = fixture()
-        let rain = ForecastAnswers.draft(question: AskSkylinePresets.questions[0], snapshot: snapshot)
+        let rain = ForecastAnswers.draft(question: Self.everyday[0], snapshot: snapshot)
         XCTAssertEqual(rain.spoken, "Yes. Rain is likely around 3 PM today (80%).")
         XCTAssertFalse(rain.spoken.contains("Rain:"))
 
-        let jacket = ForecastAnswers.draft(question: AskSkylinePresets.questions[1], snapshot: snapshot)
+        let jacket = ForecastAnswers.draft(question: Self.everyday[1], snapshot: snapshot)
         XCTAssertEqual(jacket.spoken, "Yes. It feels like 45°F tonight.")
         XCTAssertFalse(jacket.spoken.contains("Under"))
         XCTAssertFalse(jacket.spoken.contains(": yes"))
 
-        let yard = ForecastAnswers.draft(question: AskSkylinePresets.questions[2], snapshot: snapshot)
+        let yard = ForecastAnswers.draft(question: Self.everyday[2], snapshot: snapshot)
         XCTAssertEqual(
             yard.spoken,
             "Tomorrow looks like the best day for yard work: dry, partly cloudy, a high of 72°F, light wind. Sunday and Monday would also work. Rain is likely around 3 PM today (80%)."
         )
         XCTAssertFalse(yard.spoken.contains("Best outdoor day:"))
 
-        let saturday = ForecastAnswers.draft(question: AskSkylinePresets.questions[3], snapshot: fixture(accuracy: accuracy()))
+        let saturday = ForecastAnswers.draft(question: Self.everyday[3], snapshot: fixture(accuracy: accuracy()))
         XCTAssertEqual(saturday.spoken, "Not very sure about Saturday. The models differ by about 11° on the high.")
         XCTAssertFalse(saturday.spoken.contains("Low confidence:"))
     }
@@ -170,15 +171,8 @@ final class AskSkylineTests: XCTestCase {
         XCTAssertTrue(ForecastAssistantGate.availability(.available).isAvailable)
         XCTAssertEqual(ForecastAssistantGate.availability(.modelNotReady).reason, .modelNotReady)
         XCTAssertEqual(ForecastAssistantGate.availability(.appleIntelligenceNotEnabled).reason, .appleIntelligenceNotEnabled)
-        XCTAssertEqual(ForecastAssistantGate.presentation(.unavailable(.unsupportedOS)), .hidden)
-        XCTAssertEqual(ForecastAssistantGate.presentation(.unavailable(.deviceNotEligible)), .hidden)
-        let off = ForecastAssistantCopy.explanation(.appleIntelligenceNotEnabled)
-        XCTAssertEqual(ForecastAssistantGate.presentation(.unavailable(.appleIntelligenceNotEnabled)), .explain(off))
-        XCTAssertEqual(
-            ForecastAssistantGate.presentation(.unavailable(.modelNotReady)),
-            .explain(ForecastAssistantCopy.explanation(.modelNotReady))
-        )
-        XCTAssertEqual(ForecastAssistantGate.presentation(.provider(.onDevice)), .ready)
+        XCTAssertEqual(ForecastAssistantGate.availability(.unsupportedOS).reason, .unsupportedOS)
+        XCTAssertEqual(ForecastAssistantGate.availability(.deviceNotEligible).reason, .deviceNotEligible)
         XCTAssertEqual(ForecastAssistantRouter.select(preference: .automatic, candidates: []), .unavailable(.unsupportedOS))
 
         let on = ForecastAssistantCandidate(kind: .onDevice, availability: .available)
@@ -219,11 +213,15 @@ final class AskSkylineTests: XCTestCase {
 
     func testSessionUsesTheMockAndSkipsAnUnavailableProvider() async {
         let snapshot = fixture()
+        // A model that isn't ready is never asked. The person gets the forecast for that day, and is told why that's all.
         let dead = ScriptedAssistant(state: .unavailable(.modelNotReady), reading: AskReading(subject: .plan, isOutdoors: true))
         let skipped = await ForecastAssistantSession.ask(
             question: Self.unusual, snapshot: snapshot, providers: [dead], preference: .automatic)
-        XCTAssertEqual(skipped, .unavailable(.modelNotReady))
+        guard case .answered(let alone, let nobody) = skipped else { return XCTFail("expected the forecast, got \(skipped)") }
         XCTAssertEqual(dead.calls, 0)
+        XCTAssertNil(nobody)
+        XCTAssertEqual(alone.text, ForecastAnswers.draft(question: Self.unusual, snapshot: snapshot).spoken)
+        XCTAssertEqual(alone.note, ForecastAssistantCopy.unread(.modelNotReady, isForecast: true))
 
         let live = ScriptedAssistant(reading: AskReading(subject: .plan, isOutdoors: true, needsCalm: true, light: .day))
         let cloud = ScriptedAssistant(kind: .cloud, reading: AskReading(subject: .other))
@@ -250,12 +248,17 @@ final class AskSkylineTests: XCTestCase {
     func testAQuestionTheForecastSettlesNeverReachesTheModel() async {
         let snapshot = fixture()
         let model = ScriptedAssistant(reading: AskReading(subject: .other))
-        for question in AskSkylinePresets.questions + ["What's the weather tomorrow?", "when is sunset?", "how windy is it?"] {
+        for question in Self.everyday + ["What's the weather tomorrow?", "when is sunset?", "how windy is it?"] {
             let outcome = await ForecastAssistantSession.ask(
                 question: question, snapshot: snapshot, providers: [model], preference: .automatic)
             XCTAssertEqual(spoken(outcome), ForecastAnswers.draft(question: question, snapshot: snapshot).spoken, question)
+            // Nothing claims the model had a hand in an answer it never saw.
+            guard case .answered(let turn, let provider) = outcome else { return XCTFail("expected an answer to \(question)") }
+            XCTAssertNil(provider, question)
+            XCTAssertNil(turn.note, question)
         }
         XCTAssertEqual(model.calls, 0)
+        XCTAssertEqual(model.asked, 0)
     }
 
     func testAStuckModelIsLeftBehind() async {
@@ -722,9 +725,12 @@ private final class ScriptedAssistant: ForecastAssistantProvider, @unchecked Sen
     let reading: AskReading?
     private let lock = NSLock()
     private var _calls = 0
+    private var _asked = 0
     private var _prompt = ""
 
     var calls: Int { lock.withLock { _calls } }
+    /// How many times it was asked whether it can run.
+    var asked: Int { lock.withLock { _asked } }
     var prompt: String { lock.withLock { _prompt } }
 
     init(kind: ForecastAssistantKind = .onDevice, state: ForecastAssistantAvailability = .available, reading: AskReading?) {
@@ -733,7 +739,10 @@ private final class ScriptedAssistant: ForecastAssistantProvider, @unchecked Sen
         self.reading = reading
     }
 
-    func availability() -> ForecastAssistantAvailability { state }
+    func availability() -> ForecastAssistantAvailability {
+        lock.withLock { _asked += 1 }
+        return state
+    }
 
     func read(_ question: String) async throws -> AskReading {
         lock.withLock { _calls += 1; _prompt = question }

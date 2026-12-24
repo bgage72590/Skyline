@@ -11,6 +11,9 @@ public struct DailyDateLabel: Equatable, Sendable {
     public var weekdayTitle: String
     /// Localized short date, with the year when it differs from `now`.
     public var dateLine: String
+    /// One line for the dropdown, where a second line per row costs a row of height: "Today", or the weekday
+    /// and the day of the month ("Thu 24"). The month and year are in `accessibility`.
+    public var compactTitle: String
     /// Spoken date. "Today, " is prefixed when `isToday`. The year is included on the same rows as `dateLine`.
     public var accessibility: String
 
@@ -29,10 +32,13 @@ public struct DailyDateLabel: Equatable, Sendable {
         let weekdayTitle = isToday ? "Today" : DailyDateFormatter.string(day, template: "EEE", timeZone: timeZone, locale: locale)
         let dateLine = DailyDateFormatter.string(day, template: includeYear ? "yMMMd" : "MMMd", timeZone: timeZone, locale: locale)
         let spoken = DailyDateFormatter.string(day, template: includeYear ? "EEEEMMMMdy" : "EEEEMMMMd", timeZone: timeZone, locale: locale)
+        // Weekday first in every locale: the "EEEd" template gives "24 Thu" in US English.
+        let dayOfMonth = DailyDateFormatter.string(day, template: "d", timeZone: timeZone, locale: locale)
         return DailyDateLabel(
             isToday: isToday,
             weekdayTitle: weekdayTitle,
             dateLine: dateLine,
+            compactTitle: isToday ? weekdayTitle : "\(weekdayTitle) \(dayOfMonth)",
             accessibility: isToday ? "Today, \(spoken)" : spoken)
     }
 }

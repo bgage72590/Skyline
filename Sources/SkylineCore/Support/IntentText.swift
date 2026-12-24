@@ -9,8 +9,7 @@ public enum IntentText {
             parts.append("High \(units.temperatureString(t.high)), low \(units.temperatureString(t.low)).")
         }
         let tz = report.timeZone
-        parts.append(Briefing.headline(report, now: now, hourLabel: hourLabel(tz),
-                                       delta: { Int(units.temperatureDelta($0).rounded()) }))
+        parts.append(Briefing.headline(report, now: now, hourLabel: hourLabel(tz), units: units))
         if let a = report.activeAlerts(at: now).filter({ !$0.isCancellation }).max(by: { $0.severity < $1.severity }) {
             parts.append(alertPhrase(a, now: now, timeZone: tz))
         }

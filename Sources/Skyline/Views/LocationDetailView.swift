@@ -86,6 +86,7 @@ struct LocationDetailView: View {
                 let latest = widthBox.width
                 let wide = isWide ? latest >= Self.wideOff : latest >= Self.wideOn
                 if wide != isWide { isWide = wide }
+                if store.isWideLayout != wide { store.isWideLayout = wide }
                 let column = Self.columnWidth(forDetailWidth: latest, current: columnWidth)
                 if column != columnWidth { columnWidth = column }
             }
@@ -320,7 +321,7 @@ struct ForecastColumn: View {
             // QA probe: the content's top in scroll-view space (= −offset) into an unobserved box.
             .onGeometryChange(for: CGFloat.self) { $0.frame(in: .scrollView).minY } action: { ScrollProbe.heroMinY = $0 }
         }
-        .scrollIndicators(.never)
+        .scrollIndicators(.automatic)
         // A one-shot scroll request arrives as a change, so nothing here waits in a loop for one.
         .onChange(of: scrollRequest) { _, _ in
             proxy.scrollTo(ScrollProbe.dailyID, anchor: .top)
@@ -609,7 +610,7 @@ struct DailyCard: View {
                               spokenLabel: WinterDisplay.conditionLabel(weatherCode: day.weatherCode,
                                                                         winter: day.winter,
                                                                         analysed: day.winterAnalysed == true))
-                let caption: DailyPrecipCaption? = HourlyDisplay.dailyCaption(day, units: units)
+                let caption: DailyPrecipCaption? = HourlyDisplay.dailyCaption(day, in: report, units: units, now: Date())
                 if let caption {
                     switch caption {
                     case .snow(let text), .mix(let text):
@@ -628,6 +629,7 @@ struct DailyCard: View {
                         Text(text)
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(Color(red: 0.55, green: 0.82, blue: 1.0))
+                            .lineLimit(1).fixedSize()
                     }
                 }
             }

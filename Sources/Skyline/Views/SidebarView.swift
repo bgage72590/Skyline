@@ -50,7 +50,7 @@ struct SidebarView: View {
         }
         .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
-        .scrollIndicators(.never)
+        .scrollIndicators(.automatic)
         .background { SidebarBackdrop(report: store.selectedLocation.flatMap { store.reports[$0.id] }) }
         .environment(\.colorScheme, .dark)
         // ↑/↓ move between locations while the sidebar has focus (⌘↑/⌘↓ and ⌘1–9 work everywhere).
@@ -168,7 +168,8 @@ struct SidebarView: View {
             }
             .padding(.horizontal, 6)
         }
-        ForEach(store.searchResults) { result in
+        ForEach(Array(store.searchResults.enumerated()), id: \.element.id) { index, result in
+            let highlighted = store.highlightedSearchIndex == index
             Button { store.add(result) } label: {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
@@ -177,11 +178,19 @@ struct SidebarView: View {
                             .font(.caption).foregroundStyle(Glass.secondaryText)
                     }
                     Spacer()
-                    Image(systemName: "plus.circle.fill").font(.title3).foregroundStyle(.white.opacity(0.7))
+                    Image(systemName: "plus.circle.fill").font(.title3)
+                        .foregroundStyle(.white.opacity(highlighted ? 0.95 : 0.7))
                 }
                 .foregroundStyle(.white)
                 .padding(10)
-                .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(.white.opacity(highlighted ? 0.18 : 0.07),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    if highlighted {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(.white.opacity(0.55), lineWidth: 1)
+                    }
+                }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -284,11 +293,17 @@ struct SidebarRow: View {
                             .help("Data from \(report.map { Fmt.dataTime($0.freshnessDate) } ?? "")")
                             .accessibilityLabel("Updated \(age) ago")
                     }
-                    if let alert = report?.activeAlerts().first {
+                    if let activeAlerts = report?.activeAlerts(), let alert = activeAlerts.first {
                         Label(alert.event, systemImage: "exclamationmark.triangle.fill")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(AlertsCard.color(alert.severity))
                             .lineLimit(1)
+                        if let more = AlertCount.more(activeAlerts.count) {
+                            Text(more)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(AlertsCard.color(alert.severity).opacity(0.9))
+                                .fixedSize()
+                        }
                     } else {
                         Text(report?.current.condition.description ?? status ?? " ")
                             .font(.caption)

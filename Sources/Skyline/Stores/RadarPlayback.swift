@@ -101,6 +101,11 @@ final class RadarPlayback {
     @ObservationIgnored private let sinks = NSHashTable<AnyObject>.weakObjects()
     /// QA hook: the expanded map registers a zoom handler so the stress test can zoom programmatically.
     @ObservationIgnored var debugZoomHandler: ((Double) -> Void)?
+    @ObservationIgnored var zoomHandler: ((Double) -> Void)?
+
+    func zoom(by factor: Double) {
+        (zoomHandler ?? debugZoomHandler)?(factor)
+    }
     /// Measurement hooks (build 42 pan test): pan the expanded map by a fraction of its width/height,
     /// and read (visible holes in the shown frame, missing ring tiles, held tiles).
     @ObservationIgnored var debugPanHandler: ((Double, Double) -> Void)?

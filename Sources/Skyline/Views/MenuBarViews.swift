@@ -67,14 +67,18 @@ struct MenuBarContentView: View {
     private let updates = UpdateActivity.shared
     /// The other-cities list starts collapsed (Brian, Oct 17: keep it, but collapsed).
     @AppStorage("menuCitiesExpanded") private var citiesExpanded = false
+    @State private var detailsScroll: DropdownScroll = .fits
 
     var body: some View {
         let report = store.menuBarReport
-        VStack(alignment: .leading, spacing: 10) {
+        DropdownStack(spacing: 10, maxTotalHeight: max(0, GlobalHotkey.maxPanelHeight - 28),
+                      forcedScrollMax: Self.forcedDetailsHeight) {
             if let report {
                 header(report)
                 if let alert = report.activeAlerts().first {
                     let alertCount = report.activeAlerts().count
+                    let tint = AlertsCard.color(alert.severity)
+                    let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
                     // Opens the main window on this location with the full alert text.
                     Button {
                         store.selectedID = report.location.id
@@ -84,16 +88,24 @@ struct MenuBarContentView: View {
                         AppExit.showMainWindow(); GlobalHotkey.closePanel()
                         NSApp.activate()
                     } label: {
-                        HStack(spacing: 4) {
-                            Label("\(alert.event)\(alertCount > 1 ? " +\(alertCount - 1)" : "")",
+                        HStack(spacing: 6) {
+                            Label(MenuSummary.alertTitle(event: alert.event, count: alertCount),
                                   systemImage: "exclamationmark.triangle.fill")
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
                             Image(systemName: "chevron.right").font(.caption2.weight(.bold)).opacity(0.8)
                         }
                         .font(.callout.weight(.semibold))
-                        .foregroundStyle(AlertsCard.color(alert.severity))
-                        .contentShape(Rectangle())
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(shape.fill(tint.opacity(0.18)))
+                        .overlay(shape.strokeBorder(tint.opacity(0.45), lineWidth: 0.75))
+                        .contentShape(shape)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(MenuSummary.alertAccessibilityLabel(event: alert.event, count: alertCount))
                     .help("Read the full alert")
                 }
                 if let note = AlertCheckText.note(report) {
@@ -127,7 +139,7 @@ struct MenuBarContentView: View {
                 // keeps only the rest ("Tomorrow is 13° cooler.").
                 let headline = Briefing.headline(report, now: Date(),
                                                  hourLabel: { Fmt.hour($0, report.timeZone) },
-                                                 delta: { Int(store.units.temperatureDelta($0).rounded()) },
+                                                 units: store.units,
                                                  includeRain: false, includeSevere: false)
                 if !headline.isEmpty {
                     Text(headline)
@@ -143,14 +155,30 @@ struct MenuBarContentView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 // Everything below the headline scrolls if the dropdown would be taller than the screen (T21).
-                // Build 31: back to build 26's FitOrScroll sizing (natural height when it fits, scroll only
-                // when taller than the screen allows), with a single copy of the details: the layout
-                // measures the scroll view's ideal height, which is its content's natural height.
-                FitOrScroll(maxHeight: Self.maxDetailsHeight) {
-                    ScrollView { details(report) }
-                        .scrollIndicators(.automatic)
-                        .scrollBounceBehavior(.basedOnSize)
-                }
+                // DropdownStack measures the fixed rows above and below, then caps this section to whatever
+                // remains on the status item's screen (DropdownPlacement.scrollHeight).
+                ScrollView { details(report) }
+                    .scrollIndicators(detailsScroll.overflows ? .visible : .automatic)
+                    .scrollBounceBehavior(.basedOnSize)
+                    .onScrollGeometryChange(for: DropdownScroll.self) { geo in
+                        DropdownScroll(contentHeight: Double(geo.contentSize.height),
+                                       viewportHeight: Double(geo.visibleRect.height),
+                                       visibleBottom: Double(geo.visibleRect.maxY))
+                    } action: { _, next in
+                        if detailsScroll != next { detailsScroll = next }
+                    }
+                    .mask {
+                        if detailsScroll.hasMoreBelow {
+                            VStack(spacing: 0) {
+                                Color.black
+                                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                                    .frame(height: 28)
+                            }
+                        } else {
+                            Color.black
+                        }
+                    }
+                    .layoutValue(key: DropdownScrollSectionKey.self, value: true)
                 updatedLine(report)
             } else if let location = store.menuBarLocation {
                 if let error = store.errors[location.id], !store.isLoading(location) {
@@ -185,8 +213,18 @@ struct MenuBarContentView: View {
             // Build 35 footer (UI/UX spec "Footer layout fix"): seven controls no longer fit 316 pt, so the
             // daily ones stay visible as 28 pt icons and the rare ones move into a "…" menu.
             HStack(spacing: 0) {
-                Button("Open Skyline") { AppExit.showMainWindow(); GlobalHotkey.closePanel(); NSApp.activate() }
-                    .fixedSize()
+                Button {
+                    AppExit.showMainWindow(); GlobalHotkey.closePanel(); NSApp.activate()
+                } label: {
+                    Label("Open Skyline", systemImage: "macwindow")
+                        .font(.callout.weight(.medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(.white.opacity(0.14)))
+                        .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.5))
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
                 Spacer(minLength: 16)
                 HStack(spacing: 8) {
                     FooterIcon("map", help: "Show radar map") {
@@ -194,13 +232,6 @@ struct MenuBarContentView: View {
                         store.activeModule = nil; store.radarExpanded = true
                         AppExit.showMainWindow(); GlobalHotkey.closePanel(); NSApp.activate()
                     }
-                    Button { store.toggleTemperatureUnit() } label: {
-                        Text(store.units.temperature.label).font(.callout.weight(.semibold)).monospacedDigit()
-                            .frame(minWidth: 28, minHeight: 28).contentShape(Rectangle())
-                    }
-                    .help("Switch to \(store.units.temperature == .fahrenheit ? "°C" : "°F")")
-                    .accessibilityLabel("Temperature unit: \(store.units.temperature == .fahrenheit ? "Fahrenheit" : "Celsius")")
-                    .accessibilityHint("Switches to \(store.units.temperature == .fahrenheit ? "Celsius" : "Fahrenheit")")
                     if store.loadingIDs.isEmpty {
                         FooterIcon("arrow.clockwise", help: "Refresh weather") { Task { await store.refreshAll(force: true) } }
                     } else {
@@ -210,6 +241,10 @@ struct MenuBarContentView: View {
                     Menu {
                         // SettingsLink is inert in the ⌃⌥W HotkeyPanel, so Settings opens the AppKit way (QA #3).
                         // Each item also closes the ⌃⌥W hotkey panel (QA build-41 F1).
+                        Button(MenuSummary.unitToggleTitle(current: store.units.temperature)) {
+                            store.toggleTemperatureUnit()
+                        }
+                        Divider()
                         Button("Settings…") { GlobalHotkey.closePanel(); AppExit.openSettings() }
                         Button(updates.busyTitle ?? "Check for Updates…") {
                             GlobalHotkey.closePanel()
@@ -224,7 +259,7 @@ struct MenuBarContentView: View {
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .fixedSize()
-                    .help("More: Settings, Updates, Quit")
+                    .help("More: Temperature unit, Settings, Updates, Quit")
                     .accessibilityLabel("More options")
                 }
             }
@@ -273,13 +308,10 @@ struct MenuBarContentView: View {
         return f.string(from: date)
     }
 
-    /// Tallest the scrolling middle section may get: the screen's usable height minus the header,
-    /// alert, briefing and footer.
-    private static var maxDetailsHeight: CGFloat {
-        // QA hook: `-SkylineMenuMaxHeight 220` forces the scrolling case on a normal screen.
+    /// QA hook: `-SkylineMenuMaxHeight 220` forces the scrolling case on a normal screen.
+    private static var forcedDetailsHeight: CGFloat? {
         let forced = UserDefaults.standard.double(forKey: "SkylineMenuMaxHeight")
-        if forced > 0 { return forced }
-        return max(260, (NSScreen.main?.visibleFrame.height ?? 800) - 300)
+        return forced > 0 ? CGFloat(forced) : nil
     }
 
     @ViewBuilder
@@ -390,53 +422,49 @@ struct MenuBarContentView: View {
 
     static let popBlue = Color(red: 0.55, green: 0.80, blue: 1.0)
 
-    /// Wind, humidity, UV, air quality, sunrise/sunset and pressure in a 3 × 2 grid of small tiles.
+    /// Wind, humidity, UV (or Rain today after dark), air quality, sunrise/sunset and pressure in a 3 × 2 grid.
     private func conditionsGrid(_ report: WeatherReport) -> some View {
-        let c = report.current
         let tz = report.timeZone
-        let now = Date()
-        let gust = Briefing.peak(report.hourly.compactMap { h in h.windGust.map { (h.time, $0) } }, from: c.time, hours: 24)
-        var tiles: [(String, String, String, String)] = []  // symbol, title, value, caption
-        tiles.append(("wind", "Wind", store.units.speedString(c.windSpeed),
-                      // The gust is the highest in the next 24 h, and says so (it read as the current gust).
-                      c.windDirection.map { "from \(Compass.abbreviation($0))" + (gust.map { " · " + MenuSummary.gustCaption(store.units.speedString($0.value)) } ?? "") }
-                        ?? (gust.map { MenuSummary.gustCaption(store.units.speedString($0.value)) } ?? "")))
-        if let humidity = c.humidity {
-            tiles.append(("humidity.fill", "Humidity", "\(Int(humidity.rounded()))%",
-                          MenuSummary.comfort(dewPointC: c.dewPoint).map { "\($0) · dew \(store.units.temperatureString(c.dewPoint))" } ?? ""))
-        }
-        if let uv = c.uvIndex {
-            let peak = report.today?.uvIndexMax.map { " · max \(Int($0.rounded()))" } ?? ""
-            tiles.append(("sun.max.fill", "UV", "\(Int(uv.rounded()))", UVScale.category(uv) + peak))
-        }
-        if let aq = report.airQuality {
-            tiles.append(("aqi.medium", "Air quality", "\(aq.usAQI)", aq.category))
-        }
-        if let sun = MenuSummary.nextSunEvent(report, now: now) {
-            tiles.append((sun.isSunrise ? "sunrise.fill" : "sunset.fill", sun.isSunrise ? "Sunrise" : "Sunset",
-                          Fmt.time(sun.time, tz), { var cal = Calendar(identifier: .gregorian); cal.timeZone = tz
-                            return cal.isDate(sun.time, inSameDayAs: now) ? "today" : "tomorrow" }()))
-        }
-        if tiles.count < 6, let p = report.pressure(at: now) {
-            tiles.append(("gauge.with.dots.needle.50percent", "Pressure", store.units.pressureString(p), ""))
-        }
-        if tiles.count < 6, let today = report.today, let chance = today.precipitationProbability {
-            tiles.append(("drop.fill", MenuSummary.chanceTitle(today), "\(Int(chance.rounded()))%", ""))
-        }
-        let columns = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
-        return LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
-            ForEach(Array(tiles.prefix(6).enumerated()), id: \.offset) { _, t in
-                VStack(alignment: .leading, spacing: 2) {
-                    Label(t.1, systemImage: t.0).font(.caption2.weight(.semibold)).opacity(0.85).lineLimit(1)
-                    Text(t.2).font(.callout.weight(.semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
-                    // The wind caption is the longest ("from WNW · 24-h peak gust 100 km/h"). Three lines
-                    // plus a small shrink keep the whole label inside the cell.
-                    Text(t.3.isEmpty ? " " : t.3).font(.caption2).opacity(0.85).lineLimit(3).minimumScaleFactor(0.7)
-                        .fixedSize(horizontal: false, vertical: true)
+        let tiles = MenuSummary.tiles(report, units: store.units, now: Date(), timeLabel: { Fmt.time($0, tz) })
+        let rows = MenuSummary.tileRows(tiles)
+        return Grid(alignment: .topLeading, horizontalSpacing: 8, verticalSpacing: 8) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                GridRow {
+                    ForEach(row) { tile in
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 4) {
+                                Image(systemName: tile.symbol)
+                                    .frame(width: 14, alignment: .center)
+                                    .accessibilityHidden(true)
+                                Text(tile.title).lineLimit(1)
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .opacity(0.85)
+                            Text(tile.value)
+                                .font(.callout.weight(.semibold))
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                            Text(tile.caption.isEmpty ? " " : tile.caption)
+                                .font(.caption2)
+                                .opacity(0.85)
+                                .lineLimit(2)
+                                .minimumScaleFactor(0.75)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 58, maxHeight: .infinity, alignment: .topLeading)
+                        .menuGlass(cornerRadius: 14, padding: 8)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(tile.spoken)
+                    }
+                    if row.count < MenuSummary.tileColumns {
+                        ForEach(row.count..<MenuSummary.tileColumns, id: \.self) { _ in
+                            Color.clear
+                                .frame(maxWidth: .infinity)
+                                .gridCellUnsizedAxes(.vertical)
+                        }
+                    }
                 }
-                .frame(maxWidth: .infinity, minHeight: 58, alignment: .topLeading)
-                .menuGlass(cornerRadius: 14, padding: 8)
-                .accessibilityElement(children: .combine)
             }
         }
     }
@@ -445,7 +473,8 @@ struct MenuBarContentView: View {
     /// whose data is stale is dimmed and says how old it is (they refresh on open when stale).
     @ViewBuilder
     private func otherLocations(_ report: WeatherReport) -> some View {
-        let others = store.allLocations.filter { $0.id != report.location.id }.prefix(5)
+        let allOthers = store.allLocations.filter { $0.id != report.location.id }
+        let others = allOthers.prefix(MenuSummary.otherCitiesLimit)
         if !others.isEmpty {
             VStack(spacing: 2) {
                 Button {
@@ -453,7 +482,8 @@ struct MenuBarContentView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Text("Other cities").font(.callout.weight(.medium))
-                        Text("\(others.count)").font(.caption.weight(.semibold)).opacity(0.7)
+                        Text(MenuSummary.otherCitiesBadge(total: allOthers.count))
+                            .font(.caption.weight(.semibold)).opacity(0.7)
                         Spacer()
                         Image(systemName: "chevron.right").font(.caption.weight(.bold)).opacity(0.8)
                             .rotationEffect(.degrees(citiesExpanded ? 90 : 0))
@@ -463,12 +493,29 @@ struct MenuBarContentView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(citiesExpanded ? "Hide other cities" : "Show other cities")
+                .accessibilityLabel((citiesExpanded ? "Hide " : "Show ") + MenuSummary.otherCitiesSpoken(total: allOthers.count))
                 if citiesExpanded {
                     TimelineView(.periodic(from: .now, by: 60)) { context in
                         VStack(spacing: 2) {
                             ForEach(Array(others)) { location in
                                 cityRow(location, now: context.date)
+                            }
+                            if allOthers.count > MenuSummary.otherCitiesLimit {
+                                Button {
+                                    AppExit.showMainWindow(); GlobalHotkey.closePanel(); NSApp.activate()
+                                } label: {
+                                    HStack {
+                                        Text("Show all \(allOthers.count) in Skyline…")
+                                        Spacer()
+                                        Image(systemName: "arrow.up.forward").font(.caption2.weight(.semibold))
+                                    }
+                                    .font(.caption.weight(.medium))
+                                    .opacity(0.8)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
                     }
@@ -509,13 +556,6 @@ struct MenuBarContentView: View {
     }
 
     private func daily(_ report: WeatherReport) -> some View {
-        func spoken(_ day: DailyForecast, _ label: DailyDateLabel) -> String {
-            var parts = [label.accessibility, day.condition.description]
-            if let pop = HourlyDisplay.popText(day), !pop.isEmpty { parts.append(pop) }
-            parts.append(store.units.temperatureString(day.low, withUnit: true))
-            parts.append(store.units.temperatureString(day.high, withUnit: true))
-            return parts.joined(separator: ", ")
-        }
         let days = Array(report.upcomingDays().prefix(5))
         let low = days.map(\.low).min() ?? 0
         let high = days.map(\.high).max() ?? 1
@@ -523,34 +563,43 @@ struct MenuBarContentView: View {
         return VStack(spacing: 6) {
             ForEach(Array(days.enumerated()), id: \.element.id) { _, day in
                 let label = DailyDateLabel.label(day: day.date, now: now, timeZone: report.timeZone)
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text(label.weekdayTitle)
-                        Text(label.dateLine)
-                            .font(.caption2)
-                            .foregroundStyle(Glass.secondaryText)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.7)
-                    }
-                    .frame(width: 46, alignment: .leading)
+                let caption = HourlyDisplay.dailyCaption(day, in: report, units: store.units, now: now)
+                HStack(spacing: 6) {
+                    Text(label.compactTitle)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(width: 52, alignment: .leading)
                     WeatherSymbol(condition: day.condition, isDay: true, size: 14)
                         .frame(width: 22)
-                    // Rain chance on the day's row, same rule as the hourly row.
-                    Text(HourlyDisplay.popText(day) ?? "").font(.caption2.weight(.semibold))
-                        .foregroundStyle(Self.popBlue)
-                        .frame(width: 30, alignment: .leading)
+                    Group {
+                        if let caption {
+                            switch caption {
+                            case .snow(let text), .mix(let text):
+                                Text(text).foregroundStyle(.white)
+                            case .ice(let text), .chance(let text):
+                                Text(text).foregroundStyle(Self.popBlue)
+                            }
+                        } else {
+                            Text("")
+                        }
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize()
+                    .frame(minWidth: 34, alignment: .leading)
                     Text(store.units.temperatureString(day.low, withUnit: true)).opacity(0.8)
                         .lineLimit(1).minimumScaleFactor(0.7)
-                        .frame(width: 50, alignment: .trailing)
-                    TemperatureRangeBar(rangeLow: low, rangeHigh: high, low: day.low, high: day.high)
+                        .frame(width: 46, alignment: .trailing)
+                    TemperatureRangeBar(rangeLow: low, rangeHigh: high, low: day.low, high: day.high,
+                                        current: label.isToday ? report.current.temperature : nil)
                     Text(store.units.temperatureString(day.high, withUnit: true))
                         .lineLimit(1).minimumScaleFactor(0.7)
-                        .frame(width: 50, alignment: .trailing)
+                        .frame(width: 46, alignment: .trailing)
                 }
                 .font(.callout.weight(.medium))
                 .monospacedDigit()
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(spoken(day, label))
+                .accessibilityLabel(MenuSummary.dailyRowSpoken(day, label: label, caption: caption, units: store.units))
                 .onAppear { DailyDateLog.line(timeZone: report.timeZone, now: now, label: label) }
             }
         }
@@ -645,21 +694,65 @@ extension View {
     }
 }
 
-/// Gives its single subview (a ScrollView around the content) the content's natural height when that
-/// fits under `maxHeight`, else `maxHeight`, so it scrolls only when really taller (build 26 sizing,
-/// one copy of the content). Pure layout: no state is written while measuring, so the dropdown window
-/// never sizes itself from a not-yet-measured height (the "squeezed" dropdown of builds 27-30).
-struct FitOrScroll: Layout {
-    var maxHeight: CGFloat
+private struct DropdownScrollSectionKey: LayoutValueKey {
+    static let defaultValue = false
+}
+
+/// Vertical stack for the dropdown that measures every fixed row (header, alert, headline, footer) first,
+/// then gives the single scrolling section its natural height when it fits on the status item's screen or
+/// caps it via `DropdownPlacement.scrollHeight`. Pure layout: no state is written while measuring, so the
+/// dropdown window never sizes itself from a stale height.
+struct DropdownStack: Layout {
+    var spacing: CGFloat
+    var maxTotalHeight: CGFloat
+    var forcedScrollMax: CGFloat?
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard let content = subviews.first else { return .zero }
-        let natural = content.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
-        return CGSize(width: proposal.width ?? natural.width, height: min(natural.height, maxHeight))
+        let width = proposal.width ?? 316
+        let sizes = measure(subviews: subviews, width: width)
+        let totalHeight = sizes.reduce(0) { $0 + $1.height } + spacing * CGFloat(max(0, subviews.count - 1))
+        return CGSize(width: width, height: totalHeight)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
+        let sizes = measure(subviews: subviews, width: bounds.width)
+        var y = bounds.minY
+        for (subview, size) in zip(subviews, sizes) {
+            subview.place(at: CGPoint(x: bounds.minX, y: y),
+                          proposal: ProposedViewSize(width: bounds.width, height: size.height))
+            y += size.height + spacing
+        }
+    }
+
+    private func measure(subviews: Subviews, width: CGFloat) -> [CGSize] {
+        let itemProposal = ProposedViewSize(width: width, height: nil)
+        var heights = [CGFloat](repeating: 0, count: subviews.count)
+        var scrollIndex: Int?
+        var fixedHeight: CGFloat = spacing * CGFloat(max(0, subviews.count - 1))
+
+        for (i, subview) in subviews.enumerated() {
+            let natural = subview.sizeThatFits(itemProposal).height
+            heights[i] = natural
+            if subview[DropdownScrollSectionKey.self] {
+                scrollIndex = i
+            } else {
+                fixedHeight += natural
+            }
+        }
+
+        if let i = scrollIndex {
+            let natural = heights[i]
+            if let forced = forcedScrollMax {
+                heights[i] = min(natural, forced)
+            } else {
+                heights[i] = CGFloat(DropdownPlacement.scrollHeight(
+                    natural: Double(natural),
+                    fixed: Double(fixedHeight),
+                    maxHeight: Double(maxTotalHeight)
+                ))
+            }
+        }
+        return heights.map { CGSize(width: width, height: $0) }
     }
 }
 
