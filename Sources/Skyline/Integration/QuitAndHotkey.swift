@@ -229,14 +229,15 @@ enum GlobalHotkey {
     }
 
     /// Screen geometry for the status item's display (the same screen `HotkeyPanel.place` uses).
-    static func screenGeometry(for statusFrame: NSRect? = statusButton()?.window?.frame) -> (status: DropdownBox?, visible: DropdownBox, screenTop: Double) {
+    static func screenGeometry(for statusFrame: NSRect? = nil) -> (status: DropdownBox?, visible: DropdownBox, screenTop: Double) {
+        let resolvedStatusFrame = statusFrame ?? statusButton()?.window?.frame
         let screen = NSScreen.screens.first { screen in
-            guard let statusFrame else { return false }
-            return screen.frame.intersects(statusFrame)
+            guard let resolvedStatusFrame else { return false }
+            return screen.frame.intersects(resolvedStatusFrame)
         } ?? NSScreen.main
         let visibleRect = screen?.visibleFrame ?? NSScreen.screens.first?.visibleFrame ?? .zero
         let visible = DropdownBox(x: visibleRect.origin.x, y: visibleRect.origin.y, width: visibleRect.width, height: visibleRect.height)
-        let status = statusFrame.map { DropdownBox(x: $0.origin.x, y: $0.origin.y, width: $0.width, height: $0.height) }
+        let status = resolvedStatusFrame.map { DropdownBox(x: $0.origin.x, y: $0.origin.y, width: $0.width, height: $0.height) }
         let screenTop = screen.map { Double($0.frame.maxY) } ?? visible.maxY
         return (status, visible, screenTop)
     }
