@@ -163,6 +163,9 @@ final class WeatherStore {
     }
     /// Bumped to ask the detail area to take keyboard focus (⌘⇧F); views move @FocusState on change.
     var focusContentRequest = 0
+    /// Bumped to ask the forecast column on screen to bring its 10-day card to the top. The column
+    /// acts on the change, so it never has to poll for a request. Only the overscan hit-test asks.
+    var scrollToDailyRequest = 0
 
     private(set) var isMainWindowVisible = false
     /// Last time a window, the dropdown, or Settings closed, or the app was activated after launch.

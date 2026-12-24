@@ -20,7 +20,7 @@ enum MemoryTest {
     }
 
     static func log(_ s: String) { print("[mem] \(s)"); fflush(stdout) }
-    static func mb() -> Int { StressTest.footprintMB() }
+    static func mb() -> Int { MemoryFootprint.megabytes() }
 
     static func sleep(_ s: Double) async { try? await Task.sleep(for: .milliseconds(Int(s * 1000))) }
 
