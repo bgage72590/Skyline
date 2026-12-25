@@ -81,8 +81,9 @@ public actor BenchmarkStore {
     private var metadataLoaded = false
     private var historyLoaded = false
     private var didStartupMaintenance = false
-    /// Files that don't match memory: rows were dropped, a line didn't decode, or the file isn't there yet.
-    /// Only `prune` rewrites them. A dropped row that is read again after a crash is dropped again.
+    /// Files that don't match memory: rows were dropped, a line didn't decode, the file isn't there yet, or a
+    /// finished day got its rain filled in (`scoreCompletedDays`). `prune` and `releaseIdleHistory` rewrite
+    /// them. A dropped row that is read again after a crash is dropped again, and a day is filled in again.
     private var stale: Set<String> = []
     private var meta: [String: Meta] = [:]
     private var global = GlobalMeta()
@@ -169,6 +170,8 @@ public actor BenchmarkStore {
     }
 
     /// Persist NWS temperatures (already fetched by verifyIfDue) so US daily high/low can reach 20 distinct hours.
+    /// Each reading keeps whether it was precipitating and its hourly amount, so a finished day's hours can be
+    /// labelled wet or dry the way a forecast hour is (`scoreCompletedDays`).
     public func recordNWSTemps(key: String, stationID: String?, obs: [StationObservation]) {
         load()
         assertOffMain()
@@ -176,7 +179,8 @@ public actor BenchmarkStore {
         var seen = have
         let rows = obs.compactMap { o -> MetarObservationRecord? in
             guard let t = o.temperatureC, seen.insert(o.time).inserted else { return nil }
-            return MetarObservationRecord(loc: key, stationID: stationID ?? "NWS", time: o.time, temperatureC: t, windKmh: o.windKmh, wet: o.precipitating)
+            return MetarObservationRecord(loc: key, stationID: stationID ?? "NWS", time: o.time, temperatureC: t,
+                                          windKmh: o.windKmh, wet: o.precipitating, precipMM: o.precipLastHourMM)
         }
         guard !rows.isEmpty else { return }
         metars.append(contentsOf: rows)
@@ -751,19 +755,29 @@ public actor BenchmarkStore {
         return { $0.kind == .skyline && $0.valid >= since && learners.contains($0.loc) }
     }
 
-    /// Score completed local days from METAR (or injected NWS) temperatures.
+    /// Score completed local days from METAR (or injected NWS) temperatures, and say whether each was wet
+    /// (any wet hour from 6 AM to midnight) so its rain chance can be checked.
     public func scoreCompletedDays(key: String, timeZoneIdentifier: String,
                                    extraTemps: [(Date, Double)] = []) {
         load()
         assertOffMain()
         guard let tz = TimeZone(identifier: timeZoneIdentifier) else { return }
         let t = now()
-        var temps = metars.filter { $0.loc == key }.compactMap { r -> (Date, Double)? in
+        let stationRows = metars.filter { $0.loc == key }
+        var temps = stationRows.compactMap { r -> (Date, Double)? in
             guard let c = r.temperatureC else { return nil }
             return (r.time, c)
         }
         temps.append(contentsOf: extraTemps)
         guard let earliest = temps.map(\.0).min() else { return }
+        // The stored readings as observations, made only if some day's rain still has to be worked out.
+        var madeReadings: [StationObservation]?
+        func readings() -> [StationObservation] {
+            if let madeReadings { return madeReadings }
+            let made = METARClient.asStationObservations(stationRows)
+            madeReadings = made
+            return made
+        }
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = tz
         var day = cal.startOfDay(for: earliest)
@@ -773,17 +787,31 @@ public actor BenchmarkStore {
             defer { day = cal.date(byAdding: .day, value: 1, to: day) ?? day.addingTimeInterval(86400) }
             if dailyObs.contains(where: { $0.loc == key && abs($0.localDay.timeIntervalSince(day)) < 1 }) { continue }
             guard let ext = LocalDayAggregator.extremes(temps: temps, day: day, timeZone: tz, now: t) else { continue }
+            // Nil this soon after midnight more often than not: the day's last hours haven't settled.
+            let rain = LocalDayAggregator.rainDay(readings(), day: day, timeZone: tz)
             let obs = DailyObservedExtremes(loc: key, localDay: day, timeZoneIdentifier: timeZoneIdentifier,
                                             highC: ext.high, lowC: ext.low, distinctHours: ext.hours,
                                             stationID: meta[key]?.station?.stationID,
-                                            source: extraTemps.isEmpty ? "metar" : "nws_or_metar")
+                                            source: extraTemps.isEmpty ? "metar" : "nws_or_metar",
+                                            wetDaytime: rain?.wet, rainLabeledHours: rain?.labeledHours)
             dailyObs.append(obs)
             newObs.append(obs)
         }
-        if !newObs.isEmpty {
-            append(newObs, to: "daily-obs.jsonl")
-            recomputeSummaries(for: [key])
+        if !newObs.isEmpty { append(newObs, to: "daily-obs.jsonl") }
+        // A day scored before its last hours had settled gets its rain now. The row changes, so the file is
+        // rewritten with the next flush (once per city per day). Only days young enough that every reading
+        // is still stored are looked at; an older row from before rain was recorded stays as it is.
+        let young = t.addingTimeInterval(-Double(BenchmarkRetention.everyMetarDays - 1) * Self.secondsPerDay)
+        var filled = false
+        for i in dailyObs.indices where dailyObs[i].loc == key && dailyObs[i].rainLabeledHours == nil
+            && dailyObs[i].localDay >= young {
+            guard let rain = LocalDayAggregator.rainDay(readings(), day: dailyObs[i].localDay, timeZone: tz) else { continue }
+            dailyObs[i].wetDaytime = rain.wet
+            dailyObs[i].rainLabeledHours = rain.labeledHours
+            filled = true
         }
+        if filled { stale.insert("daily-obs.jsonl") }
+        if !newObs.isEmpty || filled { recomputeSummaries(for: [key]) }
     }
 
     /// Seed helpers for tests (bypass network).

@@ -246,6 +246,11 @@ public actor ForecastVerifier {
         pairPending(with: obs, key: key)
     }
 
+    /// A forecast hour is paired once and its label is never looked at again, so it is not paired until the
+    /// observations run `ObservationAggregator.labelSettleDelay` (45 minutes) past it. Paired the moment the
+    /// hour passed, it got its label from whichever readings had been published by then: a dry label where
+    /// the hourly amount arrived a few minutes later, and no label at all where too few readings were in.
+    /// Until then the hour waits on the list, as it already did for up to 36 hours when a station was late.
     private func pairPending(with obs: [StationObservation], key: String) {
         let t = now()
         var newPairs: [VerifiedRecord] = []
@@ -254,11 +259,14 @@ public actor ForecastVerifier {
         let expiryCutoff = t.addingTimeInterval(-36 * 3600)
         let pendingChanged = pending.filterCity(key) { r in
             guard r.valid <= dueCutoff else { return true }
-            if r.valid <= latest, let o = ObservationAggregator.observe(obs, validTime: r.valid) {
+            if ObservationAggregator.labelIsSettled(validTime: r.valid, latestObservation: latest),
+               let o = ObservationAggregator.observe(obs, validTime: r.valid) {
                 newPairs.append(VerifiedRecord(r, o))
                 return false
             }
-            return r.valid > expiryCutoff // observations may still arrive
+            // Observations may still arrive. After 36 hours they won't: a station that has said nothing for
+            // that long, or nothing near this hour, leaves it unpaired, and it is dropped.
+            return r.valid > expiryCutoff
         }
         if pendingChanged { writePending() }
         if !newPairs.isEmpty {
@@ -875,7 +883,11 @@ public actor ForecastVerifier {
             let reach = newest.addingTimeInterval(ObservationAggregator.instantTolerance)
             for r in pending.records(for: key, validAtOrBefore: reach) {
                 guard let o = ObservationAggregator.observe(obs, validTime: r.valid), let ot = o.t else { continue }
-                checked.insert(PendingHour(issued: r.issued, valid: r.valid))
+                // Abroad this loop is where a forecast is paired for good, as `pairPending` is for a US one,
+                // so it waits the same way for the hour's rain label to settle. The temperature pairs below
+                // don't wait: a temperature is read once, and offering the same pair again adds nothing.
+                let settled = ObservationAggregator.labelIsSettled(validTime: r.valid, latestObservation: newest)
+                if settled { checked.insert(PendingHour(issued: r.issued, valid: r.valid)) }
                 if let bt = r.values(.blend)?.t {
                     pairs.append(BenchmarkHourlyPair(loc: key, issued: r.issued, valid: r.valid, kind: .skyline,
                                                      forecastC: bt, observedC: ot, uncorrectedC: bt))
@@ -888,7 +900,7 @@ public actor ForecastVerifier {
                     pairs.append(BenchmarkHourlyPair(loc: key, issued: r.issued, valid: r.valid, kind: .bestMatch,
                                                      forecastC: mt, observedC: ot))
                 }
-                if !isUS, r.leadHours >= BiasCorrection.minLeadHoursForLearning {
+                if !isUS, settled, r.leadHours >= BiasCorrection.minLeadHoursForLearning {
                     metarPairs.append(VerifiedRecord(r, o))
                 }
             }

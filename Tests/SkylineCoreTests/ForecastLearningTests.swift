@@ -92,7 +92,8 @@ final class ForecastLearningTests: XCTestCase {
                     out.append(VerifiedRecord(
                         ForecastRecord(loc: "40.0000,-75.2000", issued: valid.addingTimeInterval(-3 * 3600),
                                        valid: valid, f: forecast),
-                        ObservedHour(t: 10, wet: wet)))
+                        // Rain amount is scored against the measured amount, so the station reports one.
+                        ObservedHour(t: 10, wet: wet, p: wet ? 1 : 0)))
                 }
             }
             return out

@@ -17,9 +17,11 @@ final class RainLearningTests: XCTestCase {
 
     // MARK: 1 — kind mapping
 
-    func testPopKindIsOnlyHourlyProbability() {
+    /// A day's rain chance is a chance too. It used to be counted with the amounts, so what was learned about
+    /// a source's rain amounts was read for its day chance.
+    func testPopKindIsTheHourlyAndTheDailyProbability() {
         XCTAssertEqual(BlendWeights.kind(of: "precipitation_probability"), .pop)
-        XCTAssertEqual(BlendWeights.kind(of: "precipitation_probability_max"), .rain)
+        XCTAssertEqual(BlendWeights.kind(of: "precipitation_probability_max"), .pop)
         XCTAssertEqual(BlendWeights.kind(of: "precipitation"), .rain)
         XCTAssertEqual(BlendWeights.kind(of: "precipitation_sum"), .rain)
         XCTAssertEqual(BlendWeights.kind(of: "temperature_2m"), .temperature)

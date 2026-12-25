@@ -178,11 +178,23 @@ public enum METARClient {
         return out.sorted { $0.time < $1.time }
     }
 
-    /// Convert METAR records to `StationObservation` for reuse with `ObservationAggregator` / daily extremes.
+    /// Convert stored station rows to `StationObservation` for reuse with `ObservationAggregator` / daily extremes.
+    ///
+    /// A METAR report is marked as one, so two of them half an hour apart are enough to label an hour: a
+    /// METAR carries no hourly amount, and a station that reports every half hour never has the three
+    /// readings an hour otherwise needs. A row copied from the NWS station feed keeps the three-reading rule
+    /// and its hourly amount when one was saved.
+    ///
+    /// A report with no weather group counts as a dry reading: that is how a METAR says there was no weather.
+    /// One from an automatic station that wrote `//` there instead could not tell, and is marked so it is
+    /// not counted as a dry reading.
     public static func asStationObservations(_ records: [MetarObservationRecord]) -> [StationObservation] {
         records.map {
-            StationObservation(time: $0.time, temperatureC: $0.temperatureC, windKmh: $0.windKmh,
-                               precipLastHourMM: nil, precipitating: $0.wet ?? false)
+            let couldNotTell = $0.wet == nil && ($0.raw.map(METARParser.weatherIsMissing) ?? false)
+            return StationObservation(time: $0.time, temperatureC: $0.temperatureC, windKmh: $0.windKmh,
+                                      precipLastHourMM: $0.precipMM, precipitating: $0.wet ?? false,
+                                      feed: $0.isMETARReport ? .metarReport : .nwsStation,
+                                      weatherObserved: !couldNotTell)
         }
     }
 

@@ -8,8 +8,19 @@ public struct SourceScore: Codable, Hashable, Sendable {
     public var windN = 0.0, windAbs = 0.0
     public var hits = 0.0, misses = 0.0, falseAlarms = 0.0, correctNegatives = 0.0
     public var brierN = 0.0, brierSum = 0.0
-    /// Rain judged the same way for every source (amount ≥ 0.2 mm in the hour, which every model gives):
-    /// the learned rain weight compares like with like. Age-weighted count of hours and of wrong calls.
+    /// Rain amount, judged the same way for every source and against what the station measured: the
+    /// forecast says at least `ObservedHour.measurableMM` for the hour, and the station did or didn't measure
+    /// that much (`ObservedHour.measurable`). Age-weighted counts of the four outcomes. Hours whose label came
+    /// from present weather alone, with no amount, are in none of them.
+    public var amountHits = 0.0, amountMisses = 0.0, amountFalseAlarms = 0.0, amountCorrectNegatives = 0.0
+    /// The distinct valid hours (hours since 1970) and UTC days on which the station measured rain and this
+    /// source had an amount. One wet hour is forecast from several lead times, so the weighted counts above
+    /// grow faster than the evidence does; these do not.
+    public var measuredWetHours: Set<Int> = [], measuredWetDays: Set<Int> = []
+    /// The rain-amount sums from before measured amounts were scored: hours with a forecast amount, and
+    /// those where "amount ≥ 0.2 mm" disagreed with the wet label. `add` no longer fills them, because the
+    /// share they give is lowest for a source that rarely forecasts rain. They stay for `ForecastReplay`, which
+    /// builds its scores by hand and sets only these; see `AdaptiveWeighting.error`.
     public var amountRainN = 0.0, amountRainWrong = 0.0
     /// Distinct UTC days with a verified pair, per kind. Hours from one afternoon are strongly correlated,
     /// so learning requires several *days* of evidence per bucket and source, not just many hours.
@@ -32,7 +43,32 @@ public struct SourceScore: Codable, Hashable, Sendable {
     public var rainAccuracy: Double? { rainN > 0 ? (hits + correctNegatives) / rainN : nil }
     public var brier: Double? { brierN > 0 ? brierSum / brierN : nil }
 
-    mutating func add(_ f: SourceValues, _ o: ObservedHour, weight: Double, day: Int = 0) {
+    /// Age-weighted hours scored for rain amount.
+    public var amountN: Double { amountHits + amountMisses + amountFalseAlarms + amountCorrectNegatives }
+    /// Age-weighted hours with measured rain. A score of skill at rain is only as sure as the rain it was
+    /// scored on, however many dry hours came with it, so this is the count the rain weight is shrunk on.
+    /// It is the same for every source scored on the same hours, whatever each of them forecast.
+    public var amountWetN: Double { amountHits + amountMisses }
+    /// Age-weighted hours where rain was forecast or measured.
+    public var amountEventN: Double { amountHits + amountMisses + amountFalseAlarms }
+    /// How often measurable rain was forecast over how often it was measured: above 1 forecasts it too often,
+    /// below 1 too rarely.
+    public var amountBias: Double? { amountWetN > 0 ? (amountHits + amountFalseAlarms) / amountWetN : nil }
+    /// Critical success index (threat score): hits over every hour where rain was forecast or measured.
+    public var amountCSI: Double? { amountEventN > 0 ? amountHits / amountEventN : nil }
+    /// Equitable threat score: the critical success index with the hits expected by chance taken out of both
+    /// halves. 1 is perfect and 0 is what forecasting rain at random, or never, or always, scores. Unlike the
+    /// share of hours called right, it can't be raised by forecasting less rain than falls.
+    public var amountETS: Double? {
+        let n = amountN
+        guard n > 0 else { return nil }
+        let byChance = amountWetN * (amountHits + amountFalseAlarms) / n
+        let denominator = amountEventN - byChance
+        return denominator > 0 ? (amountHits - byChance) / denominator : nil
+    }
+
+    /// - Parameter hour: the valid hour, in hours since 1970. Nil counts a day's wet hours as one.
+    mutating func add(_ f: SourceValues, _ o: ObservedHour, weight: Double, day: Int = 0, hour: Int? = nil) {
         if let ft = f.t, let ot = o.t {
             tempN += weight; tempAbs += weight * abs(ft - ot); tempBias += weight * (ft - ot)
             tempDays.insert(day)
@@ -42,10 +78,18 @@ public struct SourceScore: Codable, Hashable, Sendable {
             windN += weight; windAbs += weight * abs(fw - ow)
             windDays.insert(day)
         }
-        if let wet = o.wet, let amount = f.p {
-            amountRainN += weight
-            if (amount >= 0.2) != wet { amountRainWrong += weight }
+        if let measured = o.measurable, let amount = f.p {
+            switch (amount >= ObservedHour.measurableMM, measured) {
+            case (true, true): amountHits += weight
+            case (false, true): amountMisses += weight
+            case (true, false): amountFalseAlarms += weight
+            case (false, false): amountCorrectNegatives += weight
+            }
             rainDays.insert(day)
+            if measured {
+                measuredWetHours.insert(hour ?? day * 24)
+                measuredWetDays.insert(day)
+            }
         }
         if let wet = o.wet, let call = f.callsRain {
             if wet { wetHours += 1; if call { wetHoursCaught += 1 } }
@@ -92,12 +136,14 @@ public enum AccuracyScorer {
             let weight = halfLifeDays > 0 ? pow(0.5, ageDays / halfLifeDays) : 1
             let bucket = rec.r.bucket
             let day = Int((rec.r.valid.timeIntervalSince1970 / 86400).rounded(.down))
+            let hour = Int((rec.r.valid.timeIntervalSince1970 / 3600).rounded(.down))
             s.samplesByBucket[bucket, default: 0] += 1
             for (key, values) in rec.r.f {
                 guard let source = VerificationSource(rawValue: key) else { continue }
-                s.overall[source, default: SourceScore(source: source)].add(values, rec.o, weight: weight, day: day)
+                s.overall[source, default: SourceScore(source: source)]
+                    .add(values, rec.o, weight: weight, day: day, hour: hour)
                 s.byBucket[bucket, default: [:]][source, default: SourceScore(source: source)]
-                    .add(values, rec.o, weight: weight, day: day)
+                    .add(values, rec.o, weight: weight, day: day, hour: hour)
             }
         }
         return s
@@ -130,8 +176,10 @@ public struct BlendWeights: Codable, Hashable, Sendable {
         switch variable {
         case "temperature_2m", "apparent_temperature", "dew_point_2m", "temperature_2m_max", "temperature_2m_min": .temperature
         case "wind_speed_10m", "wind_gusts_10m", "wind_speed_10m_max", "wind_gusts_10m_max": .wind
-        case "precipitation_probability": .pop
-        case "precipitation", "precipitation_probability_max", "precipitation_sum": .rain
+        // A day's rain chance is a chance: it follows what was learned about each source's hourly chance,
+        // not what was learned about its amounts. A source can be good at one and poor at the other.
+        case "precipitation_probability", "precipitation_probability_max": .pop
+        case "precipitation", "precipitation_sum": .rain
         default: nil
         }
     }
@@ -140,14 +188,25 @@ public struct BlendWeights: Codable, Hashable, Sendable {
 /// Inverse-error weighting with shrinkage, a floor and a cap.
 ///
 /// `weights(from:)` writes multipliers for the kinds in `Config.kinds`. The default is still
-/// temperature only. Rain amount is included when `.rain` is listed; it uses the same inverse-error
-/// rule on forecast amount versus an observed wet hour, so HRRR and RRFS (which have amounts) vote
-/// and NWS (which has none) stays at 1. Hourly rain-chance multipliers are `BlendWeights.Kind.pop`,
-/// learned in `PopWeightLearner` from the records themselves. For each lead bucket, eligible
-/// sources get `m = (1/err) / mean(1/err)` (the eligible sources average 1), shrunk toward 1 by
-/// `n / (n + shrink)` and clamped to [`floor`, `cap`]. Ineligible sources and buckets keep 1,
-/// which is exactly the fixed hand-tuned weighting. RRFS stays at that fixed base until
+/// temperature only. Rain amount is included when `.rain` is listed, so HRRR and RRFS (which have
+/// amounts) vote and NWS (which has none) stays at 1. Hourly rain-chance multipliers are
+/// `BlendWeights.Kind.pop`, learned in `PopWeightLearner` from the records themselves. For each lead
+/// bucket, eligible sources get `m = (1/err) / mean(1/err)` (the eligible sources average 1), shrunk
+/// toward 1 by `n / (n + shrink)` and clamped to [`floor`, `cap`]. Ineligible sources and buckets keep
+/// 1, which is exactly the fixed hand-tuned weighting. RRFS stays at that fixed base until
 /// `rrfsMinDays` distinct days when the config sets it.
+///
+/// Rain amount is weighted on skill, not on a share of hours called right. Each source is scored on
+/// "forecast at least 0.2 mm" against "the station measured at least 0.2 mm" by the equitable threat
+/// score (`SourceScore.amountETS`), and `err` is its inverse, so a source's multiplier is its skill over
+/// the eligible sources' mean skill. The share of hours called right was lowest for whichever source
+/// forecast rain least: where most hours are dry, a model that forecasts rain half as often as it falls
+/// is wrong less often than one that gets the amount of rain right, and it was given the most say. The
+/// equitable threat score gives forecasting no rain a 0. It is noisy on few events, so a bucket and
+/// source also need `minMeasuredWetHours` distinct measured-wet hours on `minMeasuredWetDays` distinct
+/// days; the multiplier is shrunk on the hours with measured rain (`SourceScore.amountWetN`), not on
+/// every hour scored; and a skill under `rainSkillFloor` counts as that, so one source can't take all
+/// the weight from another on a difference the sample can't show.
 ///
 /// Eligibility is per bucket. `0-6h` keeps `minSamples` / `minDays` (20 and 3). When
 /// `longLeadStricterGates` is set (USA / NWS coverage only), `6-24h`, `day2` and `day3+` require
@@ -182,6 +241,14 @@ public enum AdaptiveWeighting {
         /// When set, RRFS keeps multiplier 1 until it has this many distinct days in the bucket.
         /// Nil uses only the ordinary sample gate.
         public var rrfsMinDays: Double? = nil
+        /// Rain amount: distinct hours with measured rain, and distinct days with one, that a bucket and
+        /// source need before the weight may leave 1. The same evidence the rain-chance weights ask for
+        /// (`PopWeightConfig.minWetHours` / `minWetDays`).
+        public var minMeasuredWetHours = 12
+        public var minMeasuredWetDays = 4
+        /// Rain amount: the lowest skill a source is weighted on. A sample this size can't tell a skill of
+        /// 0.02 from one of 0.05, and without a floor the first would get under half the weight of the second.
+        public var rainSkillFloor = 0.05
         public init() {}
     }
 
@@ -193,9 +260,9 @@ public enum AdaptiveWeighting {
         for kind in kinds {
             for (bucket, bySource) in scores.byBucket {
                 let gate = eligibility(bucket, config)
-                var errors: [VerificationSource: (err: Double, n: Double)] = [:]
+                var errors: [VerificationSource: (err: Double, n: Double, evidence: Double)] = [:]
                 for source in VerificationSource.inputs {
-                    guard let sc = bySource[source], let e = error(kind, sc) else { continue }
+                    guard let sc = bySource[source], let e = error(kind, sc, config: config) else { continue }
                     if source == .rrfs, let minDays = config.rrfsMinDays,
                        Double(distinctDays(kind, sc)) < minDays { continue }
                     // The same age-weighted n the Accuracy screen's "ready" uses (see `isReady`), and
@@ -208,7 +275,7 @@ public enum AdaptiveWeighting {
                 var m: [VerificationSource: Double] = [:]
                 for (source, inv) in inverse {
                     let raw = inv / mean
-                    let n = errors[source]!.n
+                    let n = errors[source]!.evidence
                     let shrunk = 1 + (raw - 1) * n / (n + config.shrink)
                     let clamped = min(max(shrunk, config.floor), config.cap)
                     if clamped.isFinite { m[source] = clamped }
@@ -314,16 +381,30 @@ public enum AdaptiveWeighting {
 
     /// The error each kind is weighted on (lower is better), with a small floor so a lucky streak of
     /// perfect scores can't produce an infinite weight.
-    static func error(_ kind: BlendWeights.Kind, _ s: SourceScore) -> (err: Double, n: Double)? {
+    /// - Returns: `n` is the age-weighted sample count the bucket's gate reads. `evidence` is the count the
+    ///   multiplier is shrunk on: `n` again, except for rain amount, where it is the hours with measured rain.
+    static func error(_ kind: BlendWeights.Kind, _ s: SourceScore,
+                      config: Config = Config()) -> (err: Double, n: Double, evidence: Double)? {
         switch kind {
-        case .temperature: return s.tempMAE.map { (max($0, 0.3), s.tempN) }
-        case .wind: return s.windMAE.map { (max($0, 1.0), s.windN) }
+        case .temperature: return s.tempMAE.map { (max($0, 0.3), s.tempN, s.tempN) }
+        case .wind: return s.windMAE.map { (max($0, 1.0), s.windN, s.windN) }
         case .rain:
-            // The same call for every source: forecast amount >= 0.2 mm vs. observed wet hour. (Mixing
-            // "probability >= 50 %" for some sources with "amount" for others compared different things.)
-            // Share of hours called wrong, with +1/+2 smoothing. Sources without amounts (NWS) keep 1x.
+            // The same call for every source: forecast amount >= 0.2 mm vs. the station measuring that much.
+            // (Mixing "probability >= 50 %" for some sources with "amount" for others compared different
+            // things.) Sources without amounts (NWS) keep 1x.
+            if s.amountN > 0 {
+                // No weight without rain that was measured on several days: with none, every source scores 0.
+                guard s.measuredWetHours.count >= config.minMeasuredWetHours,
+                      s.measuredWetDays.count >= config.minMeasuredWetDays,
+                      let skill = s.amountETS else { return nil }
+                // The inverse of the skill, so `weights` multiplies by skill over the mean skill.
+                return (1 / max(skill, config.rainSkillFloor, 0.001), s.amountN, s.amountWetN)
+            }
+            // A score built by hand with only the old sums (`ForecastReplay`) is still read the old way: the
+            // share of hours where "amount >= 0.2 mm" disagreed with the wet label, with +1/+2 smoothing.
+            // `AccuracyScorer.score` never produces one, so nothing the app learns takes this path.
             guard s.amountRainN > 0 else { return nil }
-            return (max((s.amountRainWrong + 1) / (s.amountRainN + 2), 0.02), s.amountRainN)
+            return (max((s.amountRainWrong + 1) / (s.amountRainN + 2), 0.02), s.amountRainN, s.amountRainN)
         case .pop:
             // PoP learning lives in PopWeightLearner. It scans records itself so a source with no
             // amount (NWS) can still vote, and so the rain kind stays the amount score.
@@ -348,10 +429,7 @@ public enum BenchmarkScorer {
         let key = kind.rawValue
         var sum = 0.0, n = 0
         for o in obs {
-            // Review fix: the latest issue made before the local day began (day-ahead), never a same-day nowcast.
-            let issue = issues.filter { $0.loc == o.loc && abs($0.localDay.timeIntervalSince(o.localDay)) < 1 && $0.issued < o.localDay }
-                .max(by: { $0.issued < $1.issued })
-            guard let issue else { continue }
+            guard let issue = dayAheadIssue(for: o, in: issues) else { continue }
             let forecast = high ? issue.highs[key] : issue.lows[key]
             guard let forecast else { continue }
             let observed = high ? o.highC : o.lowC
@@ -360,6 +438,59 @@ public enum BenchmarkScorer {
         }
         guard n > 0 else { return nil }
         return (sum / Double(n), n)
+    }
+
+    /// Review fix: the latest issue made before the local day began (day-ahead), never a same-day nowcast.
+    static func dayAheadIssue(for o: DailyObservedExtremes, in issues: [DailyForecastIssue]) -> DailyForecastIssue? {
+        issues.filter { $0.loc == o.loc && abs($0.localDay.timeIntervalSince(o.localDay)) < 1 && $0.issued < o.localDay }
+            .max(by: { $0.issued < $1.issued })
+    }
+
+    /// The day-ahead daily rain chance against whether the day was wet (any wet hour from 6 AM to midnight,
+    /// `DailyObservedExtremes.wetDaytime`). Days whose rain could not be called, and issues from before the
+    /// chance was recorded, are left out.
+    /// - Returns: nil when no day could be scored.
+    public static func dailyChance(issues: [DailyForecastIssue], obs: [DailyObservedExtremes]) -> DailyChanceScore? {
+        struct Sum { var n = 0, wet = 0, squared = 0.0, chance = 0.0 }
+        var sums: [DailyChanceScore.Series: Sum] = [:]
+        for o in obs {
+            guard let wet = o.wetDaytime, let issue = dayAheadIssue(for: o, in: issues) else { continue }
+            for series in DailyChanceScore.Series.allCases {
+                guard let chance = dailyChance(series, in: issue) else { continue }
+                let error = chance / 100 - (wet ? 1 : 0)
+                var sum = sums[series] ?? Sum()
+                sum.n += 1
+                sum.wet += wet ? 1 : 0
+                sum.squared += error * error
+                sum.chance += chance
+                sums[series] = sum
+            }
+        }
+        let rows = DailyChanceScore.Series.allCases.compactMap { series -> DailyChanceScore.Row? in
+            guard let sum = sums[series], sum.n > 0 else { return nil }
+            let n = Double(sum.n)
+            return DailyChanceScore.Row(series: series, brier: sum.squared / n, meanChance: sum.chance / n,
+                                        wetShare: 100 * Double(sum.wet) / n, n: sum.n)
+        }
+        return rows.isEmpty ? nil : DailyChanceScore(rows: rows)
+    }
+
+    /// One series' rain chance for the day of `issue`, in % (0…100). Nil when the issue doesn't carry it.
+    static func dailyChance(_ series: DailyChanceScore.Series, in issue: DailyForecastIssue) -> Double? {
+        func percent(_ value: Double?) -> Double? {
+            value.flatMap { $0.isFinite ? min(max($0, 0), 100) : nil }
+        }
+        let blended = percent(issue.chances?[BenchmarkForecastKind.skyline.rawValue])
+        let peak = percent(issue.rawHourlyPeakChance)
+        switch series {
+        case .skyline: return blended
+        case .skylineHourlyPeak: return peak
+        case .skylineRaised:
+            // As `ForecastBlender.raiseDailyChances`: the day never shows less than its wettest hour.
+            guard let peak else { return blended }
+            return max(blended ?? 0, peak)
+        case .bestMatch: return percent(issue.chances?[BenchmarkForecastKind.bestMatch.rawValue])
+        }
     }
 
     public static func summary(hourly: [BenchmarkHourlyPair], dailyIssues: [DailyForecastIssue],
@@ -375,7 +506,8 @@ public enum BenchmarkScorer {
         }
         return BenchmarkSummary(rows: rows, stationID: station?.stationID, stationName: station?.name,
                                 stationDistanceKm: station?.distanceKm,
-                                metNorwayAttribution: METNorwayClient.attribution)
+                                metNorwayAttribution: METNorwayClient.attribution,
+                                dailyChance: dailyChance(issues: dailyIssues, obs: dailyObs))
     }
 
     /// Fix 4: MET Norway credit and row share one visibility rule.

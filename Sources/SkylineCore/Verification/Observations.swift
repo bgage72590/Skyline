@@ -1,25 +1,147 @@
 import Foundation
 
-/// One NWS station observation (api.weather.gov `/stations/{id}/observations`).
+/// One station observation: an NWS station reading (api.weather.gov `/stations/{id}/observations`) or one
+/// METAR report from aviationweather.gov.
 public struct StationObservation: Hashable, Sendable {
+    /// Where a reading came from, which decides how many of them an hour needs before it gets a rain label
+    /// (see `ObservationAggregator.observe`).
+    public enum Feed: String, Hashable, Sendable {
+        /// The NWS station feed: every 5 or 20 minutes at most US airports, plus the hourly report.
+        case nwsStation
+        /// A METAR or SPECI report from aviationweather.gov. Most stations abroad send one every half hour.
+        case metarReport
+    }
+
     public var time: Date
     public var temperatureC: Double?
     public var windKmh: Double?
     /// Precipitation for the last hour (mm), reported only by some (hourly) METARs.
     public var precipLastHourMM: Double?
-    /// True when present weather includes falling precipitation (rain, drizzle, snow, storms, ice…).
+    /// True when present weather names precipitation falling at the station (rain, drizzle, snow, ice pellets,
+    /// hail, unknown precipitation). Blowing or drifting snow, ice crystals, thunder with no precipitation and
+    /// anything "in the vicinity" are not.
     public var precipitating: Bool
+    public var feed: Feed
+    /// False when the station could not tell what the weather was: an automatic station's METAR with `//`
+    /// where the present weather goes (`METARParser.weatherIsMissing`). The reading keeps its temperature and
+    /// wind, and is not one of the readings an hour's rain label is made from.
+    public var weatherObserved: Bool
 
-    public init(time: Date, temperatureC: Double?, windKmh: Double?, precipLastHourMM: Double?, precipitating: Bool) {
+    public init(time: Date, temperatureC: Double?, windKmh: Double?, precipLastHourMM: Double?, precipitating: Bool,
+                feed: Feed = .nwsStation, weatherObserved: Bool = true) {
         self.time = time; self.temperatureC = temperatureC; self.windKmh = windKmh
         self.precipLastHourMM = precipLastHourMM; self.precipitating = precipitating
+        self.feed = feed; self.weatherObserved = weatherObserved
+    }
+}
+
+/// One METAR present-weather group such as `-SHRA`, `VCTS`, `FZFG` or `BLSN`, split by its parts (WMO code
+/// table 4678): intensity, vicinity, one or more descriptors, then the weather itself.
+///
+/// The parts decide whether the group means precipitation at the station. Looking for letters anywhere in the
+/// token does not: `BLSN` (blowing snow), `DRSN` (drifting snow) and `FZFG` (freezing fog) contain a
+/// precipitation or "wet" code and are not precipitation, and `SNOCLO` (runway closed) is not weather at all.
+public struct METARWeatherGroup: Hashable, Sendable {
+    public enum Intensity: Hashable, Sendable { case light, moderate, heavy }
+
+    public var intensity: Intensity
+    /// `VC`: within about 8 to 16 km of the station, not at it.
+    public var inVicinity: Bool
+    /// `RE`: weather that ended before the report (`RERA`).
+    public var isRecent: Bool
+    /// `MI`, `PR`, `BC`, `DR`, `BL`, `SH`, `TS`, `FZ`, in the order written.
+    public var descriptors: [String]
+    /// Precipitation, obscuration and other codes, in the order written. Empty for a bare `TS`.
+    public var phenomena: [String]
+
+    public static let descriptorCodes: Set<String> = ["MI", "PR", "BC", "DR", "BL", "SH", "TS", "FZ"]
+    public static let precipitationCodes: Set<String> = ["DZ", "RA", "SN", "SG", "IC", "PL", "GR", "GS", "UP"]
+    public static let obscurationCodes: Set<String> = ["BR", "FG", "FU", "VA", "DU", "SA", "HZ", "PY"]
+    public static let otherCodes: Set<String> = ["PO", "SQ", "FC", "SS", "DS"]
+    /// Precipitation that falls and reaches the ground, so it makes an hour wet. Ice crystals (`IC`, diamond
+    /// dust) are left out: they fall from a clear sky and measure nothing.
+    public static let fallingCodes: Set<String> = ["DZ", "RA", "SN", "SG", "PL", "GR", "GS", "UP"]
+    /// Descriptors for something the wind lifted off the ground, which is not precipitation whatever it lifted.
+    public static let windLiftedDescriptors: Set<String> = ["BL", "DR"]
+
+    /// Nil unless the whole token is a present-weather group. Cloud, wind, visibility and runway groups, station
+    /// identifiers and words like `AUTO`, `NSW` and `CAVOK` all return nil.
+    public init?(_ token: String) {
+        var rest = Substring(token.uppercased())
+        var intensity = Intensity.moderate
+        if rest.hasPrefix("+") { intensity = .heavy; rest = rest.dropFirst() }
+        else if rest.hasPrefix("-") { intensity = .light; rest = rest.dropFirst() }
+        var vicinity = false
+        var recent = false
+        if rest.hasPrefix("VC") { vicinity = true; rest = rest.dropFirst(2) }
+        else if rest.hasPrefix("RE"), intensity == .moderate { recent = true; rest = rest.dropFirst(2) }
+        guard !rest.isEmpty, rest.count % 2 == 0, rest.count <= 10,
+              rest.allSatisfy({ $0.isASCII && $0.isLetter }) else { return nil }
+        var descriptors: [String] = []
+        var phenomena: [String] = []
+        while !rest.isEmpty {
+            let code = String(rest.prefix(2))
+            rest = rest.dropFirst(2)
+            if Self.descriptorCodes.contains(code) {
+                // Descriptors come first: `SNSH` is not a group.
+                guard phenomena.isEmpty else { return nil }
+                descriptors.append(code)
+            } else if Self.precipitationCodes.contains(code) || Self.obscurationCodes.contains(code)
+                        || Self.otherCodes.contains(code) {
+                phenomena.append(code)
+            } else {
+                return nil
+            }
+        }
+        self.intensity = intensity; self.inVicinity = vicinity; self.isRecent = recent
+        self.descriptors = descriptors; self.phenomena = phenomena
+    }
+
+    /// True when the group reports precipitation falling at the station at the time of the report.
+    ///
+    /// - `RA`, `-SN`, `+SHRA`, `TSRA`, `FZDZ`, `RASN`, `UP`: yes.
+    /// - `BLSN`, `DRSN`: no, the wind lifted it. Snow falling at the same time is reported as its own `SN` group.
+    /// - `FZFG`, `BR`, `HZ`, `IC`, `SQ`: no, not falling precipitation.
+    /// - a bare `TS`: no, thunder is not rain. `TSRA` is.
+    /// - `VCSH`, `VCTS`: no, not at the station. `RERA`: no, it had ended.
+    /// - a bare `SH` (showers of a type the station did not give): yes. A shower is precipitation.
+    public var isPrecipitating: Bool {
+        guard !inVicinity, !isRecent else { return false }
+        guard !descriptors.contains(where: Self.windLiftedDescriptors.contains) else { return false }
+        if phenomena.contains(where: Self.fallingCodes.contains) { return true }
+        return phenomena.isEmpty && descriptors == ["SH"]
     }
 }
 
 public enum NWSObservationParser {
     struct Raw: Decodable {
         struct Value: Decodable { var value: Double?; var unitCode: String? }
-        struct Weather: Decodable { var weather: String? }
+        /// One entry of `presentWeather` (the API's `MetarPhenomenon`). Every field is read leniently: a field
+        /// of an unexpected type becomes nil instead of failing the whole list of observations.
+        struct Weather: Decodable {
+            var intensity: String?
+            var modifier: String?
+            var weather: String?
+            var rawString: String?
+            var inVicinity: Bool?
+
+            enum CodingKeys: String, CodingKey { case intensity, modifier, weather, rawString, inVicinity }
+
+            init(intensity: String? = nil, modifier: String? = nil, weather: String? = nil,
+                 rawString: String? = nil, inVicinity: Bool? = nil) {
+                self.intensity = intensity; self.modifier = modifier; self.weather = weather
+                self.rawString = rawString; self.inVicinity = inVicinity
+            }
+
+            init(from decoder: Decoder) throws {
+                guard let c = try? decoder.container(keyedBy: CodingKeys.self) else { return }
+                intensity = try? c.decodeIfPresent(String.self, forKey: .intensity)
+                modifier = try? c.decodeIfPresent(String.self, forKey: .modifier)
+                weather = try? c.decodeIfPresent(String.self, forKey: .weather)
+                rawString = try? c.decodeIfPresent(String.self, forKey: .rawString)
+                inVicinity = try? c.decodeIfPresent(Bool.self, forKey: .inVicinity)
+            }
+        }
         struct Props: Decodable {
             var timestamp: String
             var temperature: Value?
@@ -31,11 +153,41 @@ public enum NWSObservationParser {
         var features: [Feature]
     }
 
+    /// `weather` values that mean precipitation falling at the station. The first eight are the API's own
+    /// (`MetarPhenomenon.weather` in api.weather.gov's OpenAPI document, checked December 2026): `unknown` is
+    /// its name for METAR `UP`, unknown precipitation from an automated station. The rest are names the list
+    /// carried before that check; the API does not send them, and they stay so nothing that counted stops.
+    ///
+    /// Left out on purpose: `ice_crystals` (diamond dust, measures nothing) and `thunderstorms` (thunder alone
+    /// is not rain; a storm with rain is caught by its report text, see `isPrecipitation`).
     static let precipitationKinds: Set<String> = [
-        "rain", "drizzle", "snow", "snow_grains", "ice_crystals", "ice_pellets", "hail", "small_hail",
-        "snow_pellets", "thunderstorms", "rain_showers", "snow_showers", "unknown_precipitation", "freezing_rain",
-        "freezing_drizzle",
+        "rain", "drizzle", "snow", "snow_grains", "ice_pellets", "hail", "snow_pellets", "unknown",
+        "unknown_precipitation", "small_hail", "rain_showers", "snow_showers", "freezing_rain", "freezing_drizzle",
     ]
+    /// The two names for unknown precipitation, which is counted more carefully than the rest.
+    static let unknownPrecipitationKinds: Set<String> = ["unknown", "unknown_precipitation"]
+    /// `modifier` values for something the wind lifted off the ground: blowing snow, drifting snow.
+    static let windLiftedModifiers: Set<String> = ["blowing", "low_drifting"]
+
+    /// Whether one `presentWeather` entry means precipitation falling at the station.
+    ///
+    /// 1. Never when the entry is in the vicinity, or its modifier is blowing or drifting.
+    /// 2. When the entry carries its METAR text (`rawString`) and that reads as present-weather groups, the
+    ///    text decides, by `METARWeatherGroup.isPrecipitating`. That keeps `TSRA` wet however the API names it,
+    ///    and keeps a bare `TS`, `IC`, `FZFG`, `BLSN` and `VCSH` dry.
+    /// 3. Otherwise the `weather` name decides, by `precipitationKinds`. Unknown precipitation counts here only
+    ///    when there is no report text at all: text that is there and can't be read, next to a weather the API
+    ///    calls unknown, is too little to call an hour wet.
+    static func isPrecipitation(_ entry: Raw.Weather) -> Bool {
+        if entry.inVicinity == true { return false }
+        if let modifier = entry.modifier?.lowercased(), windLiftedModifiers.contains(modifier) { return false }
+        let text = (entry.rawString ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let groups = text.split(whereSeparator: \.isWhitespace).compactMap { METARWeatherGroup(String($0)) }
+        if !groups.isEmpty { return groups.contains(where: \.isPrecipitating) }
+        guard let kind = entry.weather?.lowercased(), precipitationKinds.contains(kind) else { return false }
+        if unknownPrecipitationKinds.contains(kind) { return text.isEmpty }
+        return true
+    }
 
     /// Oldest first. Wind in m/s or knots is converted to km/h.
     public static func decode(_ data: Data) throws -> [StationObservation] {
@@ -47,10 +199,7 @@ public enum NWSObservationParser {
             if let w = wind, let unit = p.windSpeed?.unitCode {
                 if unit.hasSuffix("m_s-1") { wind = w * 3.6 } else if unit.hasSuffix("kn") || unit.hasSuffix("knot") { wind = w * 1.852 }
             }
-            let precipitating = (p.presentWeather ?? []).contains { w in
-                guard let kind = w.weather else { return false }
-                return precipitationKinds.contains(kind) || kind.contains("rain") || kind.contains("snow") || kind.contains("drizzle")
-            }
+            let precipitating = (p.presentWeather ?? []).contains(where: isPrecipitation)
             return StationObservation(time: time, temperatureC: p.temperature?.value, windKmh: wind,
                                       precipLastHourMM: p.precipitationLastHour?.value, precipitating: precipitating)
         }
@@ -141,6 +290,25 @@ public enum NWSObservationParser {
 public enum ObservationAggregator {
     /// Window used for instantaneous values (temperature, wind) around the valid time.
     public static let instantTolerance: TimeInterval = 20 * 60
+    /// How far past a valid hour the observations must run before that hour's rain label is final.
+    ///
+    /// The label reads the observations up to 10 minutes after the hour and the hourly amount up to 15 minutes
+    /// after it, and stations publish some of those late. A label made the moment the hour passed was made
+    /// from part of them, and it was kept: the same hour then showed up wet in one record and dry in another.
+    public static let labelSettleDelay: TimeInterval = 45 * 60
+    /// Readings an hour needs before it gets a rain label without a measured amount.
+    public static let minReadingsPerHour = 3
+    /// The same for METAR reports, which come every half hour at most stations abroad and carry no hourly
+    /// amount: two of them is all such an hour ever has.
+    public static let minMETARReportsPerHour = 2
+    /// Two METAR reports label an hour only when they are at least this far apart. A report and a correction a
+    /// few minutes later are one look at the hour, not two.
+    public static let minMETARReportSpan: TimeInterval = 20 * 60
+
+    /// True once observations that run to `latest` have settled the label of the hour ending at `validTime`.
+    public static func labelIsSettled(validTime: Date, latestObservation latest: Date) -> Bool {
+        latest >= validTime.addingTimeInterval(labelSettleDelay)
+    }
 
     /// - Returns: nil when there are no usable observations near this hour.
     public static func observe(_ obs: [StationObservation], validTime v: Date) -> ObservedHour? {
@@ -151,16 +319,27 @@ public enum ObservationAggregator {
         }
         let t = nearest(\.temperatureC)
         let w = nearest(\.windKmh)
-        // Precipitation for the hour ending at v (Open-Meteo convention).
-        let hour = obs.filter { $0.time > v.addingTimeInterval(-3600) && $0.time <= v.addingTimeInterval(10 * 60) }
+        // Precipitation for the hour ending at v (Open-Meteo convention). A reading from a station that could
+        // not tell the weather says nothing about rain either way, so it is not one of the hour's readings.
+        let hour = obs.filter {
+            $0.weatherObserved && $0.time > v.addingTimeInterval(-3600) && $0.time <= v.addingTimeInterval(10 * 60)
+        }
         let amount = obs.filter { abs($0.time.timeIntervalSince(v)) <= 15 * 60 }.compactMap(\.precipLastHourMM).max()
         var wet: Bool?
-        if hour.count >= 3 || amount != nil {
+        if hasEnoughReadings(hour) || amount != nil {
             let fraction = hour.isEmpty ? 0 : Double(hour.filter(\.precipitating).count) / Double(hour.count)
-            wet = (amount ?? 0) >= 0.2 || fraction >= 0.25
+            wet = (amount ?? 0) >= ObservedHour.measurableMM || fraction >= 0.25
         }
         guard t != nil || w != nil || wet != nil else { return nil }
         return ObservedHour(t: t, w: w, wet: wet, p: amount)
+    }
+
+    /// Whether the readings inside one hour's window are enough to say it was wet or dry from present weather.
+    static func hasEnoughReadings(_ hour: [StationObservation]) -> Bool {
+        if hour.count >= minReadingsPerHour { return true }
+        guard hour.count >= minMETARReportsPerHour, hour.allSatisfy({ $0.feed == .metarReport }),
+              let first = hour.map(\.time).min(), let last = hour.map(\.time).max() else { return false }
+        return last.timeIntervalSince(first) >= minMETARReportSpan
     }
 }
 
@@ -168,17 +347,43 @@ public enum ObservationAggregator {
 
 /// Parses METAR / SPECI raw text into fields used by the benchmark store. Never crashes on garbage.
 public enum METARParser {
-    /// Wet present-weather tokens (intensity prefix optional). Vicinity (`VC`), recent (`RE`) and `NSW` are not wet.
-    public static let wetTokens: Set<String> = [
-        "RA", "DZ", "SN", "SG", "PL", "GR", "GS", "SH", "TS", "FZ",
-    ]
-
     public struct Parsed: Hashable, Sendable {
         public var temperatureC: Double?
         public var windKmh: Double?
+        /// True when a present-weather group reports precipitation falling at the station. False when the
+        /// report speaks of the weather and none of it is that (`CAVOK`, `NSW`, `BR`, `BLSN`, `VCSH`, a bare
+        /// `TS`). Nil when it says nothing about the weather.
         public var wet: Bool?
         public var stationID: String?
         public var time: Date?
+    }
+
+    /// Words that may come before the station identifier, in either order (`METAR COR LFPG`, `COR METAR LFPG`).
+    static let reportPrefixes: Set<String> = ["METAR", "SPECI", "COR"]
+    /// Words that end the observation. What follows is remarks or a forecast of change (`TEMPO SHRA`,
+    /// `INTER 0930/1230 SHRA` in an Australian report), which describe other times and places.
+    static let observationEnds: Set<String> = ["RMK", "TEMPO", "BECMG", "NOSIG", "INTER"]
+    /// What an automatic station writes where the present weather goes when it cannot tell what it is.
+    static let missingWeather = "//"
+
+    /// True for the first token past the observation: one of `observationEnds`, or a change group that starts
+    /// at a time (`FM0930`).
+    static func endsObservation(_ tok: String) -> Bool {
+        if observationEnds.contains(tok) { return true }
+        return tok.count == 6 && tok.hasPrefix("FM") && tok.dropFirst(2).allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    /// True when the report has `//` in place of its present weather: an automatic station with no working
+    /// weather sensor. Such a report says nothing about rain, unlike a report with no weather group at all,
+    /// which means there was no weather to report. Runs of more or fewer slashes belong to other groups
+    /// (`////` visibility, `//////` cloud).
+    public static func weatherIsMissing(_ raw: String) -> Bool {
+        guard raw.contains(missingWeather) else { return false }
+        for tok in raw.split(whereSeparator: { $0.isWhitespace }) {
+            if endsObservation(String(tok)) { return false }
+            if tok == missingWeather { return true }
+        }
+        return false
     }
 
     /// Parse one raw METAR/SPECI string. Missing / `////` / garbled fields → nil; record may still be kept.
@@ -187,8 +392,9 @@ public enum METARParser {
         let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return out }
         var tokens = cleaned.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        if tokens.first == "METAR" || tokens.first == "SPECI" { tokens.removeFirst() }
-        if tokens.first == "COR" { tokens.removeFirst() }
+        // The identifier has to come off before the weather is read: read as a weather group, `VAPO` is
+        // volcanic ash and dust whirls.
+        while let first = tokens.first, reportPrefixes.contains(first) { tokens.removeFirst() }
         if let id = tokens.first, id.range(of: "^[A-Z][A-Z0-9]{3}$", options: .regularExpression) != nil {
             out.stationID = id
             tokens.removeFirst()
@@ -203,34 +409,24 @@ public enum METARParser {
 
         for tok in tokens {
             // Review fix: remarks and trend groups describe other times/places, not the observation.
-            if tok == "RMK" || tok == "TEMPO" || tok == "BECMG" || tok == "NOSIG" { break }
+            if endsObservation(tok) { break }
             if out.windKmh == nil, let w = parseWind(tok) { out.windKmh = w }
             if out.temperatureC == nil, let t = parseTempDew(tok) { out.temperatureC = t }
             if tok == "CAVOK" { if out.wet == nil { out.wet = false } }
             if tok == "NSW" { out.wet = false; continue }
-            if tok.hasPrefix("RE") { // recent weather: not wet for verification
-                if out.wet == nil { out.wet = false }
-                continue
+            // Each group is read by its parts. Vicinity (`VCSH`) and recent weather (`RERA`) are groups too,
+            // and like fog or blowing snow they say the weather was looked at and nothing was falling.
+            if let group = METARWeatherGroup(tok) {
+                if group.isPrecipitating { out.wet = true } else if out.wet == nil { out.wet = false }
             }
-            if tok.hasPrefix("VC") { // vicinity: not wet at the station
-                if out.wet == nil { out.wet = false }
-                continue
-            }
-            if isWetToken(tok) { out.wet = true }
         }
         return out
     }
 
+    /// True when `tok` is a present-weather group that reports precipitation falling at the station.
+    /// See `METARWeatherGroup.isPrecipitating` for what does and doesn't count.
     public static func isWetToken(_ tok: String) -> Bool {
-        var t = tok
-        if t.hasPrefix("+") || t.hasPrefix("-") { t = String(t.dropFirst()) }
-        if t.hasPrefix("VC") || t.hasPrefix("RE") { return false }
-        if t == "NSW" { return false }
-        // Match any wet descriptor present in the group (TSRA, SHRA, FZDZ, +SN, …).
-        for i in wetTokens {
-            if t.contains(i) { return true }
-        }
-        return false
+        METARWeatherGroup(tok)?.isPrecipitating ?? false
     }
 
     /// Wind group → mean speed in km/h. Gusts ignored. `00000KT` = 0; `VRB` direction accepted.
@@ -335,5 +531,63 @@ public enum LocalDayAggregator {
         let values = inDay.map(\.1).filter(\.isFinite)
         guard let hi = values.max(), let lo = values.min() else { return nil }
         return (hi, lo, hours.count)
+    }
+
+    // MARK: Was the day wet (truth for the daily rain chance)
+
+    /// A day's rain chance covers 6 AM to midnight, as in `ForecastBlender.blendDaily` and
+    /// `raiseDailyChances`: the night before belongs to the day before.
+    public static let rainDayStartHour = 6
+    /// A day is called wet or dry only when at most this many of its hours have no label. That holds for a
+    /// wet day too, although one wet hour is enough to know it rained: a station that reports only once an
+    /// hour gets a label when it measured rain and none when it didn't, so its wet days would be counted and
+    /// its dry days dropped, and every forecast of rain would look right.
+    public static let maxUnlabeledHoursPerRainDay = 2
+
+    /// What the observations say about rain in one local day's 6 AM to midnight.
+    public struct RainDay: Hashable, Sendable {
+        /// True when at least one hour was wet, false when none was. Nil when too many hours have no label
+        /// for the day to be called either.
+        public var wet: Bool?
+        /// Hours that have a wet-or-dry label.
+        public var labeledHours: Int
+        public var wetHours: Int
+        /// Hours in the window: 18, except across a daylight-saving change after 6 AM.
+        public var hours: Int
+    }
+
+    /// The on-the-hour times whose hour falls inside a local day's 6 AM to midnight: 7 AM (the hour that ends
+    /// then began at 6) through midnight.
+    public static func rainDayHours(day: Date, timeZone: TimeZone) -> [Date] {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        let w = window(forDay: day, timeZone: timeZone)
+        guard let six = cal.date(bySettingHour: rainDayStartHour, minute: 0, second: 0, of: w.start) else { return [] }
+        var out: [Date] = []
+        var t = six.addingTimeInterval(3600)
+        while t <= w.end {
+            out.append(t)
+            t = t.addingTimeInterval(3600)
+        }
+        return out
+    }
+
+    /// Labels each hour of the day's 6 AM to midnight the way a forecast hour is labelled
+    /// (`ObservationAggregator.observe`) and says whether any was wet.
+    ///
+    /// - Returns: nil until the observations run far enough past midnight to settle the last hour, and when
+    ///   the window is empty.
+    public static func rainDay(_ obs: [StationObservation], day: Date, timeZone: TimeZone) -> RainDay? {
+        let hours = rainDayHours(day: day, timeZone: timeZone)
+        guard let last = hours.last, let latest = obs.map(\.time).max(),
+              ObservationAggregator.labelIsSettled(validTime: last, latestObservation: latest) else { return nil }
+        // Only the day's own readings are scanned for each hour, not the whole history.
+        let from = hours[0].addingTimeInterval(-3600), to = last.addingTimeInterval(ObservationAggregator.instantTolerance)
+        let inDay = obs.filter { $0.time > from && $0.time <= to }
+        let labels = hours.compactMap { ObservationAggregator.observe(inDay, validTime: $0)?.wet }
+        let wetHours = labels.filter { $0 }.count
+        let covered = hours.count - labels.count <= maxUnlabeledHoursPerRainDay
+        return RainDay(wet: covered ? wetHours > 0 : nil, labeledHours: labels.count, wetHours: wetHours,
+                       hours: hours.count)
     }
 }

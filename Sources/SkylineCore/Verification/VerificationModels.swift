@@ -126,6 +126,28 @@ public struct ObservedHour: Codable, Hashable, Sendable {
         func ok(_ x: Double?) -> Double? { x.flatMap { $0.isFinite ? $0 : nil } }
         self.t = ok(t); self.w = ok(w); self.wet = wet; self.p = ok(p)
     }
+
+    /// The smallest hourly amount (mm) that counts as measurable rain. It is the amount a forecast has to
+    /// reach to count as a rain call (`SourceValues.callsRain`) and the amount that makes an hour wet.
+    ///
+    /// US stations measure in hundredths of an inch, so the least they report above zero is 0.254 mm. 0.2 and
+    /// 0.254 (`RainAmountAgreement.hitMM`) therefore pick the same hours, and 0.2 does not depend on how a
+    /// feed rounds 0.254.
+    public static let measurableMM = 0.2
+
+    /// Whether the station measured rain in the hour, worked out from the saved amount when a record is
+    /// scored. Nothing new is saved.
+    ///
+    /// - An amount was reported: whether it reached `measurableMM`. A reported zero or trace is "no".
+    /// - No amount and the hour was labelled dry: no.
+    /// - No amount and the hour was labelled wet, or has no label: nil. The label came from present weather
+    ///   alone and says nothing about how much fell, so the hour is left out of amount scoring instead of
+    ///   being counted as dry or as a miss.
+    public var measurable: Bool? {
+        if let p { return p >= Self.measurableMM }
+        if wet == false { return false }
+        return nil
+    }
 }
 
 /// A forecast paired with its observation.
@@ -239,12 +261,20 @@ public struct MetarObservationRecord: Codable, Hashable, Sendable {
     public var windKmh: Double?
     public var wet: Bool?
     public var raw: String?
+    /// Precipitation for the last hour (mm), kept from an NWS station reading so a finished day's hours can
+    /// be labelled the way a forecast hour is. Nil on METAR reports (they carry none) and on rows written
+    /// before this was kept.
+    public var precipMM: Double?
 
     public init(loc: String, stationID: String, time: Date, temperatureC: Double?, windKmh: Double?,
-                wet: Bool?, raw: String? = nil) {
+                wet: Bool?, raw: String? = nil, precipMM: Double? = nil) {
         self.loc = loc; self.stationID = stationID; self.time = time
         self.temperatureC = temperatureC; self.windKmh = windKmh; self.wet = wet; self.raw = raw
+        self.precipMM = precipMM.flatMap { $0.isFinite ? $0 : nil }
     }
+
+    /// A METAR report keeps its text. A row copied from the NWS station feed (US cities) has none.
+    public var isMETARReport: Bool { raw != nil }
 }
 
 /// Forecast daily high/low issued for a city's local calendar day (benchmark store).
@@ -265,15 +295,25 @@ public struct DailyForecastIssue: Codable, Hashable, Sendable {
     public var highLowRule: Int?
     /// Daily high/low were expanded to the hourly curve after the icon was chosen.
     public static let reconciledToHourlyRule = 2
+    /// The day's rain chance (%) from each source that gives one, keyed like `highs` (`BenchmarkForecastKind`
+    /// raw values). Skyline's is the blended day chance as it left the blend, before it is raised to the
+    /// wettest hour and before any rain calibration. Nil on rows written before the chance was recorded.
+    public var chances: [String: Double]?
+    /// The highest hourly rain chance (%) of Skyline's raw blend from 6 AM to midnight of the day: what the
+    /// day chance is raised to when it is lower. Nil when the hours don't cover the whole window, and on
+    /// rows written before it was recorded.
+    public var rawHourlyPeakChance: Double?
 
     public init(loc: String, issued: Date, localDay: Date, timeZoneIdentifier: String,
                 highs: [String: Double], lows: [String: Double],
                 rawHourlyMaxC: Double? = nil, rawHourlyMinC: Double? = nil,
-                highLowRule: Int? = nil) {
+                highLowRule: Int? = nil,
+                chances: [String: Double]? = nil, rawHourlyPeakChance: Double? = nil) {
         self.loc = loc; self.issued = issued; self.localDay = localDay
         self.timeZoneIdentifier = timeZoneIdentifier; self.highs = highs; self.lows = lows
         self.rawHourlyMaxC = rawHourlyMaxC; self.rawHourlyMinC = rawHourlyMinC
         self.highLowRule = highLowRule
+        self.chances = chances; self.rawHourlyPeakChance = rawHourlyPeakChance
     }
 }
 
@@ -287,13 +327,74 @@ public struct DailyObservedExtremes: Codable, Hashable, Sendable {
     public var distinctHours: Int
     public var stationID: String?
     public var source: String
+    /// Whether any hour from 6 AM to midnight was wet (`LocalDayAggregator.rainDay`): what the day's rain
+    /// chance is checked against. Nil on rows written before this was recorded, until the day's last hours
+    /// have settled, and when too many hours had no label to call the day wet or dry.
+    public var wetDaytime: Bool?
+    /// How many hours of that window had a label. Set once the day has been looked at, wet, dry or neither,
+    /// so a day that can't be called is not worked out again on every refresh.
+    public var rainLabeledHours: Int?
 
     public init(loc: String, localDay: Date, timeZoneIdentifier: String, highC: Double, lowC: Double,
-                distinctHours: Int, stationID: String? = nil, source: String) {
+                distinctHours: Int, stationID: String? = nil, source: String,
+                wetDaytime: Bool? = nil, rainLabeledHours: Int? = nil) {
         self.loc = loc; self.localDay = localDay; self.timeZoneIdentifier = timeZoneIdentifier
         self.highC = highC; self.lowC = lowC; self.distinctHours = distinctHours
         self.stationID = stationID; self.source = source
+        self.wetDaytime = wetDaytime; self.rainLabeledHours = rainLabeledHours
     }
+}
+
+/// How the daily rain chance issued the evening before did against whether the day turned out wet
+/// (any wet hour from 6 AM to midnight local time). One row per way of arriving at a day chance, so the
+/// definitions can be compared on real days before one is chosen.
+public struct DailyChanceScore: Codable, Hashable, Sendable {
+    public enum Series: String, Codable, CaseIterable, Sendable {
+        /// Skyline's blended day chance, before it is raised to the wettest hour.
+        case skyline
+        /// The wettest hour of Skyline's own hourly blend, 6 AM to midnight, before rain calibration.
+        case skylineHourlyPeak = "skyline_hourly_peak"
+        /// The larger of those two: what the day row shows wherever rain calibration leaves the hours alone.
+        case skylineRaised = "skyline_raised"
+        /// Open-Meteo Best Match: its wettest hour in the same window, or its daily maximum when the hours
+        /// don't reach that far.
+        case bestMatch = "best_match"
+    }
+
+    public struct Row: Codable, Hashable, Sendable {
+        public var series: Series
+        /// Mean of (chance/100 − wet)², wet being 1 or 0. Lower is better. Always saying 50% scores 0.25.
+        public var brier: Double
+        /// Mean forecast chance, in %.
+        public var meanChance: Double
+        /// Share of the scored days that were wet, in %. A chance that means what it says has a
+        /// `meanChance` close to this.
+        public var wetShare: Double
+        /// Days scored.
+        public var n: Int
+
+        public init(series: Series, brier: Double, meanChance: Double, wetShare: Double, n: Int) {
+            self.series = series; self.brier = brier; self.meanChance = meanChance
+            self.wetShare = wetShare; self.n = n
+        }
+
+        /// Like the other comparison rows, fewer than 20 days is too few to show.
+        public var isVisible: Bool { n >= 20 }
+
+        /// Brier skill against always forecasting how often it actually rained: 1 is perfect, 0 is no better
+        /// than that, below 0 is worse. Nil when every scored day was wet or every one dry.
+        public var skill: Double? {
+            let share = wetShare / 100
+            let reference = share * (1 - share)
+            return reference > 0 ? 1 - brier / reference : nil
+        }
+    }
+
+    public var rows: [Row]
+
+    public init(rows: [Row]) { self.rows = rows }
+
+    public func row(_ series: Series) -> Row? { rows.first { $0.series == series } }
 }
 
 /// Cached MET Norway compact forecast (honours Expires / If-Modified-Since).
@@ -369,14 +470,17 @@ public struct BenchmarkSummary: Codable, Hashable, Sendable, Equatable {
     public var metNorwayAttribution: String
     /// Shared-hour comparison for the hourly box. Nil on summaries saved before H3.
     public var pairedHourly: PairedHourly?
+    /// How the day-ahead daily rain chance did. Nil until a day with a recorded chance has been checked, and
+    /// on summaries saved before the chance was recorded.
+    public var dailyChance: DailyChanceScore?
 
     public init(rows: [Row], stationID: String? = nil, stationName: String? = nil,
                 stationDistanceKm: Double? = nil,
                 metNorwayAttribution: String = "Data: MET Norway, CC BY 4.0",
-                pairedHourly: PairedHourly? = nil) {
+                pairedHourly: PairedHourly? = nil, dailyChance: DailyChanceScore? = nil) {
         self.rows = rows; self.stationID = stationID; self.stationName = stationName
         self.stationDistanceKm = stationDistanceKm; self.metNorwayAttribution = metNorwayAttribution
-        self.pairedHourly = pairedHourly
+        self.pairedHourly = pairedHourly; self.dailyChance = dailyChance
     }
 }
 
