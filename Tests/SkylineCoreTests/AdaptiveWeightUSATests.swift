@@ -19,11 +19,12 @@ final class AdaptiveWeightUSATests: XCTestCase {
                 let valid = t0.addingTimeInterval(Double(d) * 86400 + Double(h) * 3600)
                 let obs = 10.0
                 let wet = h % 2 == 0
+                // Rain amount is scored against the measured amount, so the station reports one.
                 out.append(VerifiedRecord(record(lead: lead, valid: valid, [
                     .ecmwf: SourceValues(t: obs + ecmwfError, p: wet ? 0 : 1, w: wind ? 10 : nil),
                     .gfs: SourceValues(t: obs + gfsError, p: wet ? 1 : 0, w: wind ? 20 : nil),
                     .nws: SourceValues(t: obs + nwsError, pop: wet ? 80 : 10),
-                ]), ObservedHour(t: obs, w: 12, wet: wet)))
+                ]), ObservedHour(t: obs, w: 12, wet: wet, p: wet ? 1 : 0)))
             }
         }
         return out

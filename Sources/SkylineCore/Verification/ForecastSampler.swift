@@ -165,7 +165,13 @@ public enum ForecastSampler {
 
     /// Daily high/low forecasts for local-day verification (isolated store). Includes Skyline blend,
     /// NWS and Best Match when present, and MET Norway when supplied.
-    /// `blendedHourly` is the RAW (uncorrected) blend — used only for `rawHourlyMaxC` / `rawHourlyMinC`.
+    /// `blendedHourly` is the RAW (uncorrected) blend — used only for `rawHourlyMaxC` / `rawHourlyMinC`
+    /// and `rawHourlyPeakChance`.
+    ///
+    /// Each day also carries its rain chance, so the day chance can be checked against whether the day was
+    /// wet: Skyline's from `daily` (the blend's day chance, which the caller passes before it is raised to
+    /// the wettest hour), Best Match's from Open-Meteo, and the wettest hour of `blendedHourly`. NWS gives a
+    /// day chance only inside the blend and MET Norway gives none, so neither has one here.
     public static func dailyIssues(location key: String, issued: Date, daily: [DailyForecast],
                                    openMeteo om: OpenMeteoResponse, timeZone: TimeZone,
                                    metNorway: [MetNorwayHour] = [],
@@ -173,11 +179,19 @@ public enum ForecastSampler {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = timeZone
         let tzID = timeZone.identifier
+        let bestMatchHourlyChance = om.hourlyColumn("precipitation_probability", model: .bestMatch) ?? []
+        let bestMatchDailyChance = om.dailyColumn("precipitation_probability_max", model: .bestMatch) ?? []
+        let blendedChance = blendedHourly.map { (time: $0.time, chance: $0.precipitationProbability) }
+        let bestMatchChance = zip(om.hourlyTimes, bestMatchHourlyChance).map { (time: $0, chance: $1) }
         var out: [DailyForecastIssue] = []
         for day in daily {
             let localDay = cal.startOfDay(for: day.date)
             var highs: [String: Double] = [BenchmarkForecastKind.skyline.rawValue: day.high]
             var lows: [String: Double] = [BenchmarkForecastKind.skyline.rawValue: day.low]
+            var chances: [String: Double] = [:]
+            if let chance = percent(day.precipitationProbability) {
+                chances[BenchmarkForecastKind.skyline.rawValue] = chance
+            }
             if let nws = day.sources.first(where: {
                 $0.name == Self.nwsDailySourceName || $0.name.hasPrefix("NWS")
             }) {
@@ -191,6 +205,12 @@ public enum ForecastSampler {
                 let lo = om.dailyColumn("temperature_2m_min", model: .bestMatch)
                 if let hi, idx < hi.count, let v = hi[idx] { highs[BenchmarkForecastKind.bestMatch.rawValue] = v }
                 if let lo, idx < lo.count, let v = lo[idx] { lows[BenchmarkForecastKind.bestMatch.rawValue] = v }
+                // Best Match's chance for the same 6 AM to midnight the blend uses. Its daily maximum also
+                // covers midnight to 6 AM, so it stands in only where the hours stop short of the day.
+                let dailyMaximum = idx < bestMatchDailyChance.count ? percent(bestMatchDailyChance[idx]) : nil
+                if let chance = peakChance(bestMatchChance, day: localDay, calendar: cal) ?? dailyMaximum {
+                    chances[BenchmarkForecastKind.bestMatch.rawValue] = chance
+                }
             }
             if let ext = METNorwayClient.dailyExtremes(hours: metNorway, day: localDay, timeZone: timeZone) {
                 highs[BenchmarkForecastKind.metNorway.rawValue] = ext.high
@@ -204,9 +224,31 @@ public enum ForecastSampler {
             out.append(DailyForecastIssue(loc: key, issued: issued, localDay: localDay,
                                           timeZoneIdentifier: tzID, highs: highs, lows: lows,
                                           rawHourlyMaxC: rawMax, rawHourlyMinC: rawMin,
-                                          highLowRule: DailyForecastIssue.reconciledToHourlyRule))
+                                          highLowRule: DailyForecastIssue.reconciledToHourlyRule,
+                                          chances: chances.isEmpty ? nil : chances,
+                                          rawHourlyPeakChance: peakChance(blendedChance, day: localDay, calendar: cal)))
         }
         return out
+    }
+
+    /// A rain chance in %, or nil when it is missing or not a number. Kept inside 0…100.
+    static func percent(_ value: Double?) -> Double? {
+        value.flatMap { $0.isFinite ? min(max($0, 0), 100) : nil }
+    }
+
+    /// The highest hourly rain chance over a local day's 6 AM to midnight, the window a day's chance covers
+    /// (`LocalDayAggregator.rainDayStartHour`). An hour's value belongs to the hour that ends at its time,
+    /// so the window is the values after 6 AM through midnight.
+    /// - Returns: nil when the series doesn't cover the whole window: the wettest of only some of a day's
+    ///   hours is not that day's wettest hour.
+    static func peakChance(_ series: [(time: Date, chance: Double?)], day localDay: Date,
+                           calendar: Calendar) -> Double? {
+        guard let six = calendar.date(bySettingHour: LocalDayAggregator.rainDayStartHour, minute: 0, second: 0,
+                                      of: localDay),
+              let midnight = calendar.date(byAdding: .day, value: 1, to: localDay),
+              let first = series.first?.time, let last = series.last?.time,
+              first <= six.addingTimeInterval(3600), last >= midnight else { return nil }
+        return series.filter { $0.time > six && $0.time <= midnight }.compactMap { percent($0.chance) }.max()
     }
 
     /// Hourly MET Norway values on the same lead ladder as `records` (benchmark store only).

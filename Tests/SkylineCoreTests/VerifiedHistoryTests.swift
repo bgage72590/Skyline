@@ -139,8 +139,11 @@ final class VerifiedHistoryTests: XCTestCase {
         let valid = clock.now.addingTimeInterval(-3600)
         await v.record([ForecastRecord(loc: paris, issued: valid.addingTimeInterval(-3600), valid: valid,
                                        f: ["blend": SourceValues(t: 5)])], key: paris)
-        await v.ingest(observations: [StationObservation(time: valid, temperatureC: 6, windKmh: nil, precipLastHourMM: nil,
-                                                         precipitating: false)], key: paris)
+        // An hour is paired once the observations run 45 minutes past it, so there is a later reading too.
+        let readings = [valid, valid.addingTimeInterval(50 * 60)].map {
+            StationObservation(time: $0, temperatureC: 6, windKmh: nil, precipLastHourMM: nil, precipitating: false)
+        }
+        await v.ingest(observations: readings, key: paris)
         let after = await v.verifiedCount(for: paris)
         XCTAssertEqual(after, 5 + 1, "the five from under 45 days ago, and the new one")
     }
