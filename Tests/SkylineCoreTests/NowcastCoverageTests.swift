@@ -344,9 +344,9 @@ final class NowcastCoverageTests: XCTestCase {
             // 8: the noon column, which ends 2 to 3 hours ahead, is the models' alone at every minute of the hour.
             XCTAssertEqual(chance(eight, 12), noon, "9:\(minute)")
             XCTAssertEqual(amount(eight, 12), amount(models, 12), "9:\(minute)")
-            // 12: it always follows the nowcast, at a share of 20% on the hour rising to 40%.
-            let share = ForecastBlender.nowcastShare(leadHours: clock(12).timeIntervalSince(now) / 3600 - 1)
-            XCTAssertEqual(share, 0.2 + 0.2 * Double(minute) / 60, accuracy: 1e-9)
+            // 12: it always follows the nowcast, at a share of 10% on the hour rising to 20%.
+            let share = ForecastBlender.nowcastShare(leadHours: clock(12).timeIntervalSince(now) / 3600 - 1, inCONUS: true)
+            XCTAssertEqual(share, 0.1 + 0.1 * Double(minute) / 60, accuracy: 1e-9)
             XCTAssertEqual(try XCTUnwrap(chance(twelve, 12)), noon * (1 - share) + 95 * share, accuracy: 1e-6, "9:\(minute)")
             XCTAssertNotEqual(amount(twelve, 12), amount(models, 12), "9:\(minute)")
             // 10: the same in the second half of each clock hour.
