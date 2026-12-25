@@ -81,9 +81,9 @@ final class HeldOutBiasTests: XCTestCase {
     }
 
     func testRainLiftStaysOnUntilALeadHasBeenMostlyDry() {
-        XCTAssertFalse(RainAmountAgreement.suppressed(samples: 10, wet: 0))
-        XCTAssertFalse(RainAmountAgreement.suppressed(samples: 40, wet: 20))
-        XCTAssertTrue(RainAmountAgreement.suppressed(samples: 40, wet: 8))
+        XCTAssertFalse(RainAmountAgreement.suppressed(samples: 10, measured: 0))
+        XCTAssertFalse(RainAmountAgreement.suppressed(samples: 40, measured: 20))
+        XCTAssertTrue(RainAmountAgreement.suppressed(samples: 40, measured: 8))
     }
 
     func testFirstGradedDayUsesZeroOffsetAndWindowAndNaN() {

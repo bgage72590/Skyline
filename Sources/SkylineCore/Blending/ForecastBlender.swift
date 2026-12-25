@@ -124,11 +124,17 @@ public enum ForecastBlender {
         return weight(source, leadHours: leadHours)
     }
 
+    /// The 15-minute nowcast's share of the hour now under way. It was 0.6. Checked against what fell, the
+    /// nowcast moved the chance the right way but about twice too far: the share that fit best was 0.15 to 0.3.
+    public static let nowcastPeakShare = 0.3
+
     /// How much the 15-minute nowcast counts in an hour's precipitation (amount and probability):
-    /// 60 % for the hour now under way, fading to 0 by 3 h.
-    public static func nowcastShare(leadHours: Double) -> Double {
-        guard leadHours >= 0, leadHours < 3 else { return 0 }
-        return 0.6 * (1 - leadHours / 3)
+    /// `nowcastPeakShare` for the hour now under way, fading to 0 by 3 h. Nothing outside the lower 48:
+    /// only there is the 15-minute data HRRR's own. Elsewhere it is hourly model output spread over the
+    /// quarters, and in Alaska leaning on it made the first two hours worse.
+    public static func nowcastShare(leadHours: Double, inCONUS: Bool) -> Double {
+        guard inCONUS, leadHours >= 0, leadHours < 3 else { return 0 }
+        return nowcastPeakShare * (1 - leadHours / 3)
     }
 
     /// Weighted mean of (value, weight) pairs, ignoring nil values. Nil when nothing is available.
@@ -278,14 +284,18 @@ public enum ForecastBlender {
 
     /// - Parameters:
     ///   - weights: learned per-location multipliers on the base weights (`.neutral` = fixed weights).
-    ///   - minutely: the 15-minute nowcast; blended into precipitation for the next ~3 h.
+    ///   - minutely: the 15-minute nowcast; blended into precipitation for the next ~3 h, in the lower 48 only.
+    ///   - inCONUS: whether the place is in the lower 48 (see `nowcastShare`). Nil goes by the reply's
+    ///     coordinate. The forecast path passes the saved place's own answer, which also knows its country.
     public static func blendHourly(openMeteo om: OpenMeteoResponse, nwsHourly: [NWSPeriod],
                                    now: Date, weights learned: BlendWeights = .neutral,
                                    minutely: [MinutelyPrecipitation] = [],
-                                   iconMinPoP: Double = hourlyPrecipitationIconMinPoP) -> [HourlyForecast] {
+                                   iconMinPoP: Double = hourlyPrecipitationIconMinPoP,
+                                   inCONUS: Bool? = nil) -> [HourlyForecast] {
         let times = om.hourlyTimes
         guard !times.isEmpty else { return [] }
         let coordinate = Coordinate(latitude: om.latitude, longitude: om.longitude)
+        let nowcastCounts = inCONUS ?? coordinate.isInCONUS
         let models = om.modelsWithData
         let nwsByHour = Dictionary(nwsHourly.map { (hourKey($0.startTime), $0) }, uniquingKeysWith: { a, _ in a })
         // Open-Meteo's precipitation fields at time T cover the *preceding* hour (T-1, T]; the NWS hourly
@@ -311,6 +321,10 @@ public enum ForecastBlender {
             bestMatchCopy[v] = bestMatchIsCopy(columns[.bestMatch]?[v] ?? [],
                                                of: [ForecastModel.gfs, .hrrr].filter { !ignores($0, v) }.map { columns[$0]?[v] ?? [] })
         }
+        // The rain chance is tested on its own, against every model: outside the lower 48 best_match hands back
+        // another model's chance (ECMWF's in Alaska) under a temperature that is nobody else's.
+        let chanceTwins = bestMatchChanceTwins(columns[.bestMatch]?[hourlyChance] ?? [],
+                                               among: chanceVoters(models).map { ($0, columns[$0]?[hourlyChance] ?? []) })
 
         var result: [HourlyForecast] = []
         result.reserveCapacity(times.count)
@@ -331,7 +345,8 @@ public enum ForecastBlender {
                 return (models.map { ($0, kept.models[$0], w(.model($0), variable)) }, kept.nws)
             }
             func samples(_ variable: String, nwsValue: Double? = nil) -> [(value: Double?, weight: Double)] {
-                let input = inputs(variable, nwsValue: nwsValue)
+                var input = inputs(variable, nwsValue: nwsValue)
+                if variable == hourlyChance { input.models = chanceCountedOnce(input.models, twins: chanceTwins) }
                 var s = dedupedFamily(input.models, bestMatchIsCopy: isCopy(variable))
                 if let nws = input.nws { s.append((nws, w(.nws, variable))) }
                 return s
@@ -342,14 +357,15 @@ public enum ForecastBlender {
             let temps = tempSamples.compactMap(\.value)
             let spread = temps.count > 1 ? (temps.max()! - temps.min()!) : nil
 
-            let popSamples = samples("precipitation_probability", nwsValue: nwsPrecip?.probabilityOfPrecipitation)
+            let popSamples = samples(hourlyChance, nwsValue: nwsPrecip?.probabilityOfPrecipitation)
             var pop = weightedMean(popSamples)
             let pops = popSamples.compactMap(\.value)
             let popSpread = pops.count > 1 ? pops.max()! - pops.min()! : nil
             var precip = weightedMean(samples("precipitation"))
             // Short range: lean on the 15-minute nowcast for the hour ending at `time`.
             // `time` ends the hour; the hour under way (start before now) counts as lead 0.
-            let share = time > now ? nowcastShare(leadHours: max(0, time.timeIntervalSince(now) / 3600 - 1)) : 0
+            let share = time > now ? nowcastShare(leadHours: max(0, time.timeIntervalSince(now) / 3600 - 1),
+                                                  inCONUS: nowcastCounts) : 0
             if share > 0 {
                 let quarter = minutely.filter { $0.time > time.addingTimeInterval(-3600) && $0.time <= time }
                 if quarter.count >= 3 {
@@ -361,16 +377,11 @@ public enum ForecastBlender {
                 }
             }
 
-            // Categorical: HRRR in its sweet spot, else best_match, else first model with data.
-            // RRFS is left out: its convective coverage runs wet, so its weather code does not set the icon.
-            let codeModels = models.filter { $0 != .rrfs }
-            let codeOrder: [ForecastModel] = lead <= 18 ? [.hrrr, .bestMatch] + codeModels : [.bestMatch] + codeModels
-            let rawCode = codeOrder.lazy.compactMap { at(columns[$0]?["weather_code"] ?? [], i) }.first.map(Int.init) ?? 3
+            let rawCode = modelWeatherCode(hour: i, leadHours: lead, models: models) { columns[$0]?["weather_code"] ?? [] }
             let isDay = (models.lazy.compactMap { at(columns[$0]?["is_day"] ?? [], i) }.first ?? 1) >= 1
             let snow = weightedMean(samples("snowfall"))
-            let code = precipitationType(reconcile(code: rawCode, precipitationProbability: pop, precipitation: precip,
-                                                   temperature: temp, leadHours: lead, iconMinPoP: iconMinPoP),
-                                         snowfall: snow, precipitation: precip, temperature: temp)
+            let code = hourlyIcon(modelCode: rawCode, precipitationProbability: pop, precipitation: precip,
+                                  snowfall: snow, temperature: temp, leadHours: lead, iconMinPoP: iconMinPoP)
 
             // Same speed samples and weights as wind speed. Direction comes only from best_match:
             // request A does not ask for wind_direction, and the pair split drops every per-model
@@ -409,6 +420,57 @@ public enum ForecastBlender {
         return result
     }
 
+    /// The model's own weather code for an hour, before it is made to agree with the blended numbers.
+    /// Categorical: HRRR in its sweet spot, else best_match, else first model with data.
+    /// RRFS is left out: its convective coverage runs wet, so its weather code does not set the icon.
+    static func modelWeatherCode(hour i: Int, leadHours lead: Double, models: [ForecastModel],
+                                 codes: (ForecastModel) -> [Double?]) -> Int {
+        let codeModels = models.filter { $0 != .rrfs }
+        let codeOrder: [ForecastModel] = lead <= 18 ? [.hrrr, .bestMatch] + codeModels : [.bestMatch] + codeModels
+        for model in codeOrder {
+            let column = codes(model)
+            if i < column.count, let code = column[i] { return Int(code) }
+        }
+        return 3
+    }
+
+    /// One hour's icon: the model's code made to agree with the hour's numbers (`reconcile`), then rain or
+    /// snow from the blended amounts (`precipitationType`).
+    static func hourlyIcon(modelCode: Int, precipitationProbability pop: Double?, precipitation: Double?,
+                           snowfall: Double?, temperature: Double, leadHours: Double, iconMinPoP: Double) -> Int {
+        precipitationType(reconcile(code: modelCode, precipitationProbability: pop, precipitation: precipitation,
+                                    temperature: temperature, leadHours: leadHours, iconMinPoP: iconMinPoP),
+                          snowfall: snowfall, precipitation: precipitation, temperature: temperature)
+    }
+
+    /// Decides every hour's icon again, from the model's own code and the hour's numbers as they are now.
+    ///
+    /// `blendHourly` settles the icons on the chance it blended. When that chance is then calibrated, the
+    /// number under the icon moves and the icon didn't: Fairbanks showed rain on a third as many hours as were
+    /// wet, Los Angeles on half as many again. Run this after the calibration and before anything else
+    /// touches the hours. It starts from the model's code, not from the icon already there, so an hour whose
+    /// chance fell loses a rain icon the first pass gave it and gets its own sky back, and an hour whose
+    /// chance rose keeps the kind of rain the model named. Hours whose numbers haven't changed keep their icon.
+    public static func reconcileIcons(_ hourly: inout [HourlyForecast], openMeteo om: OpenMeteoResponse, now: Date,
+                                      iconMinPoP: Double = hourlyPrecipitationIconMinPoP) {
+        let models = om.modelsWithData
+        var codes: [ForecastModel: [Double?]] = [:]
+        for model in models {
+            codes[model] = (om.hourlyColumn("weather_code", model: model) ?? []).map { possible($0, "weather_code") }
+        }
+        var hourOf: [Date: Int] = [:]
+        for (i, time) in om.hourlyTimes.enumerated() where hourOf[time] == nil { hourOf[time] = i }
+        for h in hourly.indices {
+            guard let i = hourOf[hourly[h].time] else { continue }
+            let lead = max(0, hourly[h].time.timeIntervalSince(now) / 3600)
+            hourly[h].weatherCode = hourlyIcon(
+                modelCode: modelWeatherCode(hour: i, leadHours: lead, models: models) { codes[$0] ?? [] },
+                precipitationProbability: hourly[h].precipitationProbability,
+                precipitation: hourly[h].precipitation, snowfall: hourly[h].snowfall,
+                temperature: hourly[h].temperature, leadHours: lead, iconMinPoP: iconMinPoP)
+        }
+    }
+
     /// Makes the categorical icon agree with the blended numbers.
     /// * precip icon but the chance is below the printed cutoff (20 %), or unlikely and dry → cloudy
     /// * dry icon (not fog) but the chance is at least `hourlyPrecipitationIconMinPoP` → rain / snow.
@@ -439,8 +501,10 @@ public enum ForecastBlender {
 
     /// Above this (°C, ~37 °F) snow is shown as rain: it can't plausibly be snowing at the surface.
     public static let snowToRainAbove = 2.8
-    /// At or above this blended hourly rain chance (%), a dry non-fog code may promote to a precipitation icon.
-    /// Item 3 replaces this with a per-city learned cutoff trained on the stored raw blend PoP (the same series reconcile sees).
+    /// At or above this hourly rain chance (%), a dry non-fog code may promote to a precipitation icon.
+    /// The chance is the one the row shows: the blend's, or the calibrated one where a city has a curve
+    /// (`reconcileIcons`). One cutoff for both. Against what fell, 35 on the shown chance scored best
+    /// (CSI 0.461, a tenth too many icon hours); 40 gave 0.456 and a few too few.
     public static let hourlyPrecipitationIconMinPoP = 35.0
     /// Lead (hours) at or below which dry→precip promote needs radar echo OR short-range amount.
     public static let nearTermPrecipIconMaxLeadHours = 3.0
@@ -534,9 +598,14 @@ public enum ForecastBlender {
     ///   day's high and low with the hourly curve after that icon is chosen.
     /// - Parameter now: when set, the local day containing `now` scores rain chance and the icon
     ///   from the start of the current hour onward. Nil keeps the whole-day window.
+    /// - Parameter iconOnShownChance: decide a day's icon on the chance its row will show, which
+    ///   `raiseDailyChances` lifts to the wettest hour's, and not on the blended daily chance alone. For hours
+    ///   whose chance has been calibrated: where that raises them past the daily blend, the blend would take
+    ///   the rain icon off a day whose hours all carry one. The chance in the result is still the blend's.
     public static func blendDaily(openMeteo om: OpenMeteoResponse, nwsPeriods: [NWSPeriod],
                                   timeZone: TimeZone, weights learned: BlendWeights = .neutral,
-                                  hourly: [HourlyForecast] = [], now: Date? = nil) -> [DailyForecast] {
+                                  hourly: [HourlyForecast] = [], now: Date? = nil,
+                                  iconOnShownChance: Bool = false) -> [DailyForecast] {
         let days = om.dailyTimes
         guard !days.isEmpty else { return [] }
         var calendar = Calendar(identifier: .gregorian)
@@ -629,6 +698,13 @@ public enum ForecastBlender {
         // chance); rain columns full of 0 mm in a dry spell would otherwise look like a copy outside the US
         // (Code Reviewer batch 4, M4).
         func bmCopy(_ v: String) -> Bool { columnCopy(v) && columnCopy("temperature_2m_max") && columnCopy("temperature_2m_min") }
+        // The rain chance goes by its own column (`bestMatchChanceTwins`). A model's chance for a day is the peak
+        // of its hourly chances, so best_match repeats a model's day wherever it repeats that model's hours.
+        func hourlyChances(_ m: ForecastModel) -> [Double?] {
+            (om.hourlyColumn(hourlyChance, model: m) ?? []).map { possible($0, hourlyChance) }
+        }
+        let chanceTwins = bestMatchChanceTwins(hourlyChances(.bestMatch),
+                                               among: chanceVoters(models).map { ($0, hourlyChances($0)) })
         func firstValue(_ v: String, _ i: Int) -> Double? {
             var order: [ForecastModel] = [.bestMatch] + models
             if v == "weather_code" { order.removeAll { $0 == .rrfs } }
@@ -653,10 +729,10 @@ public enum ForecastBlender {
             if let h = highOf.nws { highs.append((h, nwsW)) }
             var lows = samples("temperature_2m_min", models, lowOf.models, .temperature)
             if let l = lowOf.nws { lows.append((l, nwsW)) }
-            var pops = dedupedFamily(models.map { m in
+            var pops = dedupedFamily(chanceCountedOnce(models.map { m in
                 (model: m, value: daytimePoP(m, day) ?? modelValue("precipitation_probability_max", m, i),
                  weight: dailyWeight(m, i, .rain))
-            }, bestMatchIsCopy: bmCopy("precipitation_probability_max"))
+            }, twins: chanceTwins), bestMatchIsCopy: bmCopy("precipitation_probability_max"))
             // NWS rain chance for D: the daytime period's. The night that *ended* on D (mostly the evening
             // before) must not leak into D. With no daytime period left, use tonight's (starting on D).
             let nwsPop = highP?.probabilityOfPrecipitation ?? (highP == nil ? nwsEvening[day]?.probabilityOfPrecipitation : nil)
@@ -696,7 +772,12 @@ public enum ForecastBlender {
                 candidate = c
             }
             let iconTemperature = (high + low) / 2
-            let icon = dailyIcon(code: candidate, dryFallback: dryFallback, precipitationProbability: pop,
+            var iconPop = pop
+            if iconOnShownChance, let wettest = wettestHourChance(of: day, hourly: hourly, calendar: calendar, now: now),
+               wettest > pop ?? 0 {
+                iconPop = wettest
+            }
+            let icon = dailyIcon(code: candidate, dryFallback: dryFallback, precipitationProbability: iconPop,
                                  precipitation: sum, temperature: iconTemperature)
             // Rain vs. snow from the blended amounts, unless the NWS forecaster already named the type.
             let code = nwsText == nil ? precipitationType(icon, snowfall: snowSum, precipitation: sum,
@@ -773,22 +854,28 @@ public enum ForecastBlender {
 
     /// Raises a day's rain chance to its wettest hour's. The two are blended apart, and only the hours get the
     /// nowcast and what the app has learned about the city's rain, so a day could say 50% over hours at 82%.
-    /// A day is 6 AM to midnight here, as in `blendDaily`: Sunday night's rain mustn't make a dry Monday wet.
-    /// Today is every hour still ahead. The icon stays: it goes by the forecaster's words and the hours' icons.
+    /// The icon stays: it goes by the forecaster's words and the hours' icons (and, where the hours' chance
+    /// has been calibrated, `blendDaily` has already decided it on this raised chance).
     public static func raiseDailyChances(_ daily: inout [DailyForecast], hourly: [HourlyForecast], timeZone: TimeZone, now: Date) {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
         for i in daily.indices {
-            let day = daily[i].date
-            guard let six = calendar.date(bySettingHour: 6, minute: 0, second: 0, of: day),
-                  let midnight = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: day)) else { continue }
-            let start = calendar.isDate(day, inSameDayAs: now) ? now : six
-            // An hour's chance covers the hour that ends then, so the day's last one is midnight's.
-            let chances = hourly.filter { $0.time > start && $0.time <= midnight }.compactMap(\.precipitationProbability)
-            if let wettest = chances.max(), wettest > daily[i].precipitationProbability ?? 0 {
+            if let wettest = wettestHourChance(of: daily[i].date, hourly: hourly, calendar: calendar, now: now),
+               wettest > daily[i].precipitationProbability ?? 0 {
                 daily[i].precipitationProbability = wettest
             }
         }
+    }
+
+    /// The highest rain chance among a day's hours. A day is 6 AM to midnight here, as in `blendDaily`: Sunday
+    /// night's rain mustn't make a dry Monday wet. Today is every hour still ahead.
+    static func wettestHourChance(of day: Date, hourly: [HourlyForecast], calendar: Calendar, now: Date?) -> Double? {
+        guard let six = calendar.date(bySettingHour: 6, minute: 0, second: 0, of: day),
+              let midnight = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: day)) else { return nil }
+        var start = six
+        if let now, calendar.isDate(day, inSameDayAs: now) { start = now }
+        // An hour's chance covers the hour that ends then, so the day's last one is midnight's.
+        return hourly.filter { $0.time > start && $0.time <= midnight }.compactMap(\.precipitationProbability).max()
     }
 
     // MARK: Duplicate NOAA columns
@@ -800,7 +887,8 @@ public enum ForecastBlender {
     /// - Parameter bestMatchIsCopy: true when best_match's column is GFS/HRRR (see `bestMatchIsCopy(_:of:)`).
     ///   Then it merges with the model it is and the merged vote keeps *that* model's weight, not
     ///   best_match's 2.0 (QA: GFS outweighed ECMWF). False (outside the US) makes best_match an independent
-    ///   model that never merges with GFS on coincidentally equal values.
+    ///   model that never merges with GFS on coincidentally equal values. Its rain chance is a case of its
+    ///   own and is settled before this (`chanceCountedOnce`).
     public static func dedupedFamily(_ s: [(model: ForecastModel, value: Double?, weight: Double)],
                                      bestMatchIsCopy: Bool = true) -> [(value: Double?, weight: Double)] {
         var out: [(value: Double?, weight: Double)] = []
@@ -826,6 +914,70 @@ public enum ForecastBlender {
             n += 1
         }
         return n >= 3
+    }
+
+    /// The hourly rain-chance variable.
+    static let hourlyChance = "precipitation_probability"
+
+    /// The models whose rain chance is blended beside best_match's: every one but best_match itself and
+    /// those whose chance column isn't their own (`ignores`).
+    static func chanceVoters(_ models: [ForecastModel]) -> [ForecastModel] {
+        models.filter { $0 != .bestMatch && !ignores($0, hourlyChance) }
+    }
+
+    /// How long best_match must give another model's rain chance, hour after hour, before it counts as
+    /// following that model, and how many different chances above zero that stretch must hold. Half a day
+    /// of the same varying numbers is no accident. A dry spell where everybody says 0 %, or two models both
+    /// stuck on 1 % overnight, shows nothing.
+    static let chanceTwinMinRun = 12
+    static let chanceTwinMinDistinct = 3
+
+    /// The models whose hourly rain chance best_match hands back as its own.
+    ///
+    /// `bestMatchIsCopy` asks whether best_match is GFS/HRRR, and lets temperature decide. That misses the
+    /// chance outside the lower 48, where best_match's chance is another model's under a temperature and a
+    /// wind of its own. In Alaska it was ECMWF's in every checked forecast: counted again as a model, it gave
+    /// ECMWF's number half the weight in the first three hours, where ECMWF's chance was the worst of the
+    /// four. A reply for Paris had ICON's for five days and ECMWF's after that. So the chance column is tested
+    /// alone, against each model in turn, for a stretch of `chanceTwinMinRun` hours in a row where the two
+    /// are equal and at least `chanceTwinMinDistinct` different chances above zero appear.
+    /// `chanceCountedOnce` then drops best_match's vote in the hours where it is one of those models' number.
+    public static func bestMatchChanceTwins(_ bestMatch: [Double?],
+                                            among others: [(model: ForecastModel, column: [Double?])]) -> Set<ForecastModel> {
+        var twins: Set<ForecastModel> = []
+        for other in others {
+            var run = 0
+            var seen: Set<Double> = []
+            for (i, value) in bestMatch.enumerated() {
+                guard let value else { continue }
+                guard i < other.column.count, other.column[i] == value else {
+                    run = 0
+                    seen.removeAll(keepingCapacity: true)
+                    continue
+                }
+                run += 1
+                if value > 0 { seen.insert(value) }
+                if run >= chanceTwinMinRun, seen.count >= chanceTwinMinDistinct {
+                    twins.insert(other.model)
+                    break
+                }
+            }
+        }
+        return twins
+    }
+
+    /// One hour's or day's rain-chance samples with best_match's number counted once: when it is the number
+    /// of a model best_match follows (`bestMatchChanceTwins`), that model's sample stands, with its own
+    /// weight, and best_match's is left with none. Where the two differ (the few hours in which best_match
+    /// passes from one model to the next) best_match keeps its vote.
+    static func chanceCountedOnce(_ samples: [(model: ForecastModel, value: Double?, weight: Double)],
+                                  twins: Set<ForecastModel>) -> [(model: ForecastModel, value: Double?, weight: Double)] {
+        guard !twins.isEmpty, let own = samples.firstIndex(where: { $0.model == .bestMatch }),
+              let value = samples[own].value,
+              samples.contains(where: { twins.contains($0.model) && $0.value == value }) else { return samples }
+        var counted = samples
+        counted[own].weight = 0
+        return counted
     }
 
     /// Open-Meteo's `precipitation_probability_gfs_hrrr` (hourly and daily) is the GFS-family probability

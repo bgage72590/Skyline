@@ -1328,14 +1328,20 @@ public actor ForecastVerifier {
         return popRefreshGeneration[key] != (popPairGeneration[key] ?? 0)
     }
 
-    /// The applied (a, b) when the phase is on. Nil while off, paused, collecting, or switched off.
-    public func popCalibrationIfLoaded(_ key: String) -> (a: Double, b: Double)? {
+    /// The applied curve when the phase is on. Nil while off, paused, collecting, or switched off.
+    public func popCalibrationIfLoaded(_ key: String) -> PopCurve? {
         guard stateLoaded else { return nil }
         guard RainLearning.Switch.isCalibrationEnabled() else { return nil }
         guard AppliedTemperatureWeightStore.isUSALocationKey(key) else { return nil }
-        guard let entry = popCal.entry(for: key), entry.phase == .on,
-              entry.a.isFinite, entry.b.isFinite else { return nil }
-        return (entry.a, entry.b)
+        guard let entry = popCal.entry(for: key), entry.phase == .on, entry.curve.isFinite else { return nil }
+        return entry.curve
+    }
+
+    /// The leads where this city's rain-amount lift is off (`RainAmountAgreement.suppressedLeads`).
+    /// Whatever the calibration's phase. Empty until the city's record says so, and while switched off.
+    public func rainLiftSuppressionIfLoaded(_ key: String) -> Set<LeadBucket> {
+        guard stateLoaded, RainLearning.Switch.isCalibrationEnabled() else { return [] }
+        return popCal.entry(for: key)?.liftSuppressedLeads ?? []
     }
 
     /// Read-only status line. Does not ramp and does not write the file.
@@ -1382,17 +1388,17 @@ public actor ForecastVerifier {
         let wasPaused = previous?.phase == .paused
         let phase = PopCalibration.nextPhase(wasOn: wasOn, wasPaused: wasPaused,
                                               days: assessed.gradedDays, gain: assessed.gain)
-        var a = previous?.a ?? 0
-        var b = previous?.b ?? 1
+        var curve = previous?.curve ?? .identity
         if previous?.appliedOn != day, assessed.fitOK {
-            (a, b) = PopCalibration.step(from: a, b, toward: assessed.fitA, assessed.fitB)
+            curve = PopCalibration.step(from: curve, toward: assessed)
         }
         var entry = PopCalibration.Entry(
-            loc: key, a: a, b: b, appliedOn: day, phase: phase,
+            loc: key, a: curve.a, b: curve.b, appliedOn: day, phase: phase,
             heldOutDays: assessed.gradedDays,
             heldOutRawBrier: assessed.windowPairs > 0 ? assessed.meanRaw : nil,
             heldOutCalBrier: assessed.windowPairs > 0 ? assessed.meanCal : nil,
-            trainWetHours: assessed.trainWetHours, trainPairs: assessed.trainPairs)
+            trainWetHours: assessed.trainWetHours, trainPairs: assessed.trainPairs,
+            lead: curve.lead, lift: RainAmountAgreement.tallies(records, calibration: phase == .on ? curve : nil))
         if phase == .paused {
             entry.autoOffReason = "worse on recent days"
             entry.autoOffAt = previous?.phase == .paused ? (previous?.autoOffAt ?? day) : day
