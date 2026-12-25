@@ -45,6 +45,19 @@ public enum Endpoints {
         return u.url ?? url
     }
 
+    /// How many 15-minute values request B asks for. The first is the quarter that has just ended (its time is
+    /// the request's own quarter hour, rounded down), so 8 values end 105 minutes after that: 90 to 105 minutes
+    /// ahead of the clock when fresh. `RainTiming` goes by what it gets and claims no more
+    /// (`RainTiming.nowcastCoveredUntil`).
+    ///
+    /// Two hours would take 10 (120 to 135 minutes), and 12 to still have them when the data is 30 minutes old.
+    /// Open-Meteo answers both, at the same request weight. They stay out because the list is also the hourly
+    /// blend's (`ForecastBlender.blendHourly`), which leans on the nowcast for any clock hour with 3 or more of
+    /// its quarters. Of 8, the hour ending 2 to 3 hours ahead never has more than 2. Of 12 it always has 3 or
+    /// 4, and that hour's chance and amount would start to follow the 15-minute model at a share of 20 to 40%
+    /// (10 values: 30 to 40%, in the second half of each clock hour). `NowcastCoverageTests` pins both numbers.
+    public static let nowcastQuarters = 8
+
     /// `models=best_match` half: current, minutely_15, and the bare hourly/daily columns.
     public static func openMeteoForecastB(_ c: Coordinate) -> URL {
         var u = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
@@ -55,7 +68,7 @@ public enum Endpoints {
             .init(name: "hourly", value: hourlyVarsB),
             .init(name: "daily", value: dailyVarsB),
             .init(name: "minutely_15", value: "precipitation"),
-            .init(name: "forecast_minutely_15", value: "8"),
+            .init(name: "forecast_minutely_15", value: String(nowcastQuarters)),
             .init(name: "models", value: ForecastModel.bestMatch.rawValue),
             .init(name: "timezone", value: "auto"),
             .init(name: "timeformat", value: "unixtime"),
@@ -149,6 +162,34 @@ public enum Endpoints {
             .init(name: "forecast_days", value: "5"),
         ]
         return u.url!
+    }
+
+    // MARK: Shadow records (measurement only)
+
+    /// NOAA's National Blend of Models, by its Open-Meteo name. Not a `ForecastModel` on purpose: those are the
+    /// models of request A, which is retried with fewer of them when Open-Meteo refuses one
+    /// (`ForecastModel.smallerRequests`), and every one of them is blended. This one is asked for on its own and
+    /// only written down (`ShadowRainLogger`).
+    public static let nbmModel = "ncep_nbm_conus"
+    /// How far ahead the shadow request asks. The first two days are where the NBM is hourly.
+    public static let nbmChanceHours = 48
+
+    /// The NBM's hourly chance of precipitation, in a request of its own: one variable of one model, so it costs
+    /// the least a request can, and nothing the forecast needs depends on its answer. Nil outside the lower 48,
+    /// where the model has no data and Open-Meteo answers 400.
+    public static func openMeteoNBMChance(_ c: Coordinate) -> URL? {
+        guard c.isInCONUS else { return nil }
+        var u = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
+        u.queryItems = [
+            .init(name: "latitude", value: String(format: "%.4f", c.latitude)),
+            .init(name: "longitude", value: String(format: "%.4f", c.longitude)),
+            .init(name: "hourly", value: "precipitation_probability"),
+            .init(name: "models", value: nbmModel),
+            .init(name: "forecast_hours", value: String(nbmChanceHours)),
+            .init(name: "timezone", value: "GMT"),
+            .init(name: "timeformat", value: "unixtime"),
+        ]
+        return u.url
     }
 
     /// One local day of IEM daily climate. `station` is the id IEM expects (PHL, or PAFA for Alaska).

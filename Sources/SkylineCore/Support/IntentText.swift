@@ -44,9 +44,12 @@ public enum IntentText {
         return " (as of \(f.string(from: report.dataAsOf)))"
     }
 
-    /// Uses the same 15-minute rule as the rain notification and the briefing; falls back to the hourly
-    /// chance where there's no 15-minute data. The backup sources can have no chance either: then an amount or a
-    /// rain icon still counts, and with none of them it says so rather than "0%".
+    /// Uses the same 15-minute rule as the rain notification and the briefing. When the 15-minute forecast has
+    /// nothing to announce, the answer is `RainTiming`'s, the sentence the headline and the rain card print: a dry
+    /// 15-minute forecast used to answer "no rain expected in the next 2 hours" under a headline that said
+    /// "Rain likely around 11 AM (70%)". Where there's no 15-minute data it falls back to the hourly chance. The
+    /// backup sources can have no chance either: then an amount or a rain icon still counts, and with none of them
+    /// it says so rather than "0%".
     public static func rain(_ report: WeatherReport, name: String, now: Date) -> String {
         rainSentence(report, name: name, now: now) + staleNote(report, now: now)
     }
@@ -56,9 +59,14 @@ public enum IntentText {
         let next = report.hourly.filter { $0.time > now && $0.time <= now.addingTimeInterval(2 * 3600) }
         let dryWord = RainTiming.word(temperatures: [report.current.temperature] + next.map(\.temperature))
         if report.minutely.contains(where: { $0.time > now }) {
+            if let timing = RainTiming.next(report, now: now), !timing.isUnavailable {
+                return "\(name): \(RainTiming.sentence(timing, hourLabel: hourLabel(report.timeZone)))."
+            }
+            // No hourly forecast to go by: the 15-minute one answers, for as far as it reaches and no further.
+            let window = RainTiming.nowcastWindow(report.minutely, now: now)
             return report.current.condition.isPrecipitation
-                ? "\(name): \(report.current.condition.description) continuing for the next 2 hours."
-                : "\(name): no \(dryWord) expected in the next 2 hours."
+                ? "\(name): \(report.current.condition.description) continuing for the next \(window)."
+                : "\(name): no \(dryWord) expected in the next \(window)."
         }
         if report.current.condition.isPrecipitation, let line = RainTiming.text(report, now: now, hourLabel: hourLabel(report.timeZone)) {
             return "\(name): \(line)."

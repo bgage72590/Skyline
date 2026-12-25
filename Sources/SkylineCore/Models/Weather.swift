@@ -540,9 +540,10 @@ public struct WeatherReport: Codable, Hashable, Sendable {
     /// Short nowcast like "Rain stopping in about 30 min", from 15-minute data.
     public var nowcastSummary: String? { nowcastSummary(at: current.time) }
     /// The nowcast line as of `now` (the briefing notification passes the real time, like the rain
-    /// notification does, so the two give the same start time).
+    /// notification does, so the two give the same start time). Rain that goes on past the last quarter is
+    /// "continuing" for as long as the quarters reach, and no longer (`RainTiming.nowcastLine`).
     public func nowcastSummary(at now: Date) -> String? {
-        Nowcast.summary(minutely, now: now, temperature: current.temperature, kind: nowcastKind(at: now))
+        RainTiming.nowcastLine(minutely, now: now, temperature: current.temperature, kind: nowcastKind(at: now))
     }
 
     /// The code of what the 15-minute forecast starts or stops.

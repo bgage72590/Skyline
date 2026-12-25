@@ -108,6 +108,19 @@ public struct OpenMeteoResponse: Codable, Sendable {
 
     public var hourlyTimes: [Date] { (hourly?["time"] ?? []).compactMap { $0.map { Date(timeIntervalSince1970: $0) } } }
 
+    /// The NBM's chance of precipitation by hour, from a request of its own (`Endpoints.openMeteoNBMChance`).
+    /// The column is bare when the NBM is the only model asked for, and carries the model's name otherwise.
+    /// Read only to be written down beside the forecast (`ShadowRainLogger`). `column` above can't return it and
+    /// the blend never sees it: the NBM is not a `ForecastModel`.
+    public func nbmChance() -> [(time: Date, chance: Double)] {
+        guard let times = hourly?["time"],
+              let values = hourly?["precipitation_probability_\(Endpoints.nbmModel)"] ?? hourly?["precipitation_probability"] else { return [] }
+        return zip(times, values).compactMap { time, value in
+            guard let time, let value = ForecastBlender.possible(value, "precipitation_probability") else { return nil }
+            return (Date(timeIntervalSince1970: time), value)
+        }
+    }
+
     /// Local calendar midnights for each `daily.time` entry in this response's IANA `timezone`.
     ///
     /// Open-Meteo (`timeformat=unixtime`) applies one fixed `utc_offset_seconds` to every daily row.

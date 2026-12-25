@@ -103,7 +103,10 @@ final class WintryWordsTests: XCTestCase {
         XCTAssertEqual(answer(-3, chance: 70, code: 73), "NYC: 70% chance of snow in the next 2 hours.")
         XCTAssertEqual(answer(1, chance: 70, code: 68), "NYC: 70% chance of sleet in the next 2 hours.")
         XCTAssertEqual(answer(9, chance: 10, code: 3), "NYC: 10% chance of rain in the next 2 hours.")
-        XCTAssertEqual(answer(-3, chance: 5, code: 3, minutely: Array(repeating: 0, count: 9)), "NYC: no snow expected in the next 2 hours.")
+        // With a dry 15-minute forecast the answer is the rain card's sentence, in the same word for what falls. It was
+        // "no snow expected in the next 2 hours", from the quarter hours alone (rain-model review 5.2).
+        XCTAssertEqual(answer(-3, chance: 5, code: 3, minutely: Array(repeating: 0, count: 9)), "NYC: No snow expected in the next 12 hours.")
+        XCTAssertEqual(answer(-3, chance: 70, code: 73, minutely: Array(repeating: 0, count: 9)), "NYC: Snow likely around 12 PM (70%).")
     }
 
     // MARK: Icons and titles

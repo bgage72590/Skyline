@@ -292,9 +292,18 @@ public enum NotificationPlanner {
         return m >= eveningStartMinutes && m < eveningEndMinutes
     }
 
+    /// A later hour's chance must be this many points above the hour under way's to count as the night's main rain.
+    public static let overnightSurgePoints = 25.0
+
     /// The evening notice: rain or snow that isn't falling yet and is likely before morning, in the sentence the
     /// city page uses for it ("Rain likely around 2 AM (70%)"). The rain notice above only speaks up within the
     /// hour, and quiet hours hold it back through the night, so rain arriving at 2 AM was never announced.
+    ///
+    /// When the hour under way is the likely one ("Rain likely now (45%)"), the notice is for the night's main rain
+    /// and nothing else: a later hour, ending by 7 AM, that is clearly more than the evening already has
+    /// (`overnightSurge`). An evening that is likely now and stays much the same until morning sends nothing, as
+    /// before. It used to send nothing in either case, so rain that was 45% at 7 PM and 90% and heavy at 3 AM went
+    /// unannounced.
     ///
     /// Once per city and evening. An evening that starts dry by the forecast can still get it later, if the
     /// forecast changes before 10 PM. A saved forecast shown after a failed refresh sends nothing.
@@ -311,17 +320,53 @@ public enum NotificationPlanner {
         let day = String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
         let locID = report.location.id
         guard state.overnightDay[locID] != day,
-              let timing = RainTiming.next(report, now: now), case let .starting(at, _, kind) = timing.kind,
+              let timing = RainTiming.next(report, now: now),
               let midnight = cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: now)),
               let morning = cal.date(bySettingHour: overnightEndMinutes / 60, minute: overnightEndMinutes % 60,
-                                     second: 0, of: midnight),
-              at <= morning else { return nil }
+                                     second: 0, of: midnight) else { return nil }
+        let at: Date, kind: String, body: String
+        switch timing.kind {
+        case let .starting(start, _, word):
+            (at, kind, body) = (start, word, RainTiming.sentence(timing, hourLabel: hourLabel))
+        case let .likelyNow(_, word):
+            guard let surge = overnightSurge(report, now: now, by: morning) else { return nil }
+            let later = RainTiming.word(surge.hour)
+            // "heavier around 3 AM (90%)", or "heavier snow around 3 AM (90%)" after an evening of rain.
+            let other = later == word.lowercased() ? "" : later
+            let more = surge.isHeavier ? ["heavier", other] : [other, "more likely"]
+            let chance = surge.hour.precipitationProbability.map { " (\(Int($0.rounded()))%)" } ?? ""
+            at = surge.hour.time
+            kind = RainTiming.capitalized(later)
+            body = RainTiming.sentence(timing, hourLabel: hourLabel) + ", "
+                + more.filter { !$0.isEmpty }.joined(separator: " ") + " around \(hourLabel(at))" + chance
+        default:
+            return nil
+        }
+        guard at <= morning else { return nil }
         state.overnightDay[locID] = day
         // Hours are named by their end, so one that ends at midnight is still this evening's.
         let when = at > midnight ? "overnight" : "tonight"
         return PlannedNotification(id: "rain-overnight-\(locID)-\(day)", kind: .rainOvernight,
-                                   title: "\(kind) \(when) · \(locationName)",
-                                   body: RainTiming.sentence(timing, hourLabel: hourLabel) + ".", locationID: locID)
+                                   title: "\(kind) \(when) · \(locationName)", body: body + ".", locationID: locID)
+    }
+
+    /// The night's main rain, for an evening whose hour under way is already likely: the first later hour, ending by
+    /// `morning`, that is likely itself and clearly more than the hour under way. "Clearly more" is one of two things:
+    /// * heavier: the hour is heavy by the forecast (`ForecastVoice.isHeavy`: a heavy icon, 4 mm of rain or 2.5 cm of
+    ///   snow in the hour) and the hour under way is not; or
+    /// * more likely: its chance is at least `overnightSurgePoints` above the hour under way's (45% now, 70% later).
+    ///
+    /// Nil for a night that goes on as the evening is. Steady rain at 60% all night, or heavy from the start, is no
+    /// news at 6 PM, and a notice for it would come every wet evening.
+    static func overnightSurge(_ report: WeatherReport, now: Date, by morning: Date) -> (hour: HourlyForecast, isHeavier: Bool)? {
+        guard let underWay = report.hourUnderWay(at: now) else { return nil }
+        let later = report.hourly.filter { $0.time > underWay.time && $0.time <= morning }.sorted { $0.time < $1.time }
+        for hour in later where RainTiming.isLikely(hour) {
+            if ForecastVoice.isHeavy(hour), !ForecastVoice.isHeavy(underWay) { return (hour, true) }
+            if let chance = RainTiming.shownChance(hour), let before = RainTiming.shownChance(underWay),
+               chance - before >= overnightSurgePoints { return (hour, false) }
+        }
+        return nil
     }
 
     /// The next time the evening window opens in this zone (today's 6 PM if still ahead, else tomorrow's).
