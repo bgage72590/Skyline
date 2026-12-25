@@ -909,9 +909,11 @@ final class RainLabelScoringTests: XCTestCase {
     /// A station that reports once an hour gets a label for an hour it measured rain in and none for a dry one.
     /// Calling its wet days wet and leaving its dry days out would make every forecast of rain look right.
     func testADayWithTooFewLabelledHoursIsNeitherWetNorDry() throws {
-        let hourly = (0...26).map { hour in
-            StationObservation(time: day0.addingTimeInterval(Double(hour) * 3600 - 7 * 60), temperatureC: 10, windKmh: 8,
-                               precipLastHourMM: hour == 14 ? 2 : nil, precipitating: hour == 14)
+        let hourly: [StationObservation] = (0...26).map { (hour: Int) -> StationObservation in
+            let offset: TimeInterval = Double(hour) * 3600.0 - 7.0 * 60.0
+            let precip: Double? = hour == 14 ? 2.0 : nil
+            return StationObservation(time: day0.addingTimeInterval(offset), temperatureC: 10, windKmh: 8,
+                                      precipLastHourMM: precip, precipitating: hour == 14)
         }
         XCTAssertEqual(LocalDayAggregator.rainDay(hourly, day: day0, timeZone: utc),
                        LocalDayAggregator.RainDay(wet: nil, labeledHours: 1, wetHours: 1, hours: 18))
