@@ -98,7 +98,20 @@ final class DailyChanceTests: XCTestCase {
         }
         let raised = zip(plain.daily, learned.daily).filter { ($0.precipitationProbability ?? 0) + 20 < ($1.precipitationProbability ?? 0) }
         XCTAssertFalse(raised.isEmpty, "the fixture has days the correction makes much wetter")
-        XCTAssertEqual(plain.daily.map(\.weatherCode), learned.daily.map(\.weatherCode))
+        // The days' icons go by the chance the row shows (rain blending R3), so a day the correction makes
+        // wetter can gain a rain icon. A rain icon needs the daily cutoff; a dry one (not fog) stays under
+        // the hourly promote cutoff.
+        XCTAssertNotEqual(plain.daily.map(\.weatherCode), learned.daily.map(\.weatherCode),
+                          "the fixture has days whose icon follows the corrected chance")
+        for day in learned.daily {
+            let chance = day.precipitationProbability ?? 0
+            let icon = WeatherCondition(wmoCode: day.weatherCode)
+            if icon.isPrecipitation {
+                XCTAssertGreaterThanOrEqual(chance, ForecastBlender.dailyPrecipitationIconMinPoP, "\(day.date)")
+            } else if icon.category != .fog {
+                XCTAssertLessThan(chance, ForecastBlender.hourlyPrecipitationIconMinPoP, "\(day.date)")
+            }
+        }
     }
 
     // MARK: Helpers

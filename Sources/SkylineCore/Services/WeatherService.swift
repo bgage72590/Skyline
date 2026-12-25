@@ -543,9 +543,11 @@ public actor WeatherService {
         let minutely = om.minutelyPrecipitation()
         // The blend's lead and the headline use the clock, not the Open-Meteo valid time.
         let issuedNow = now()
+        // One cutoff for a rain icon, on the blended chance here and on the calibrated one below.
+        let iconMinPoP = ForecastBlender.hourlyPrecipitationIconMinPoP
         var hourly = ForecastBlender.blendHourly(openMeteo: om, nwsHourly: nws?.hourly ?? [], now: issuedNow,
                                                  weights: learned, minutely: minutely,
-                                                 iconMinPoP: ForecastBlender.hourlyPrecipitationIconMinPoP)
+                                                 iconMinPoP: iconMinPoP, inCONUS: location.isInCONUS)
         // Daily is built from the RAW hourly (lock §2); correction applies after.
         var daily = ForecastBlender.blendDaily(openMeteo: om, nwsPeriods: nws?.periods ?? [], timeZone: tz,
                                                weights: learned, hourly: hourly, now: issuedNow)
@@ -553,12 +555,21 @@ public actor WeatherService {
         let rawHourly = hourly
         let rawDaily = daily
         var corrected = false
+        var liftOff: Set<LeadBucket> = []
         if let verifier {
-            // Calibration is after reconcile (inside the blend) and after the raw series is captured,
-            // so icons and measurement stay on the weights-only blend. Daily was already built.
-            if let ab = await verifier.popCalibrationIfLoaded(key) {
-                PopCalibration.apply(hourly: &hourly, a: ab.a, b: ab.b)
+            // Calibration is after the raw series is captured, so measurement stays on the weights-only blend.
+            // The icons then go by the chance the row shows, not the one it was blended from: the hours'
+            // by their calibrated chance, and the days', drawn again from those hours, by the chance
+            // `raiseDailyChances` will print. Temperatures are still uncorrected here, so that second
+            // daily blend differs from the first in its icons alone (lock §2 holds).
+            if let curve = await verifier.popCalibrationIfLoaded(key) {
+                PopCalibration.apply(hourly: &hourly, curve: curve, issued: issuedNow)
+                ForecastBlender.reconcileIcons(&hourly, openMeteo: om, now: issuedNow, iconMinPoP: iconMinPoP)
+                daily = ForecastBlender.blendDaily(openMeteo: om, nwsPeriods: nws?.periods ?? [], timeZone: tz,
+                                                   weights: learned, hourly: hourly, now: issuedNow,
+                                                   iconOnShownChance: true)
             }
+            liftOff = await verifier.rainLiftSuppressionIfLoaded(key)
             if await verifier.popCalibrationNeedsRefresh(key) {
                 let tzid = om.timezone
                 Task.detached(priority: .utility) {
@@ -587,9 +598,10 @@ public actor WeatherService {
                 }
             }
         }
-        // After calibration, before anything is recorded. A high chance with an empty amount
-        // becomes light rain; measurement still sees `rawHourly`.
-        RainAmountAgreement.apply(hourly: &hourly)
+        // After calibration and its icons, before anything is recorded. A high chance with an empty amount
+        // becomes light rain, except at the leads where this city's gauge has rarely agreed; measurement
+        // still sees `rawHourly`.
+        RainAmountAgreement.apply(hourly: &hourly, issued: issuedNow, suppress: liftOff)
         // NWS sky wording on top of the blend, after calibration and after rawHourly is captured.
         applyNWSSkyOverride(&hourly, current: &current, nws: nws, location: location, currentOnly: false)
         // The hours are final now, so the days can agree with them.

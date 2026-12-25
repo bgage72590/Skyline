@@ -37,8 +37,8 @@ enum PopWeightConfig {
     static let longDays = 7
     static let minWetHours = 12
     static let minWetDays = 4
-    /// best_match is its own voter only when its PoP differs from gfs_seamless on more than this
-    /// share of hours where both are finite. HRRR is never a voter.
+    /// best_match is its own voter only when its PoP differs from every other model's on more than this
+    /// share of the hours where both are finite. HRRR is never a voter.
     static let independentBestMatchShare = 0.03
 }
 
@@ -51,18 +51,52 @@ enum PopWeightLearner {
         return pow(0.5, ageDays / life)
     }
 
-    /// True when best_match PoP is not just a copy of GFS. Compared after clipping to [0, 100].
-    static func bestMatchIsIndependentVoter(_ records: [VerifiedRecord]) -> Bool {
+    /// The models best_match's chance can be a copy of, in the order they are tried.
+    static let twinCandidates: [VerificationSource] = [.gfs, .ecmwf, .icon]
+
+    /// Hours where best_match and one other model both have a chance, and how many of those differ.
+    struct TwinCount: Equatable, Sendable {
         var both = 0
         var differ = 0
-        for rec in records {
-            guard let bm = rec.r.values(.bestMatch)?.pop, bm.isFinite,
-                  let gfs = rec.r.values(.gfs)?.pop, gfs.isFinite else { continue }
-            both += 1
-            if clipPop(bm) != clipPop(gfs) { differ += 1 }
+    }
+
+    /// Adds one checked forecast to the counts. Compared after clipping to [0, 100].
+    static func count(_ rec: VerifiedRecord, into counts: inout [VerificationSource: TwinCount]) {
+        guard let bm = rec.r.values(.bestMatch)?.pop, bm.isFinite else { return }
+        for other in twinCandidates {
+            guard let pop = rec.r.values(other)?.pop, pop.isFinite else { continue }
+            counts[other, default: TwinCount()].both += 1
+            if clipPop(bm) != clipPop(pop) { counts[other, default: TwinCount()].differ += 1 }
         }
-        guard both > 0 else { return false }
-        return Double(differ) / Double(both) > PopWeightConfig.independentBestMatchShare
+    }
+
+    /// The models whose chance best_match repeats: they differ on no more than `independentBestMatchShare`
+    /// of the hours both have. GFS in the lower 48. In Alaska it is ECMWF, and a test against GFS alone
+    /// called that an independent voter: ECMWF's number then voted twice, each time with a learned weight.
+    static func repeatedVoters(_ counts: [VerificationSource: TwinCount]) -> [VerificationSource] {
+        twinCandidates.filter { other in
+            guard let count = counts[other], count.both > 0 else { return false }
+            return Double(count.differ) / Double(count.both) <= PopWeightConfig.independentBestMatchShare
+        }
+    }
+
+    /// The voter best_match stands for: the one it repeats, or GFS when no hour has a GFS chance to hold it
+    /// against (records from before gfs_seamless was stored, when best_match was the only NOAA chance).
+    /// Nil when it is a voter of its own.
+    static func bestMatchTwin(_ counts: [VerificationSource: TwinCount]) -> VerificationSource? {
+        if let repeated = repeatedVoters(counts).first { return repeated }
+        return (counts[.gfs]?.both ?? 0) == 0 ? .gfs : nil
+    }
+
+    static func bestMatchTwin(_ records: [VerifiedRecord]) -> VerificationSource? {
+        var counts: [VerificationSource: TwinCount] = [:]
+        for rec in records { count(rec, into: &counts) }
+        return bestMatchTwin(counts)
+    }
+
+    /// True when best_match's PoP is nobody else's: not GFS's, ECMWF's or ICON's.
+    static func bestMatchIsIndependentVoter(_ records: [VerifiedRecord]) -> Bool {
+        bestMatchTwin(records) == nil
     }
 
     /// Paired Brier over eligible voters only (#10).
@@ -73,16 +107,16 @@ enum PopWeightLearner {
     /// gates are applied to that common set. Fewer than two eligible voters, or a common set that
     /// fails, omits the bucket. The caller rate-limits an omission toward neutral; it does not snap.
     static func proposal(records: [VerifiedRecord], now: Date) -> [LeadBucket: [VerificationSource: Double]] {
-        let independent = bestMatchIsIndependentVoter(records)
+        let twin = bestMatchTwin(records)
         var candidates: [VerificationSource] = [.nws, .ecmwf, .icon, .gfs]
-        if independent { candidates.append(.bestMatch) }
+        if twin == nil { candidates.append(.bestMatch) }
         var out: [LeadBucket: [VerificationSource: Double]] = [:]
         for bucket in LeadBucket.allCases {
             let rows = records.filter { $0.r.bucket == bucket }
             let needSamples = bucket == .h0to6 ? PopWeightConfig.shortSamples : PopWeightConfig.longSamples
             let needDays = bucket == .h0to6 ? PopWeightConfig.shortDays : PopWeightConfig.longDays
             let eligible = candidates.filter {
-                accumulate(rows, source: $0, now: now, independent: independent,
+                accumulate(rows, source: $0, now: now, twin: twin,
                            halfLifeDays: PopWeightConfig.weightHalfLifeDays)
                     .passes(samples: needSamples, days: needDays)
             }
@@ -90,7 +124,7 @@ enum PopWeightLearner {
             let common = rows.filter { rec in
                 guard rec.o.wet != nil else { return false }
                 return eligible.allSatisfy { source in
-                    guard let raw = pop(for: source, record: rec, bestMatchIndependent: independent) else {
+                    guard let raw = pop(for: source, record: rec, twin: twin) else {
                         return false
                     }
                     return raw.isFinite
@@ -99,7 +133,7 @@ enum PopWeightLearner {
             var errs: [VerificationSource: (brier: Double, n: Double)] = [:]
             var commonOK = true
             for source in eligible {
-                let scored = accumulate(common, source: source, now: now, independent: independent,
+                let scored = accumulate(common, source: source, now: now, twin: twin,
                                        halfLifeDays: PopWeightConfig.weightHalfLifeDays)
                 guard scored.passes(samples: needSamples, days: needDays), scored.sumW > 0 else {
                     commonOK = false
@@ -129,11 +163,11 @@ enum PopWeightLearner {
     }
 
     private static func accumulate(_ rows: [VerifiedRecord], source: VerificationSource, now: Date,
-                                   independent: Bool,
+                                   twin: VerificationSource?,
                                    halfLifeDays: Double = PopWeightConfig.halfLifeDays) -> RowScore {
         var score = RowScore()
         for rec in rows {
-            guard let raw = pop(for: source, record: rec, bestMatchIndependent: independent),
+            guard let raw = pop(for: source, record: rec, twin: twin),
                   raw.isFinite, let wet = rec.o.wet else { continue }
             let w = ageWeight(valid: rec.r.valid, asOf: now, halfLifeDays: halfLifeDays)
             guard w.isFinite, w > 0 else { continue }
@@ -186,10 +220,11 @@ enum PopWeightLearner {
 
     private static func clipPop(_ pop: Double) -> Double { min(100, max(0, pop)) }
 
-    /// GFS with no finite gfs_seamless PoP uses best_match when best_match is not its own voter.
+    /// The model best_match repeats uses best_match's PoP in a row where it has none of its own: the number
+    /// is the same one. Only that model: in Alaska a missing GFS chance is not ECMWF's.
     private static func pop(for source: VerificationSource, record: VerifiedRecord,
-                            bestMatchIndependent: Bool) -> Double? {
-        if source == .gfs, record.r.values(.gfs)?.pop == nil, !bestMatchIndependent {
+                            twin: VerificationSource?) -> Double? {
+        if source == twin, record.r.values(source)?.pop == nil {
             return record.r.values(.bestMatch)?.pop
         }
         return record.r.values(source)?.pop

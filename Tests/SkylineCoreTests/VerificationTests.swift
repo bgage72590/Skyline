@@ -153,8 +153,8 @@ final class VerificationTests: XCTestCase {
                              3 * ForecastBlender.precipitationWeight(.model(.gfs), leadHours: 1))
         XCTAssertEqual(ForecastBlender.precipitationWeight(.model(.gfs), leadHours: 12),
                        ForecastBlender.weight(.model(.gfs), leadHours: 12))
-        XCTAssertEqual(ForecastBlender.nowcastShare(leadHours: 0), 0.6, accuracy: 1e-9)
-        XCTAssertEqual(ForecastBlender.nowcastShare(leadHours: 3), 0)
+        XCTAssertEqual(ForecastBlender.nowcastShare(leadHours: 0, inCONUS: true), ForecastBlender.nowcastPeakShare, accuracy: 1e-9)
+        XCTAssertEqual(ForecastBlender.nowcastShare(leadHours: 3, inCONUS: true), 0)
 
         let om = try OpenMeteoResponse.decode(try Fixture.data("om_nyc"))
         let now = om.hourlyTimes[2].addingTimeInterval(-1800)
@@ -163,7 +163,9 @@ final class VerificationTests: XCTestCase {
         let dry = ForecastBlender.blendHourly(openMeteo: om, nwsHourly: [], now: now)
         let rainy = ForecastBlender.blendHourly(openMeteo: om, nwsHourly: [], now: now, minutely: wet)
         let a = dry.first { $0.time == next }!, b = rainy.first { $0.time == next }!
-        XCTAssertGreaterThan(b.precipitation ?? 0, (a.precipitation ?? 0) + 2)
+        // The hour under way: the models keep 0.7 of the amount and the four quarters' 8 mm get the rest.
+        let models = try XCTUnwrap(a.precipitation)
+        XCTAssertEqual(try XCTUnwrap(b.precipitation), 0.7 * models + 0.3 * 8, accuracy: 1e-9)
         XCTAssertGreaterThan(b.precipitationProbability ?? 0, a.precipitationProbability ?? 0)
         let far = om.hourlyTimes[8]
         XCTAssertEqual(dry.first { $0.time == far }?.precipitation, rainy.first { $0.time == far }?.precipitation)

@@ -497,7 +497,10 @@ final class AccuracyTrustTests: XCTestCase {
         // The first report after launch takes its weights from the small saved files; the history is read behind it.
         // The alerts-only poll adds alerts(for:) and a ttl parameter on fetchAlerts.
         XCTAssertEqual(removed.count, 54, serviceDiff)
-        XCTAssertEqual(added.count, 553, serviceDiff)
+        // Rain blending and calibration: the saved place's lower-48 answer goes to the blend (nowcast gate),
+        // the calibrated curve is applied with its lead term, the icons are decided again on the calibrated
+        // chance (hours, and the days drawn again from them), and the amount lift skips suppressed leads.
+        XCTAssertEqual(added.count, 565, serviceDiff)
         XCTAssertTrue(added.contains { $0.contains("PopCalibration.apply") }, serviceDiff)
         XCTAssertFalse(serviceDiff.contains("BiasCorrection"), serviceDiff)
     }

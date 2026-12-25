@@ -437,11 +437,10 @@ final class RainLearningTests: XCTestCase {
         let dryDay = (0..<24).map { h in
             popRow(loc: nyc, valid: day.addingTimeInterval(Double(h) * 3600 + 1800), lead: 6, pop: 90, wet: false)
         }
-        let closed = PopCalibration.fitAsOf(records: train + wetDay, asOf: day)
-        let flipped = PopCalibration.fitAsOf(records: train + dryDay, asOf: day)
-        XCTAssertEqual(closed.a, flipped.a, accuracy: 1e-12)
-        XCTAssertEqual(closed.b, flipped.b, accuracy: 1e-12)
-        let next = PopCalibration.fitAsOf(records: train + wetDay, asOf: day.addingTimeInterval(86400))
+        let closed = PopCalibration.fitAsOf(records: train + wetDay, asOf: day).curve
+        let flipped = PopCalibration.fitAsOf(records: train + dryDay, asOf: day).curve
+        XCTAssertEqual(closed, flipped)
+        let next = PopCalibration.fitAsOf(records: train + wetDay, asOf: day.addingTimeInterval(86400)).curve
         XCTAssertNotEqual(next.a, closed.a, accuracy: 1e-6)
     }
 
@@ -509,22 +508,29 @@ final class RainLearningTests: XCTestCase {
         await v.testingSeedVerified(series(start: start, days: 21, pop: 80, wetHours: [0, 12], loc: nyc))
         await v.refreshPopCalibration(nyc, timeZoneIdentifier: tzNY)
         let first = try entry(dir)
-        XCTAssertLessThanOrEqual(abs(first.a), PopCalibration.maxStepA + 1e-9)
-        XCTAssertLessThanOrEqual(abs(first.b - 1), PopCalibration.maxStepB + 1e-9)
-        XCTAssertTrue(abs(first.a) > 1e-6 || abs(first.b - 1) > 1e-6)
+        // 80% forecast over two wet hours a day: the held-out days have earned the ramp's longest stride.
+        let assessed = PopCalibration.assess(records: series(start: start, days: 21, pop: 80, wetHours: [0, 12], loc: nyc),
+                                             timeZone: tz, now: start.addingTimeInterval(20 * 86400))
+        let gain = assessed.gain
+        let stride = PopCalibration.rampScale(gain: gain, gradedDays: assessed.gradedDays)
+        XCTAssertEqual(stride, PopCalibration.fastRampScale, accuracy: 1e-12)
+        XCTAssertLessThanOrEqual(abs(first.a), PopCalibration.maxStepA * stride + 1e-9)
+        XCTAssertLessThanOrEqual(abs(first.b - 1), PopCalibration.maxStepB * stride + 1e-9)
+        XCTAssertLessThanOrEqual(abs(first.curve.lead), PopCalibration.maxStepLead * stride + 1e-9)
+        XCTAssertTrue(abs(first.a) > PopCalibration.maxStepA || abs(first.b - 1) > PopCalibration.maxStepB,
+                      "longer than a plain step")
         await v.refreshPopCalibration(nyc, timeZoneIdentifier: tzNY)
         let frozen = try entry(dir)
-        XCTAssertEqual(frozen.a, first.a, accuracy: 1e-12)
-        XCTAssertEqual(frozen.b, first.b, accuracy: 1e-12)
+        XCTAssertEqual(frozen.curve, first.curve)
 
         clock.now = clock.now.addingTimeInterval(86400)
         await v.refreshPopCalibration(nyc, timeZoneIdentifier: tzNY)
         let second = try entry(dir)
-        XCTAssertLessThanOrEqual(abs(second.a - first.a), PopCalibration.maxStepA + 1e-9)
-        XCTAssertLessThanOrEqual(abs(second.b - first.b), PopCalibration.maxStepB + 1e-9)
+        XCTAssertLessThanOrEqual(abs(second.a - first.a), PopCalibration.maxStepA * PopCalibration.fastRampScale + 1e-9)
+        XCTAssertLessThanOrEqual(abs(second.b - first.b), PopCalibration.maxStepB * PopCalibration.fastRampScale + 1e-9)
+        XCTAssertLessThanOrEqual(abs(second.curve.lead - first.curve.lead),
+                                 PopCalibration.maxStepLead * PopCalibration.fastRampScale + 1e-9)
 
-        let gain = PopCalibration.assess(records: series(start: start, days: 21, pop: 80, wetHours: [0, 12], loc: nyc),
-                                         timeZone: tz, now: start.addingTimeInterval(20 * 86400)).gain
         XCTAssertEqual(first.heldOutRawBrier.map { _ in gain } != nil, true)
         XCTAssertEqual(try XCTUnwrap(first.heldOutRawBrier) - XCTUnwrap(first.heldOutCalBrier), gain, accuracy: 1e-6)
 
@@ -556,35 +562,35 @@ final class RainLearningTests: XCTestCase {
 
     // MARK: 16 + A1 — hourly apply
 
-    func testApplyTouchesOnlyProbabilityAndFloorsPrecipIcons() {
-        let time = Date(timeIntervalSince1970: 1_700_000_000)
+    func testApplyTouchesOnlyProbability() {
+        let issued = Date(timeIntervalSince1970: 1_700_000_000)
+        let time = issued.addingTimeInterval(PopCalibration.leadPivotHours * 3600)
         func hour(_ pop: Double?, _ code: Int) -> HourlyForecast {
             HourlyForecast(time: time, temperature: 15, precipitationProbability: pop, precipitation: 1.25,
                            weatherCode: code, isDay: true, windSpeed: 12, humidity: 40)
         }
+        let curve = PopCurve(a: -2, b: 1)
         let pulled = PopCalibration.apply(22, a: -2, b: 1)
         XCTAssertLessThan(pulled, Double(HourlyDisplay.popCutoff))
-        var wet = [hour(22, 61)]
-        let wetBefore = wet[0]
-        PopCalibration.apply(hourly: &wet, a: -2, b: 1)
-        XCTAssertEqual(wet[0].precipitationProbability ?? -1, Double(HourlyDisplay.popCutoff), accuracy: 1e-9)
-        XCTAssertEqual(wet[0].weatherCode, wetBefore.weatherCode)
-        XCTAssertEqual(wet[0].precipitation ?? -1, wetBefore.precipitation ?? -1, accuracy: 1e-12)
-        XCTAssertEqual(wet[0].temperature, wetBefore.temperature, accuracy: 1e-12)
-        XCTAssertEqual(wet[0].windSpeed ?? -1, wetBefore.windSpeed ?? -1, accuracy: 1e-12)
-        var dry = [hour(22, 3)]
-        PopCalibration.apply(hourly: &dry, a: -2, b: 1)
-        XCTAssertEqual(dry[0].precipitationProbability ?? -1, pulled, accuracy: 1e-9)
+        // A rain icon no longer holds the chance at the printed cutoff: the icon is decided again on the
+        // calibrated chance (`ForecastBlender.reconcileIcons`), so the number is the curve's, whatever the icon.
+        for code in [61, 3] {
+            var hours = [hour(22, code)]
+            let before = hours[0]
+            PopCalibration.apply(hourly: &hours, curve: curve, issued: issued)
+            XCTAssertEqual(hours[0].precipitationProbability ?? -1, pulled, accuracy: 1e-9)
+            var expected = before
+            expected.precipitationProbability = hours[0].precipitationProbability
+            XCTAssertEqual(hours[0], expected, "only the chance moves")
+        }
         var missing = [hour(nil, 61)]
-        PopCalibration.apply(hourly: &missing, a: -2, b: 1)
+        PopCalibration.apply(hourly: &missing, curve: curve, issued: issued)
         XCTAssertNil(missing[0].precipitationProbability)
-        let nowcast = PopCalibration.apply(40, a: -0.2, b: 1.1)
-        XCTAssertEqual(PopCalibration.apply(40, a: -0.2, b: 1.1), nowcast, accuracy: 1e-12)
     }
 
-    // MARK: 17 — measurement stays on the raw blend; daily icons match
+    // MARK: 17 — measurement stays on the raw blend; the icons go by the calibrated chance
 
-    func testMeasurementAndDailyIgnoreCalibration() async throws {
+    func testMeasurementIgnoresCalibrationAndIconsFollowIt() async throws {
         // Fixture hours sit on the UTC hour. The sampler keeps a lead only when it is within
         // half an hour of an integer lead, so the issue time has to be on that hour too.
         // 1_791_725_400 is the fixture's "current", half an hour later, and would record nothing.
@@ -596,8 +602,10 @@ final class RainLearningTests: XCTestCase {
         let place = WeatherLocation(name: "New York", region: "NY", country: "United States",
                                     coordinate: Coordinate(latitude: 40.71, longitude: -74.01))
         let key = VerificationKey.key(for: place)
-        await onV.testingInstallPopCalibration(key: key, a: 1.2, b: 0.5, phase: .on)
-        await offV.testingInstallPopCalibration(key: key, a: 1.2, b: 0.5, phase: .on)
+        // An under-confident city's curve: every low chance comes out higher.
+        let curve = PopCurve(a: 1.2, b: 0.5)
+        await onV.testingInstallPopCalibration(key: key, a: curve.a, b: curve.b, phase: .on)
+        await offV.testingInstallPopCalibration(key: key, a: curve.a, b: curve.b, phase: .on)
         let onService = WeatherService(client: MockHTTPClient(), cache: ResponseCache(directory: nil, now: { clock.now }),
                                        verifier: onV, now: { clock.now })
         let on = try await onService.report(for: place)
@@ -605,15 +613,49 @@ final class RainLearningTests: XCTestCase {
         let offService = WeatherService(client: MockHTTPClient(), cache: ResponseCache(directory: nil, now: { clock.now }),
                                         verifier: offV, now: { clock.now })
         let off = try await offService.report(for: place)
-        // A day's chance is never below its wettest hour's, calibrated or not. The rest of the day ignores calibration.
-        func withoutChances(_ daily: [DailyForecast]) -> [DailyForecast] {
-            daily.map { var day = $0; day.precipitationProbability = nil; return day }
-        }
-        XCTAssertEqual(withoutChances(on.daily), withoutChances(off.daily))
-        XCTAssertTrue(zip(on.daily, off.daily).contains { ($0.precipitationProbability ?? 0) > ($1.precipitationProbability ?? 0) })
-        XCTAssertEqual(on.hourly.map(\.weatherCode), off.hourly.map(\.weatherCode))
+
+        // The hours: the chance is the curve's, the icon agrees with it, the temperature is untouched.
+        XCTAssertEqual(on.hourly.map(\.time), off.hourly.map(\.time))
         XCTAssertEqual(on.hourly.map(\.temperature), off.hourly.map(\.temperature))
-        XCTAssertTrue(zip(on.hourly, off.hourly).contains { $0.precipitationProbability != $1.precipitationProbability })
+        var raised = 0
+        for (calibrated, raw) in zip(on.hourly, off.hourly) {
+            let lead = raw.time.timeIntervalSince(clock.now) / 3600
+            guard let before = raw.precipitationProbability, let chance = calibrated.precipitationProbability else {
+                XCTAssertEqual(calibrated.precipitationProbability, raw.precipitationProbability)
+                continue
+            }
+            XCTAssertEqual(chance, PopCalibration.apply(before, curve: curve, leadHours: lead), accuracy: 1e-9)
+            let icon = WeatherCondition(wmoCode: calibrated.weatherCode)
+            if icon.isPrecipitation {
+                XCTAssertGreaterThanOrEqual(chance.rounded(), Double(HourlyDisplay.popCutoff), "\(raw.time)")
+            } else if icon.category != .fog, lead > ForecastBlender.nearTermPrecipIconMaxLeadHours {
+                XCTAssertLessThan(chance, ForecastBlender.hourlyPrecipitationIconMinPoP, "\(raw.time)")
+            }
+            if icon.isPrecipitation, !WeatherCondition(wmoCode: raw.weatherCode).isPrecipitation {
+                XCTAssertLessThan(before, ForecastBlender.hourlyPrecipitationIconMinPoP)
+                raised += 1
+            }
+        }
+        XCTAssertGreaterThan(raised, 0, "some hour under the cutoff before calibration is over it after, and shows rain")
+
+        // The days: the chance is never below the wettest hour's, calibrated or not, and the icon goes by the
+        // chance the row shows. The rest of the day ignores calibration.
+        func bare(_ daily: [DailyForecast]) -> [DailyForecast] {
+            daily.map { var day = $0; day.precipitationProbability = nil; day.weatherCode = 0; return day }
+        }
+        XCTAssertEqual(bare(on.daily), bare(off.daily))
+        XCTAssertTrue(zip(on.daily, off.daily).contains { ($0.precipitationProbability ?? 0) > ($1.precipitationProbability ?? 0) })
+        for day in on.daily {
+            let chance = day.precipitationProbability ?? 0
+            let icon = WeatherCondition(wmoCode: day.weatherCode)
+            if icon.isPrecipitation {
+                XCTAssertGreaterThanOrEqual(chance, ForecastBlender.dailyPrecipitationIconMinPoP, "\(day.date)")
+            } else if icon.category != .fog {
+                XCTAssertLessThan(chance, ForecastBlender.hourlyPrecipitationIconMinPoP, "\(day.date)")
+            }
+        }
+
+        // Measurement: the stored chance is the blend's, before calibration.
         var pending: [ForecastRecord] = []
         for _ in 0..<40 {
             pending = await onV.testingPendingRecords()
