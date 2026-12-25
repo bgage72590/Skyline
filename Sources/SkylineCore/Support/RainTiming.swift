@@ -7,8 +7,12 @@ import Foundation
 ///
 /// Rules:
 /// * The 15-minute nowcast wins when it has a line ("Rain stopping in about 20 min").
-/// * When the nowcast covers the next 2 hours and has no line (dry, or a single blip), hours that start
-///   inside those 2 hours are not used: the nowcast is the better source there.
+/// * When the nowcast has no line (dry, or a single blip), the hours it covers to their end are not used:
+///   the nowcast is the better source there. How far it covers is what it has, and nothing is assumed past
+///   its last quarter: the 8 quarters Skyline asks for (`Endpoints.nowcastQuarters`) end 90 to 105 minutes
+///   out, which is always the hour under way and, from a quarter past, the hour after it. An hour that runs
+///   past the last quarter keeps its hourly chance, because the nowcast has seen only part of it. (The rule
+///   used to wait for 2 hours of quarters, which a request for 8 never returns, so it never ran.)
 /// * An hour is wet when its chance is at least `wetPoP` or its icon is precipitation; rain "ends" only
 ///   when `dryHoursToEnd` dry hours follow in a row (a one-hour lull before 50 % isn't the end).
 /// * MET Norway gives no chances, so there an hour with a precipitation icon or a measurable amount is a
@@ -54,6 +58,11 @@ public enum RainTiming {
             default: true
             }
         }
+        /// The hours ahead say nothing about rain, so there is no sentence to give beyond "unavailable".
+        var isUnavailable: Bool {
+            if case .unavailable = kind { return true }
+            return false
+        }
     }
 
     /// The hour's chance as the hourly row prints it, a whole percent. The rules below compare this number and
@@ -86,31 +95,70 @@ public enum RainTiming {
         return high <= 0 ? "snow" : "rain or snow"
     }
 
-    /// True when the nowcast has at least 2 hours of quarters ahead of `now`.
-    static func nowcastCoversTwoHours(_ minutely: [MinutelyPrecipitation], now: Date) -> Bool {
-        Nowcast.quarters(minutely, now: now).last.map { $0.time >= now.addingTimeInterval(2 * 3600) } ?? false
+    private static let quarter: TimeInterval = 15 * 60
+
+    /// The end of the stretch the 15-minute forecast covers from `now` without a gap: the last quarter of the
+    /// unbroken run that starts with the quarter under way. Nil when that quarter is missing. Each value covers
+    /// the 15 minutes ending at its time, so a list that skips one has said nothing about that quarter hour.
+    static func nowcastCoveredUntil(_ minutely: [MinutelyPrecipitation], now: Date) -> Date? {
+        let quarters = Nowcast.quarters(minutely, now: now)
+        guard var last = quarters.first?.time, last <= now.addingTimeInterval(quarter) else { return nil }
+        for next in quarters.dropFirst() {
+            guard next.time.timeIntervalSince(last) <= quarter else { break }
+            last = next.time
+        }
+        return last
+    }
+
+    /// The stretch a sentence may speak for on the nowcast alone, in words that follow "the next": no more than
+    /// it has. "90 minutes" for the 8 quarters Skyline asks for, which end 90 to 105 minutes out; "2 hours" only
+    /// for a nowcast that reaches them.
+    static func nowcastWindow(_ minutely: [MinutelyPrecipitation], now: Date) -> String {
+        let reach = nowcastCoveredUntil(minutely, now: now)?.timeIntervalSince(now) ?? 0
+        if reach >= 120 * 60 { return "2 hours" }
+        if reach >= 90 * 60 { return "90 minutes" }
+        if reach >= 60 * 60 { return "hour" }
+        if reach >= 30 * 60 { return "30 minutes" }
+        return "few minutes"
+    }
+
+    /// The 15-minute forecast's own line ("Rain stopping in about 20 min"). Nil when it has none.
+    ///
+    /// It is `Nowcast.summary`'s but for one thing. Rain that doesn't stop within the quarters there are is
+    /// "continuing for the next 2 hours" there, however far they reach, and the 8 Skyline asks for reach 90 to 105
+    /// minutes. Here it continues for the stretch they do cover: "Rain continuing for the next 90 minutes".
+    static func nowcastLine(_ minutely: [MinutelyPrecipitation], now: Date, temperature: Double, kind: String? = nil) -> String? {
+        guard let line = Nowcast.summary(minutely, now: now, temperature: temperature, kind: kind) else { return nil }
+        let claimed = "2 hours"
+        guard line.hasSuffix("continuing for the next \(claimed)") else { return line }
+        return String(line.dropLast(claimed.count)) + nowcastWindow(minutely, now: now)
     }
 
     /// nil when there's no nowcast line and no hourly data at all.
     public static func next(_ report: WeatherReport, now: Date) -> Result? {
         let condition = report.current.condition.description
         if let s = report.nowcastSummary(at: now) { return Result(kind: .nowcast(s), condition: condition) }
-        let horizon = nowcastCoversTwoHours(report.minutely, now: now) ? now.addingTimeInterval(2 * 3600) : now
         let ahead = report.hourly.filter { $0.time > now && $0.time <= now.addingTimeInterval(horizonHours * 3600) }
             .sorted { $0.time < $1.time }
         guard !ahead.isEmpty else { return nil }
+        // The nowcast has no line, so it is dry (or a single blip) for as far as it reaches. An hour it covers to
+        // its end is its call. One that runs past its last quarter is the hourly forecast's: the nowcast has seen
+        // only part of it.
+        let covered = nowcastCoveredUntil(report.minutely, now: now)
+        func isSettled(_ hour: HourlyForecast) -> Bool { covered.map { end(of: hour, in: report) <= $0 } ?? false }
         if report.current.condition.isPrecipitation {
-            // The nowcast covers the next 2 hours, has no line, and the quarter under way is dry: it's easing.
-            if horizon > now { return Result(kind: .endingSoon, condition: condition) }
-            for i in ahead.indices where !isWet(ahead[i]) {
+            // The header still says rain and the quarter under way is dry: it's easing. An hour the nowcast has
+            // settled counts as dry, so two of them in a row are "ending soon" whatever their hourly chance.
+            func staysWet(_ hour: HourlyForecast) -> Bool { !isSettled(hour) && isWet(hour) }
+            for i in ahead.indices where !staysWet(ahead[i]) {
                 let run = ahead[i..<min(ahead.count, i + dryHoursToEnd)]
-                guard run.allSatisfy({ !isWet($0) }) else { continue }
+                guard run.allSatisfy({ !staysWet($0) }) else { continue }
                 if i == 0 { return Result(kind: .endingSoon, condition: condition) }
                 return Result(kind: .ending(at: ahead[i - 1].time), condition: condition)
             }
             return Result(kind: .continuing, condition: condition)
         }
-        let usable = horizon > now ? ahead.filter { $0.time.addingTimeInterval(-3600) >= horizon.addingTimeInterval(-1) } : ahead
+        let usable = ahead.filter { !isSettled($0) }
         guard let wet = usable.first(where: isLikely) else { return Result(kind: unlikely(usable), condition: condition) }
         let pop = wet.precipitationProbability.map { Int($0.rounded()) }
         let kind = capitalized(word(wet))
@@ -118,6 +166,11 @@ public enum RainTiming {
         let isNow = wet.time == report.hourUnderWay(at: now)?.time
         return Result(kind: isNow ? .likelyNow(pop: pop, kind: kind) : .starting(at: wet.time, pop: pop, kind: kind),
                       condition: condition)
+    }
+
+    /// When the hour is over. The blend names an hour by its end; the backup sources name it by its start.
+    private static func end(of hour: HourlyForecast, in report: WeatherReport) -> Date {
+        report.namesHoursByStart ? hour.time.addingTimeInterval(3600) : hour.time
     }
 
     /// No hour is likely to be wet: a small chance, none, or no telling.

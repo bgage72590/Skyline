@@ -75,8 +75,11 @@ final class Batch6IntentTextTests: XCTestCase {
     func testRainSentenceMatchesTheApp() {
         let r = t.report(minutely: t.wet)
         XCTAssertEqual(IntentText.rain(r, name: "NYC", now: t.now), "NYC: Rain starting in about 30 min.")
-        XCTAssertEqual(IntentText.rain(t.report(minutely: [0, 0, 0, 0, 0, 0, 0, 0]), name: "NYC", now: t.now),
-                       "NYC: no rain expected in the next 2 hours.")
+        // A dry 15-minute forecast has no line, so the answer is the rain card's own, which looks at the hourly
+        // chances too. It used to be "no rain expected in the next 2 hours" whatever they said (rain-model review 5.2).
+        let dry = t.report(minutely: [0, 0, 0, 0, 0, 0, 0, 0])
+        XCTAssertEqual(IntentText.rain(dry, name: "NYC", now: t.now), "NYC: No rain expected in the next 12 hours.")
+        XCTAssertEqual(MenuSummary.rainTiming(dry, now: t.now, hourLabel: { _ in "" }), "No rain expected in the next 12 hours")
         XCTAssertEqual(IntentText.rain(t.report(), name: "Paris", now: t.now), "Paris: 10% chance of rain in the next 2 hours.",
                        "no 15-min data: hourly chance")
     }

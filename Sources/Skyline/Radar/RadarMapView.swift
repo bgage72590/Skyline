@@ -100,6 +100,7 @@ struct RadarMapView: NSViewRepresentable {
         }
         container.applyMapStyle(mapStyle)
         let radar = container.radar
+        radar.setPin(center)
         radar.setMapStyle(mapStyle)
         radar.connect(playback: playback, follows: followsPlayback, reportsProgress: reportsProgress)
         radar.setSmoothing(smoothing)
@@ -1051,6 +1052,9 @@ final class RadarLayerView: NSView {
     private var retryObserver: NSObjectProtocol?
 
     private weak var playback: RadarPlayback?
+    /// The forecast pin. Only for the shadow record of what a scan shows over it (`ShadowRainLogger`): nothing
+    /// that is drawn depends on it.
+    private var pin: Coordinate?
     private var follows = true
     private var reportsProgress = false
     private var progressScheduled = false
@@ -1363,9 +1367,20 @@ final class RadarLayerView: NSView {
         return kept
     }
 
+    func setPin(_ pin: Coordinate) { self.pin = pin }
+
+    /// Measurement only: hands an observed frame's scan to the shadow log, which writes down what it shows over the
+    /// pin at most once in 5 minutes. The scan is already decoded, so this asks the network for nothing, and the log
+    /// turns away the loop's older frames before doing any work.
+    private func notePinEcho(_ g: Generation, _ i: Int) {
+        guard let pin, g.frames.indices.contains(i), !g.frames[i].isForecast, let scan = g.scans[i] else { return }
+        ShadowRainLogger.shared.radarScanShown(scan, pin: pin)
+    }
+
     /// A scan takes the place of its frame's tiles, and goes up if that frame is the one wanted: on screen as tiles, or
     /// still waiting for them while the frame before it shows.
     private func gridArrived(_ g: Generation, _ i: Int) {
+        notePinEcho(g, i)
         let removed = g.tiles[i].count
         g.tiles[i] = [:]
         g.requested[i] = []

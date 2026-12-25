@@ -108,13 +108,16 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
 
     public func isStale(at now: Date) -> Bool { now.timeIntervalSince(dataTime) > Self.staleAfter }
 
-    /// The same next-2-hours line the app shows ("Rain starting in about 20 min"), at `now`, or a calm
-    /// default when no rain is due.
+    /// The same 15-minute line the app shows ("Rain starting in about 20 min"), at `now`, or a calm default when
+    /// no rain is due. The default speaks for as far as the 15-minute forecast still reaches at `now` and no further
+    /// (`RainTiming.nowcastWindow`): it said "2 hours" of 8 quarters that end 90 to 105 minutes out, and went on
+    /// saying it as the snapshot aged.
     public func rainLine(at now: Date) -> String {
         let code = Nowcast.wetCode(current: weatherCode, hours: hours.map { ($0.time, $0.weatherCode) },
                                    temperature: temperature, now: now)
-        if let s = Nowcast.summary(minutely, now: now, temperature: temperature, kind: Nowcast.kind(code)) { return s }
-        return minutely.contains(where: { $0.time > now }) ? "No \(RainTiming.word(temperatures: [temperature])) in the next 2 hours" : ""
+        if let s = RainTiming.nowcastLine(minutely, now: now, temperature: temperature, kind: Nowcast.kind(code)) { return s }
+        guard minutely.contains(where: { $0.time > now }) else { return "" }
+        return "No \(RainTiming.word(temperatures: [temperature])) in the next \(RainTiming.nowcastWindow(minutely, now: now))"
     }
 
     /// The warning, while it's still in effect.

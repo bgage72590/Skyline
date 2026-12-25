@@ -478,17 +478,17 @@ struct ForecastReplies {
         }
         if isSure {
             guard let first = hits.first else { return nil }
-            let lead = first.chance >= 90 ? "Very sure" : first.chance >= 70 ? "Fairly sure" : first.isLikely ? "More likely than not" : "Not very sure"
+            let lead = first.chance >= 90 ? "Very sure" : first.chance >= 70 ? "Fairly sure" : first.isMoreLikelyThanNot ? "More likely than not" : "Not very sure"
             return say(nil, lead, v.says(shown(first, q.period), chance: first.chance))
         }
         if hits.isEmpty, let other {
             return say(nil, "\(topChance(p))% \(p.phrase), but as \(other.noun), \(v.when(shown(other, p)))", v.amount(shown(other, p)).map { "Expect \($0)" })
         }
         if it.isNow, let spell = underway, p.start <= v.now { return say(nil, "\(v.fallingNow(spell)) now", whenItEnds) }
-        // The 15-minute forecast settles the next two hours, whatever the hourly chance says.
-        if v.soon == .dry, p.end <= v.now.addingTimeInterval(2.1 * 3600) {
+        // The 15-minute forecast settles the stretch it covers, whatever the hourly chance says.
+        if case .dry(let until)? = v.soon, p.end <= until {
             let hourly = v.chance(p.start, p.end) ?? topChance(p), isDoubtful = hourly >= ForecastVoice.possible
-            return say(nil, isDoubtful ? "Low for now" : "\(hourly)% \(p.phrase)", "The 15-minute forecast looks dry for the next 2 hours\(isDoubtful ? ", even though the hourly forecast gives \(v.percent(hourly)) chance" : "")")
+            return say(nil, isDoubtful ? "Low for now" : "\(hourly)% \(p.phrase)", "The 15-minute forecast looks dry for the next \(v.nowcastWindow)\(isDoubtful ? ", even though the hourly forecast gives \(v.percent(hourly)) chance" : "")")
         }
         if case .starts(let start)? = v.soon, start < p.end, let coming = hits.first ?? ahead.first { return say(nil, "Very likely", v.says(whole(coming))) }
         return say(nil, "\(topChance(p))% \(p.phrase)", hits.first.map { v.says(shown($0, q.period), chance: $0.chance) } ?? nextOne(it, ahead.first))
@@ -528,7 +528,7 @@ struct ForecastReplies {
     /// "It should stop in about 20 minutes", "It should end around 2 PM tomorrow".
     var whenItEnds: String {
         if case .stops(let end)? = v.soon { return "It should stop \(v.minutes(to: end))" }
-        guard let spell = underway, !v.isEnding(spell) else { return v.soon == .lasts ? "It should last at least 2 more hours" : "It should end soon" }
+        guard let spell = underway, !v.isEnding(spell) else { return v.soon == .lasts ? "It should last at least another \(v.nowcastWindow)" : "It should end soon" }
         return "It should end around \(v.at(spell.end))"
     }
 
@@ -679,8 +679,9 @@ struct ForecastReplies {
         let looksDry = q.period == nil && next == nil ? "It looks dry \(horizon)" : looks("dry", p)
         let quiet = it.noun == "rain" && !q.asksWhen ? looksDry : "There's no \(it.noun) in the forecast \(q.period?.phrase ?? horizon)"
         if q.isChoice { return say(nil, quiet, coming) }
-        // The day card can be sure of rain that no single hour is.
-        if relevant, chance >= ForecastVoice.likely { return say(wantsDry ? .unlikely : .yes, "There's \(v.percent(chance)) chance of rain \(p.phrase)") }
+        // The day card can be sure of rain that no single hour is. "Yes" and "probably not" beside a bare chance are
+        // claims about the odds, so they keep the cut above an even chance.
+        if relevant, chance >= ForecastVoice.moreLikelyThanNot { return say(wantsDry ? .unlikely : .yes, "There's \(v.percent(chance)) chance of rain \(p.phrase)") }
         return say(wantsDry ? .yes : relevant ? .unlikely : .no, relevant ? "There's only \(v.percent(chance)) chance of rain \(p.phrase)" : quiet,
                    p.start < v.start(ofDay: 2) || q.asksWhen ? coming : nil)
     }

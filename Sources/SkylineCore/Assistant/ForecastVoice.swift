@@ -29,6 +29,8 @@ struct WetSpell: Equatable, Sendable {
     var isFrozen: Bool { kind == .snow || kind == .mix || kind == .ice }
     /// A person would call it off, or at least pack for it.
     var isLikely: Bool { chance >= ForecastVoice.likely }
+    /// Better than even by a clear margin. "Likely" starts lower, so it can't stand in for this.
+    var isMoreLikelyThanNot: Bool { chance >= ForecastVoice.moreLikelyThanNot }
 
     var noun: String {
         switch kind {
@@ -48,8 +50,12 @@ struct WetSpell: Equatable, Sendable {
 /// Times, amounts, and weather in the words a person would use. The answers Skyline writes itself and the
 /// forecast text the on-device model reads both come from here, so they can't disagree.
 struct ForecastVoice: Sendable {
-    /// The National Weather Service calls 55% and up "likely", and below that a "chance".
-    static let likely = 55
+    /// "Likely" means here what it means in the headline and on the rain card: `RainTiming.likelyPoP`, 40% and up.
+    /// It was 55, the National Weather Service's own cut, and one forecast read "Rain likely around 3 PM (45%)" in the
+    /// headline and "There's a 45% chance of rain" in an answer.
+    static let likely = Int(RainTiming.likelyPoP)
+    /// "More likely than not" is a claim about the odds, not the headline's word, and keeps the cut it had.
+    static let moreLikelyThanNot = 55
     static let possible = 30
     /// Two dry hours in a row end a spell, the same as `RainTiming`.
     static let dryHoursToEnd = 2
@@ -230,18 +236,25 @@ struct ForecastVoice: Sendable {
     // MARK: Now and the next two hours
 
     enum Soon: Equatable, Sendable {
-        case stops(Date), lasts, starts(Date), dry
+        case stops(Date), lasts, starts(Date)
+        /// Nothing to announce for as far as the 15-minute forecast reaches, which is `until`.
+        case dry(until: Date)
     }
 
-    /// The rest of the app trusts the 15-minute forecast over the hourly one for the next two hours. An answer that didn't
-    /// could say "no" under a headline that says rain starts in half an hour.
+    /// The rest of the app trusts the 15-minute forecast over the hourly one for as far as it reaches. An answer that
+    /// didn't could say "no" under a headline that says rain starts in half an hour.
     private static func soon(_ report: WeatherReport, _ now: Date) -> Soon? {
         // A 15-minute forecast that starts later says nothing about now.
         guard let first = Nowcast.quarters(report.minutely, now: now).first, first.time <= now.addingTimeInterval(16 * 60) else { return nil }
         if Nowcast.isWet(first) { return Nowcast.rainEnd(report.minutely, now: now).map(Soon.stops) ?? .lasts }
         if let start = Nowcast.rainStart(report.minutely, now: now) { return .starts(start) }
-        return RainTiming.nowcastCoversTwoHours(report.minutely, now: now) ? .dry : nil
+        // Dry as far as it goes, the same stretch `RainTiming` leaves to it. It waited for 2 hours of quarters, which
+        // the 8 Skyline asks for never are, so this never ran.
+        return RainTiming.nowcastCoveredUntil(report.minutely, now: now).map { .dry(until: $0) }
     }
+
+    /// "90 minutes": how far the 15-minute forecast reaches, for a sentence that leans on it.
+    var nowcastWindow: String { RainTiming.nowcastWindow(snapshot.report.minutely, now: now) }
 
     private static func settled(_ report: WeatherReport, _ soon: Soon?, _ now: Date) -> [HourlyForecast] {
         let current = report.current, isWetNow = current.condition.isPrecipitation
@@ -264,6 +277,9 @@ struct ForecastVoice: Sendable {
             // It's falling, so the chance for the hour under way is settled.
             if isWetNow, hour.time > now, began <= now, RainTiming.isWet(hour) { hour.precipitationProbability = 100 }
             guard let soon, hour.time > now, began < now.addingTimeInterval(2 * 3600) else { return hour }
+            // A dry 15-minute forecast settles the hours it covers to their end. One that runs past its last quarter
+            // keeps its hourly chance.
+            if case .dry(let until) = soon, hour.time > until { return hour }
             let falls = quarters.filter { $0.time > began && $0.time <= hour.time }
             let isWet = switch soon {
             case .dry: false
