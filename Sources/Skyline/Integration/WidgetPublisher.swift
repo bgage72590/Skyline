@@ -18,7 +18,7 @@ final class WidgetPublisher {
     /// Whether this copy of Skyline carries the city picker. The extension only offers the per-city widget when
     /// its App Intents metadata was built into it (see `WidgetCityIntent`), so without that there is nobody to
     /// read a snapshot per city and none are written.
-    static let offersCityWidget: Bool = {
+    nonisolated static let offersCityWidget: Bool = {
         guard let plugins = Bundle.main.builtInPlugInsURL else { return false }
         let metadata = plugins.appendingPathComponent("SkylineWidget.appex/Contents/Resources/Metadata.appintents")
         return FileManager.default.fileExists(atPath: metadata.path)

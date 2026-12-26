@@ -119,12 +119,10 @@ final class MenuBarController: NSObject {
         let text = withObservationTracking {
             Self.spokenText(IntentStore.shared)
         } onChange: { [weak self] in
-            // After the change has landed (onChange runs just before it), and on the main thread.
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self, self.spokenGeneration == generation else { return }
-                    self.trackSpokenLabel()
-                }
+            // After the change has landed (onChange runs just before it), and on the main actor.
+            Task { @MainActor [weak self] in
+                guard let self, self.spokenGeneration == generation else { return }
+                self.trackSpokenLabel()
             }
         }
         guard text != spokenLabel else { return }
