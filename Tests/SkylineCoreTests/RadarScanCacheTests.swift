@@ -98,11 +98,11 @@ final class RadarScanCacheTests {
     }
 
     /// The big map opens or closes, or the loop gets longer: the next map finds all of it here.
-    @Test func theLoopInUseStaysWhateverItsSize() async {
+    @Test func theLoopInUseStaysPastTheLimitForOtherScans() async {
         let cache = RadarScanCache(byteLimit: 2 * scanBytes)
         let loop = (0..<13).map { SlowFile("OKX/\($0)", minute: $0 * 5, finished: true) }
         _ = await cache.scan(SlowFile("LOT/60", minute: 60, finished: true).file)
-        cache.holdLoop(Set(loop.map(\.name)))
+        cache.holdLoop(loop.map(\.name))
         for file in loop.reversed() { _ = await cache.scan(file.file) }
         #expect(loop.allSatisfy { cache.scanInMemory($0.name) != nil })
         #expect(cache.scanInMemory("LOT/60") != nil)

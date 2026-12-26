@@ -350,7 +350,7 @@ for f in $(grep -l 'AppIntent\|AppShortcutsProvider\|AppEntity' $SOURCES); do
       -emit-const-values-path "$AI_DIR/$name.swiftconstvalues" -o "$AI_DIR/$name.o" 2>"$AI_DIR/$name.log"; then
     echo "$AI_DIR/$name.swiftconstvalues" >> "$CV_LIST"
   else
-    ai_ok=0; echo "    WARNING: const-value extraction failed for $name (see $AI_DIR/$name.log)" >&2
+    ai_ok=0; echo "    ERROR: App Intents const-value extraction failed for $name (see $AI_DIR/$name.log)" >&2
   fi
 done
 if [[ $ai_ok -eq 1 ]] && xcrun appintentsmetadataprocessor --output "$APP/Contents/Resources" \
@@ -362,7 +362,10 @@ if [[ $ai_ok -eq 1 ]] && xcrun appintentsmetadataprocessor --output "$APP/Conten
    [[ -d "$APP/Contents/Resources/Metadata.appintents" ]]; then
   echo "    $(ls "$APP/Contents/Resources/Metadata.appintents" | tr '\n' ' ')"
 else
-  echo "    WARNING: no App Intents metadata; Shortcuts won't list Skyline (see $AI_DIR/processor.log)" >&2
+  # Without the metadata, Shortcuts and Spotlight lose Skyline's actions on every Mac that installs
+  # this build, so stop here: before signing, installing, zipping or publishing.
+  echo "    ERROR: no App Intents metadata; Shortcuts won't list Skyline (see the logs in $AI_DIR)" >&2
+  exit 1
 fi
 
 # App icon: Resources/AppIcon.png -> AppIcon.icns
