@@ -368,6 +368,17 @@ else
   exit 1
 fi
 
+echo "==> Widget App Intents metadata"
+"$ROOT/scripts/widget-appintents-metadata.sh" "$APPEX" "$MODULE_BIN" "$BUILD_DIR" ${SHARE_DEFINE:+"$SHARE_DEFINE"} || {
+  echo "    ERROR: widget App Intents metadata generation failed (see $BUILD_DIR/appintents-widget)" >&2
+  exit 1
+}
+WIDGET_META="$APPEX/Contents/Resources/Metadata.appintents"
+if [[ ! -d "$WIDGET_META" || -z "$(ls -A "$WIDGET_META" 2>/dev/null)" ]]; then
+  echo "    ERROR: no widget App Intents metadata; the per-city widget would be missing (see the logs in $BUILD_DIR/appintents-widget)" >&2
+  exit 1
+fi
+
 # App icon: Resources/AppIcon.png -> AppIcon.icns
 if [[ -f "$ROOT/Resources/AppIcon.png" ]]; then
   ICONSET="$BUILD_DIR/AppIcon.iconset"

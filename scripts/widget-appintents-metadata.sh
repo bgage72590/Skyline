@@ -7,12 +7,13 @@
 # Sources/SkylineWidget, written into SkylineWidget.appex/Contents/Resources. The extension checks for it at
 # launch and offers the per-city widget only when it is there, so a build without this step is unchanged.
 #
-# NOT YET WIRED IN, AND NOT YET RUN ON A MAC. To use it, call it from build-app.sh after the appex is assembled
-# and BEFORE it is signed (the metadata is inside the signed bundle):
+# build-app.sh calls this after the appex is assembled and BEFORE it is signed (the metadata is inside the
+# signed bundle), and stops the build if the metadata is missing:
 #
 #   "$ROOT/scripts/widget-appintents-metadata.sh" "$APPEX" "$MODULE_BIN" "$BUILD_DIR" ${SHARE_DEFINE:+"$SHARE_DEFINE"}
 #
-# It mirrors build-app.sh's "App Intents metadata" block. A failure is a warning, never a failed build.
+# It mirrors build-app.sh's "App Intents metadata" block. On failure it removes partial metadata and warns;
+# build-app.sh then fails because the metadata is missing.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APPEX="${1:?path to SkylineWidget.appex}"
