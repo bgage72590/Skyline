@@ -9,7 +9,7 @@ final class ObservationAnchorServiceTests: XCTestCase {
     static let midnight = Date(timeIntervalSince1970: 1_791_691_200)
     /// 10 PM that day: late enough for a 12-hour anchor to reach tomorrow's hours and low.
     static let evening = midnight.addingTimeInterval(22 * 3600)
-    static let zone = TimeZone(identifier: "America/New_York")!
+    static let nycTimeZone = TimeZone(identifier: "America/New_York")!
     let nyc = WeatherLocation(name: "New York", region: "NY", country: "United States",
                               coordinate: Coordinate(latitude: 40.71, longitude: -74.01))
     var key: String { VerificationKey.key(for: nyc) }
@@ -318,7 +318,7 @@ final class ObservationAnchorServiceTests: XCTestCase {
             OfficialReading(time: nineAM.addingTimeInterval(-15 * 60), temperatureC: 12.2),
         ]
         stub.set(morning)
-        let first = await feed.observations(key: "a", station: station, timeZone: Self.zone, client: stub)
+        let first = await feed.observations(key: "a", station: station, timeZone: Self.nycTimeZone, client: stub)
         XCTAssertEqual(first?.stationID, "KXXX")
         XCTAssertEqual(first?.readings, morning, "the reading with no temperature is left out")
         XCTAssertEqual(stub.urls.count, 1)
@@ -330,7 +330,7 @@ final class ObservationAnchorServiceTests: XCTestCase {
         // Every refresh of the next ten minutes answers from memory.
         for minutes in [1.0, 5, 9.9] {
             clock.advance(minutes * 60 - clock.now.timeIntervalSince(nineAM))
-            let again = await feed.observations(key: "a", station: station, timeZone: Self.zone, client: stub)
+            let again = await feed.observations(key: "a", station: station, timeZone: Self.nycTimeZone, client: stub)
             XCTAssertEqual(again?.readings, morning)
         }
         XCTAssertEqual(stub.urls.count, 1)
@@ -340,7 +340,7 @@ final class ObservationAnchorServiceTests: XCTestCase {
         clock.advance(10 * 60 - clock.now.timeIntervalSince(nineAM))
         let newer = OfficialReading(time: nineAM.addingTimeInterval(5 * 60), temperatureC: 12.9)
         stub.set([morning[1], newer])
-        _ = await feed.observations(key: "a", station: station, timeZone: Self.zone, client: stub)
+        _ = await feed.observations(key: "a", station: station, timeZone: Self.nycTimeZone, client: stub)
         await feed.waitForRefresh("a")
         XCTAssertEqual(stub.urls.count, 2)
         XCTAssertEqual(start(of: stub.urls[1]), morning[1].time.addingTimeInterval(-OfficialObservationFeed.overlap))
@@ -348,13 +348,13 @@ final class ObservationAnchorServiceTests: XCTestCase {
         XCTAssertEqual(merged?.readings, morning + [newer], "merged by time, oldest first, none twice")
 
         // Another city is its own.
-        _ = await feed.observations(key: "b", station: OfficialStation(id: "KLGA", sitingOK: true), timeZone: Self.zone, client: stub)
+        _ = await feed.observations(key: "b", station: OfficialStation(id: "KLGA", sitingOK: true), timeZone: Self.nycTimeZone, client: stub)
         XCTAssertEqual(stub.urls.count, 3)
         XCTAssertEqual(stub.urls[2].path, "/stations/KLGA/observations")
         // A city whose station changed starts over: the old station's readings are not the new one's.
         clock.advance(60)
         stub.set([newer])
-        let changed = await feed.observations(key: "a", station: OfficialStation(id: "KJFK", sitingOK: true), timeZone: Self.zone, client: stub)
+        let changed = await feed.observations(key: "a", station: OfficialStation(id: "KJFK", sitingOK: true), timeZone: Self.nycTimeZone, client: stub)
         XCTAssertEqual(changed?.stationID, "KJFK")
         XCTAssertEqual(changed?.readings, [newer])
         XCTAssertEqual(OfficialObservationFeed.refreshInterval, 10 * 60)
@@ -368,28 +368,28 @@ final class ObservationAnchorServiceTests: XCTestCase {
 
         // Switched off, in a unit test by default, and on a cache-only load.
         let off = OfficialObservationFeed(now: { clock.now }, isEnabled: { false }, fetches: { true })
-        let none = await off.observations(key: "a", station: station, timeZone: Self.zone, client: stub)
+        let none = await off.observations(key: "a", station: station, timeZone: Self.nycTimeZone, client: stub)
         XCTAssertNil(none)
         let quiet = OfficialObservationFeed(now: { clock.now }, isEnabled: { true }, fetches: { false })
-        let silent = await quiet.observations(key: "a", station: station, timeZone: Self.zone, client: stub)
+        let silent = await quiet.observations(key: "a", station: station, timeZone: Self.nycTimeZone, client: stub)
         XCTAssertNil(silent)
         let feed = OfficialObservationFeed(now: { clock.now }, isEnabled: { true }, fetches: { true })
-        let cached = await feed.observations(key: "a", station: station, timeZone: Self.zone, client: stub, allowNetwork: false)
+        let cached = await feed.observations(key: "a", station: station, timeZone: Self.nycTimeZone, client: stub, allowNetwork: false)
         XCTAssertNil(cached)
         XCTAssertEqual(stub.urls.count, 0)
 
         // A failed request: no readings, nothing thrown, and no second try for ten minutes.
         stub.fail(true)
-        let failed = await feed.observations(key: "a", station: station, timeZone: Self.zone, client: stub)
+        let failed = await feed.observations(key: "a", station: station, timeZone: Self.nycTimeZone, client: stub)
         XCTAssertNil(failed)
         XCTAssertEqual(stub.urls.count, 1)
         stub.fail(false)
         clock.advance(9 * 60)
-        let early = await feed.observations(key: "a", station: station, timeZone: Self.zone, client: stub)
+        let early = await feed.observations(key: "a", station: station, timeZone: Self.nycTimeZone, client: stub)
         XCTAssertNil(early)
         XCTAssertEqual(stub.urls.count, 1, "not hammered after a failure")
         clock.advance(60)
-        let retried = await feed.observations(key: "a", station: station, timeZone: Self.zone, client: stub)
+        let retried = await feed.observations(key: "a", station: station, timeZone: Self.nycTimeZone, client: stub)
         XCTAssertEqual(retried?.readings.count, 1)
         XCTAssertEqual(stub.urls.count, 2)
     }
@@ -403,12 +403,12 @@ final class ObservationAnchorServiceTests: XCTestCase {
         let feed = OfficialObservationFeed(now: { nineAM }, isEnabled: { true }, fetches: { true })
         let station = OfficialStation(id: "KXXX", sitingOK: true)
         let began = Date()
-        let first = await feed.observations(key: "a", station: station, timeZone: Self.zone, client: stub, waitAtMost: 0.05)
+        let first = await feed.observations(key: "a", station: station, timeZone: Self.nycTimeZone, client: stub, waitAtMost: 0.05)
         XCTAssertNil(first)
         XCTAssertLessThan(Date().timeIntervalSince(began), 0.5)
         // The request carried on by itself, and the next refresh has its answer.
         await feed.waitForRefresh("a")
-        let second = await feed.observations(key: "a", station: station, timeZone: Self.zone, client: stub, waitAtMost: 0.05)
+        let second = await feed.observations(key: "a", station: station, timeZone: Self.nycTimeZone, client: stub, waitAtMost: 0.05)
         XCTAssertEqual(second?.readings.count, 1)
         XCTAssertEqual(stub.urls.count, 1)
     }
