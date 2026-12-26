@@ -223,33 +223,382 @@ public struct DropdownIconPress: Equatable, Sendable {
     }
 }
 
-/// `cancel()` on an expanded-interface session delivers `sessionEnded`. That callback is the
-/// session we just cancelled, not the user closing the panel a second time. Counting our own
-/// cancels keeps a hotkey-open that had to clear a stuck session from immediately hiding again,
-/// and still delivers a later real end.
-public struct DropdownEndGate: Equatable, Sendable {
-    public private(set) var pendingOwnEnds: Int
+public enum DropdownLifecycleLog: Equatable, Sendable {
+    case sessionBegan
+    case sessionEnded(ignored: Bool)
+    case reentrant(DropdownPresentation.Event)
+    case recovery(String)
+}
 
-    public init(pendingOwnEnds: Int = 0) {
-        self.pendingOwnEnds = pendingOwnEnds
+/// Runs the dropdown's transitions against the actual expanded-interface session objects.
+/// AppKit can call back synchronously from show, hide, and cancel, so every transition records
+/// its state before invoking AppKit and remembers cancelled sessions by identity.
+@MainActor
+public final class DropdownLifecycle<Session: AnyObject> {
+    private enum Phase { case idle, transitioning, showing, closing }
+
+    private struct Retired {
+        let object: Session
+        var awaitingEnd: Bool
     }
 
-    public static let idle = DropdownEndGate()
+    public var state = DropdownPresentation.closed
+    /// The session delivered by the delegate, retained until that session ends or is cancelled.
+    public private(set) var session: Session?
+    private var retired: [Retired] = []
+    private var phase = Phase.idle
+    private var interrupted = false
+    private var cancelling: Session?
+    private var pendingBegins: [Session] = []
 
-    public enum Result: Equatable, Sendable {
-        case ignore
-        case deliver
+    public var systemSession: () -> Session? = { nil }
+    public var isPanelVisible: () -> Bool = { false }
+    public var showPanel: () -> Bool = { false }
+    public var hidePanel: () -> Void = {}
+    public var cancelSession: (Session) -> Void = { _ in }
+    public var panelShown: () -> Void = {}
+    public var panelHidden: () -> Void = {}
+    public var transitionFinished: () -> Void = {}
+    public var log: (DropdownLifecycleLog) -> Void = { _ in }
+
+    public init() {}
+
+    /// The panel is down but macOS still holds a session, including one whose cancellation has
+    /// not yet cleared it from the status item.
+    public var hasStaleSession: Bool {
+        guard !isPanelVisible() else { return false }
+        return session != nil || systemSession() != nil
     }
 
-    public mutating func noteOwnCancel() {
-        pendingOwnEnds += 1
-    }
-
-    public mutating func receiveSystemEnd() -> Result {
-        if pendingOwnEnds > 0 {
-            pendingOwnEnds -= 1
-            return .ignore
+    public func begin(_ newSession: Session) {
+        log(.sessionBegan)
+        if isRetired(newSession) {
+            log(.recovery("ignored begin of a cancelled session"))
+            finishIfIdle()
+            return
         }
-        return .deliver
+        if phase != .idle {
+            log(.reentrant(.sessionBegan))
+            if session !== newSession, !pendingBegins.contains(where: { $0 === newSession }) {
+                pendingBegins.append(newSession)
+            }
+            return
+        }
+        phase = .transitioning
+        start(newSession)
+        finish()
+    }
+
+    public func perform(_ event: DropdownPresentation.Event) {
+        if phase != .idle {
+            nested(event)
+            return
+        }
+        phase = .transitioning
+        adoptSystemSession()
+        switch event {
+        case .sessionBegan:
+            if let session { start(session) } else { show() }
+        case .userClose, .sessionEnded:
+            closeNow()
+        case .hotkey:
+            if isPanelVisible() {
+                closeNow()
+            } else {
+                if session != nil || uncancelledSystemSession() != nil {
+                    log(.recovery("hotkey cleared a stale session"))
+                    phase = .closing
+                    cancelActiveSessions()
+                    phase = .transitioning
+                }
+                if pendingBegins.isEmpty { show() }
+            }
+        }
+        finish()
+    }
+
+    /// AppKit clears the status item's session before calling the end delegate, which does not
+    /// itself carry the session. A session still reported there is therefore a newer one.
+    public func systemDidEnd() {
+        let live = systemSession()
+
+        if let cancelling, live == nil || live === cancelling {
+            markEndReceived(cancelling)
+            log(.sessionEnded(ignored: true))
+            return
+        }
+
+        if let live {
+            if let current = session, current !== live, !isRetired(live) {
+                // The retained session ended and macOS already has another one.
+                session = nil
+                consumePendingEnd()
+                if phase == .idle {
+                    phase = .transitioning
+                    closePanelOnly()
+                    adoptSystemSession()
+                    if !isPanelVisible() { cancelActiveSessions() }
+                    finish()
+                } else if phase == .showing {
+                    interrupted = true
+                    state.open = false
+                }
+                log(.sessionEnded(ignored: false))
+                return
+            }
+            consumePendingEnd()
+            log(.sessionEnded(ignored: true))
+            finishIfIdle()
+            return
+        }
+
+        guard session != nil else {
+            let ignored = consumePendingEnd()
+            log(.sessionEnded(ignored: ignored))
+            if !ignored {
+                // Preserve the system's dismissal even if the session was never delivered.
+                if phase == .idle {
+                    if isPanelVisible() || state.open { perform(.sessionEnded) }
+                    else { finishIfIdle() }
+                } else if phase == .showing {
+                    nested(.sessionEnded)
+                }
+            } else {
+                finishIfIdle()
+            }
+            return
+        }
+
+        session = nil
+        syncCache()
+        log(.sessionEnded(ignored: false))
+        if phase != .idle {
+            nested(.sessionEnded)
+        } else {
+            phase = .transitioning
+            closeNow()
+            finish()
+        }
+    }
+
+    /// Brings the panel, its monitors, and the session back into agreement. Does not schedule
+    /// another reconciliation by itself.
+    public func reconcile() {
+        guard phase == .idle else { return }
+        phase = .transitioning
+        adoptSystemSession()
+        if isPanelVisible() && state.open {
+            panelShown()
+        } else if isPanelVisible() || state.open || session != nil || uncancelledSystemSession() != nil {
+            log(.recovery("reconciled a closed or inconsistent dropdown"))
+            closeNow()
+        } else {
+            panelHidden()
+        }
+        drainPendingBegins()
+        syncCache()
+        phase = .idle
+    }
+
+    /// A click on the icon while the panel is closed. Cancels a stale session so the icon can
+    /// begin a new one. Returns true when there was a stale session.
+    @discardableResult
+    public func recoverClosedClick() -> Bool {
+        guard phase == .idle, hasStaleSession else { return false }
+        phase = .transitioning
+        log(.recovery("icon click cleared a stale session"))
+        adoptSystemSession()
+        closeNow()
+        finish()
+        return true
+    }
+
+    private func start(_ newSession: Session) {
+        let visible = isPanelVisible()
+        let hadSession = session != nil
+        if let previous = session, previous !== newSession {
+            // A newer session replaced it. Cancel the older object itself, never the new one.
+            session = newSession
+            cancel(previous)
+        }
+        session = newSession
+        syncCache()
+
+        // A click while the hotkey panel is up (no session yet) closes that panel.
+        if visible && !hadSession {
+            closeNow()
+            return
+        }
+        show()
+    }
+
+    private func show() {
+        let wasVisible = isPanelVisible()
+        phase = .showing
+        interrupted = false
+        state.open = true
+        syncCache()
+        let success = showPanel()
+        phase = .transitioning
+        if !success || interrupted {
+            if !success { log(.recovery("dropdown failed to show")) }
+            closeNow()
+            return
+        }
+        syncCache()
+        if !wasVisible { panelShown() }
+    }
+
+    private func nested(_ event: DropdownPresentation.Event) {
+        log(.reentrant(event))
+        switch phase {
+        case .closing, .idle:
+            // Hiding the panel resigns key. That expected close must not run again.
+            return
+        case .showing:
+            switch event {
+            case .userClose, .hotkey, .sessionEnded:
+                interrupted = true
+                state.open = false
+                phase = .closing
+                if isPanelVisible() { hidePanel() }
+                panelHidden()
+                cancelActiveSessions()
+                phase = .showing
+                syncCache()
+            case .sessionBegan:
+                return
+            }
+        case .transitioning:
+            switch event {
+            case .userClose, .hotkey, .sessionEnded:
+                closeNow()
+            case .sessionBegan:
+                return
+            }
+        }
+    }
+
+    private func closePanelOnly() {
+        let previous = phase
+        phase = .closing
+        state.open = false
+        if isPanelVisible() { hidePanel() }
+        panelHidden()
+        phase = previous
+    }
+
+    private func closeNow() {
+        let previous = phase
+        phase = .closing
+        state.open = false
+        if isPanelVisible() { hidePanel() }
+        panelHidden()
+        cancelActiveSessions()
+        phase = previous == .idle ? .transitioning : previous
+        syncCache()
+    }
+
+    private func cancelActiveSessions() {
+        var targets: [Session] = []
+        if let session { targets.append(session) }
+        if let live = systemSession(), !targets.contains(where: { $0 === live }) {
+            targets.append(live)
+        }
+        for target in targets where !isRetired(target) && !isPending(target) {
+            cancel(target)
+        }
+    }
+
+    private func cancel(_ target: Session) {
+        guard !isRetired(target) else { return }
+        retired.append(Retired(object: target, awaitingEnd: true))
+        if session === target { session = nil }
+        syncCache()
+        let previous = cancelling
+        cancelling = target
+        cancelSession(target)
+        cancelling = previous
+        trimRetired()
+    }
+
+    private func adoptSystemSession() {
+        if let live = systemSession(), !isRetired(live), !isPending(live) {
+            if let current = session {
+                if current !== live {
+                    retired.append(Retired(object: current, awaitingEnd: false))
+                    session = live
+                }
+            } else {
+                session = live
+            }
+        }
+        syncCache()
+    }
+
+    private func uncancelledSystemSession() -> Session? {
+        guard let live = systemSession(), !isRetired(live), !isPending(live) else { return nil }
+        return live
+    }
+
+    private func isRetired(_ candidate: Session) -> Bool {
+        retired.contains { $0.object === candidate }
+    }
+
+    private func isPending(_ candidate: Session) -> Bool {
+        pendingBegins.contains { $0 === candidate }
+    }
+
+    private func markEndReceived(_ ended: Session) {
+        if let i = retired.firstIndex(where: { $0.object === ended }) {
+            retired[i].awaitingEnd = false
+        }
+    }
+
+    @discardableResult
+    private func consumePendingEnd() -> Bool {
+        guard let i = retired.firstIndex(where: { $0.awaitingEnd }) else { return false }
+        retired[i].awaitingEnd = false
+        return true
+    }
+
+    /// Retain cancelled objects so their addresses cannot be reused by a new session. Bound the
+    /// history, always keeping a session macOS still reports.
+    private func trimRetired() {
+        let limit = 16
+        guard retired.count > limit else { return }
+        let live = systemSession()
+        while retired.count > limit {
+            guard let i = retired.firstIndex(where: { $0.object !== live && $0.object !== cancelling }) else { return }
+            retired.remove(at: i)
+        }
+    }
+
+    private func syncCache() {
+        state.session = session != nil
+    }
+
+    private func drainPendingBegins() {
+        while !pendingBegins.isEmpty {
+            let next = pendingBegins.removeFirst()
+            if !isRetired(next) {
+                phase = .transitioning
+                start(next)
+            }
+        }
+    }
+
+    private func finish() {
+        drainPendingBegins()
+        syncCache()
+        phase = .idle
+        transitionFinished()
+    }
+
+    private func finishIfIdle() {
+        if phase == .idle {
+            syncCache()
+            transitionFinished()
+        }
     }
 }

@@ -186,22 +186,6 @@ final class DropdownPlacementTests: XCTestCase {
         XCTAssertEqual(already, .closed)
     }
 
-    func testOwnCancelDoesNotSwallowTheNextRealEnd() {
-        var gate = DropdownEndGate.idle
-        XCTAssertEqual(gate.receiveSystemEnd(), .deliver)
-
-        gate.noteOwnCancel()
-        XCTAssertEqual(gate.receiveSystemEnd(), .ignore)
-        XCTAssertEqual(gate.pendingOwnEnds, 0)
-        XCTAssertEqual(gate.receiveSystemEnd(), .deliver, "a later click-to-close still hides the panel")
-
-        gate.noteOwnCancel()
-        gate.noteOwnCancel()
-        XCTAssertEqual(gate.receiveSystemEnd(), .ignore)
-        XCTAssertEqual(gate.receiveSystemEnd(), .ignore)
-        XCTAssertEqual(gate.receiveSystemEnd(), .deliver)
-    }
-
     func testSecondClickOnTheIconClosesAndTheOpeningClickDoesNot() {
         // The opening click: pressed at 10.00, the panel appears at 10.05, released at 10.12.
         var press = DropdownIconPress()
@@ -251,5 +235,331 @@ final class DropdownPlacementTests: XCTestCase {
         XCTAssertTrue(DropdownIconPress.isOnIcon(x: 800, y: 876, status: status))
         XCTAssertFalse(DropdownIconPress.isOnIcon(x: 799, y: 890, status: status))
         XCTAssertFalse(DropdownIconPress.isOnIcon(x: 820, y: 875, status: status))
+    }
+}
+
+private final class FakeExpandedSession {}
+
+@MainActor
+private final class DropdownHarness {
+    enum Cancellation { case synchronous, delayed, never }
+
+    let lifecycle = DropdownLifecycle<FakeExpandedSession>()
+    var system: FakeExpandedSession?
+    var visible = false
+    var monitor = false
+    var monitorInstalls = 0
+    var hides = 0
+    var showSucceeds = true
+    var cancellation = Cancellation.synchronous
+    var cancelled: [FakeExpandedSession] = []
+    var delayedEnds: [FakeExpandedSession] = []
+    var duringShow: (() -> Void)?
+    var transitions = 0
+
+    init() {
+        lifecycle.systemSession = { [unowned self] in system }
+        lifecycle.isPanelVisible = { [unowned self] in visible }
+        lifecycle.showPanel = { [unowned self] in
+            guard showSucceeds else { return false }
+            // The nested close may happen before the window is ordered in; the window still
+            // becomes visible before show returns.
+            let action = duringShow
+            duringShow = nil
+            visible = true
+            action?()
+            visible = true
+            return true
+        }
+        lifecycle.hidePanel = { [unowned self] in
+            hides += 1
+            visible = false
+            lifecycle.perform(.userClose) // hiding resigns key
+        }
+        lifecycle.cancelSession = { [unowned self] session in
+            cancelled.append(session)
+            switch cancellation {
+            case .synchronous:
+                if system === session { system = nil }
+                lifecycle.systemDidEnd()
+            case .delayed:
+                delayedEnds.append(session)
+            case .never:
+                if system === session { system = nil }
+            }
+        }
+        lifecycle.panelShown = { [unowned self] in
+            if !monitor { monitorInstalls += 1 }
+            monitor = true
+        }
+        lifecycle.panelHidden = { [unowned self] in monitor = false }
+        lifecycle.transitionFinished = { [unowned self] in transitions += 1 }
+    }
+
+    @discardableResult
+    func open() -> FakeExpandedSession {
+        let session = FakeExpandedSession()
+        system = session
+        lifecycle.begin(session)
+        return session
+    }
+
+    func endBySystem() {
+        system = nil
+        lifecycle.systemDidEnd()
+    }
+
+    func deliverDelayedEnd() {
+        guard !delayedEnds.isEmpty else { return }
+        let ended = delayedEnds.removeFirst()
+        if system === ended { system = nil }
+        lifecycle.systemDidEnd()
+    }
+}
+
+@MainActor
+final class DropdownLifecycleTests: XCTestCase {
+    func testRetainsTheSessionDeliveredByTheDelegate() {
+        let h = DropdownHarness()
+        let session = FakeExpandedSession()
+        // The delegate's object is retained even if the status item getter does not return it.
+        h.lifecycle.begin(session)
+        XCTAssertTrue(h.lifecycle.session === session)
+        XCTAssertTrue(h.visible)
+        XCTAssertTrue(h.monitor)
+
+        h.lifecycle.perform(.userClose)
+        XCTAssertEqual(h.cancelled.count, 1)
+        XCTAssertTrue(h.cancelled.first === session)
+        XCTAssertNil(h.lifecycle.session)
+        XCTAssertFalse(h.visible)
+        XCTAssertFalse(h.monitor)
+    }
+
+    func testResignKeyDuringShowHidesAndCancelsWithoutInstallingMonitor() {
+        let h = DropdownHarness()
+        h.duringShow = { [unowned h] in h.lifecycle.perform(.userClose) }
+        let a = h.open()
+
+        XCTAssertFalse(h.visible)
+        XCTAssertFalse(h.monitor)
+        XCTAssertEqual(h.monitorInstalls, 0)
+        XCTAssertEqual(h.cancelled.count, 1)
+        XCTAssertTrue(h.cancelled.first === a)
+        XCTAssertNil(h.lifecycle.session)
+        XCTAssertEqual(h.lifecycle.state, .closed)
+
+        h.lifecycle.perform(.userClose)
+        h.lifecycle.reconcile()
+        XCTAssertEqual(h.cancelled.count, 1)
+
+        let b = h.open()
+        XCTAssertTrue(h.visible)
+        XCTAssertTrue(h.lifecycle.session === b)
+    }
+
+    func testSystemEndDuringShowHidesWithoutCancelling() {
+        let h = DropdownHarness()
+        h.duringShow = { [unowned h] in h.endBySystem() }
+        h.open()
+
+        XCTAssertFalse(h.visible)
+        XCTAssertEqual(h.monitorInstalls, 0)
+        XCTAssertFalse(h.monitor)
+        XCTAssertTrue(h.cancelled.isEmpty)
+        XCTAssertNil(h.lifecycle.session)
+        XCTAssertEqual(h.lifecycle.state, .closed)
+    }
+
+    func testNestedResignKeyDuringCloseIsIgnored() {
+        let h = DropdownHarness()
+        h.cancellation = .delayed
+        let a = h.open()
+        h.lifecycle.perform(.userClose)
+
+        XCTAssertEqual(h.hides, 1)
+        XCTAssertEqual(h.cancelled.count, 1)
+        XCTAssertTrue(h.cancelled.first === a)
+        XCTAssertFalse(h.visible)
+        XCTAssertFalse(h.monitor)
+
+        h.lifecycle.perform(.userClose)
+        XCTAssertEqual(h.hides, 1)
+        XCTAssertEqual(h.cancelled.count, 1)
+    }
+
+    func testSynchronousCancellationDoesNotCloseTheHotkeyPanel() {
+        let h = DropdownHarness()
+        let a = h.open()
+        h.visible = false // the panel disappeared, leaving its session
+        h.lifecycle.perform(.hotkey)
+
+        XCTAssertEqual(h.cancelled.count, 1)
+        XCTAssertTrue(h.cancelled.first === a)
+        XCTAssertTrue(h.visible)
+        XCTAssertTrue(h.monitor)
+        XCTAssertNil(h.lifecycle.session)
+
+        h.lifecycle.perform(.hotkey)
+        XCTAssertFalse(h.visible)
+        XCTAssertEqual(h.cancelled.count, 1)
+    }
+
+    func testDelayedCancellationDoesNotCloseTheHotkeyPanel() {
+        let h = DropdownHarness()
+        h.cancellation = .delayed
+        h.open()
+        h.visible = false
+        h.lifecycle.perform(.hotkey)
+        XCTAssertTrue(h.visible)
+
+        h.deliverDelayedEnd()
+        XCTAssertTrue(h.visible, "the delayed end belongs to the cancelled session")
+        XCTAssertTrue(h.monitor)
+        XCTAssertEqual(h.cancelled.count, 1)
+    }
+
+    func testDelayedOldEndDoesNotAffectANewSession() {
+        let h = DropdownHarness()
+        h.cancellation = .delayed
+        let a = h.open()
+        h.lifecycle.perform(.userClose)
+        let b = h.open()
+
+        h.deliverDelayedEnd()
+        XCTAssertTrue(h.visible)
+        XCTAssertTrue(h.monitor)
+        XCTAssertTrue(h.lifecycle.session === b)
+        XCTAssertTrue(h.lifecycle.state.session)
+
+        h.lifecycle.perform(.userClose)
+        XCTAssertEqual(h.cancelled.count, 2)
+        XCTAssertTrue(h.cancelled[0] === a)
+        XCTAssertTrue(h.cancelled[1] === b)
+        XCTAssertFalse(h.visible)
+    }
+
+    func testCancellationWithNoCallbackDoesNotSwallowALaterSystemEnd() {
+        let h = DropdownHarness()
+        h.cancellation = .never
+        let a = h.open()
+        h.lifecycle.perform(.userClose)
+        XCTAssertNil(h.lifecycle.session)
+
+        let b = h.open()
+        XCTAssertTrue(h.lifecycle.session === b)
+        h.endBySystem()
+
+        XCTAssertFalse(h.visible)
+        XCTAssertFalse(h.monitor)
+        XCTAssertNil(h.lifecycle.session)
+        XCTAssertEqual(h.cancelled.count, 1)
+        XCTAssertTrue(h.cancelled.first === a)
+    }
+
+    func testFailedShowCancelsTheSessionOnce() {
+        let h = DropdownHarness()
+        h.cancellation = .never
+        h.showSucceeds = false
+        let a = h.open()
+
+        XCTAssertFalse(h.visible)
+        XCTAssertFalse(h.monitor)
+        XCTAssertEqual(h.cancelled.count, 1)
+        XCTAssertTrue(h.cancelled.first === a)
+        XCTAssertNil(h.lifecycle.session)
+        XCTAssertEqual(h.lifecycle.state, .closed)
+
+        h.lifecycle.reconcile()
+        XCTAssertEqual(h.cancelled.count, 1)
+    }
+
+    func testCloseCancelsLiveSessionWhenCachedFlagIsFalse() {
+        let h = DropdownHarness()
+        let a = h.open()
+        h.lifecycle.state.session = false
+        h.lifecycle.perform(.userClose)
+        XCTAssertEqual(h.cancelled.count, 1)
+        XCTAssertTrue(h.cancelled.first === a)
+        XCTAssertFalse(h.visible)
+
+        // A live session that the status item reports, without a delivered begin callback.
+        let b = FakeExpandedSession()
+        h.system = b
+        h.lifecycle.state = .closed
+        h.lifecycle.perform(.userClose)
+        XCTAssertEqual(h.cancelled.count, 2)
+        XCTAssertTrue(h.cancelled.last === b)
+    }
+
+    func testReconciliationCancelsASessionLeftBehindByThePanel() {
+        let h = DropdownHarness()
+        h.cancellation = .never
+        let a = h.open()
+        h.visible = false
+        h.lifecycle.state = .closed
+
+        h.lifecycle.reconcile()
+        XCTAssertEqual(h.cancelled.count, 1)
+        XCTAssertTrue(h.cancelled.first === a)
+        XCTAssertFalse(h.monitor)
+        XCTAssertNil(h.lifecycle.session)
+
+        let b = h.open()
+        h.lifecycle.reconcile()
+        XCTAssertTrue(h.visible)
+        XCTAssertTrue(h.lifecycle.session === b)
+        XCTAssertEqual(h.cancelled.count, 1)
+    }
+
+    func testClosedIconClickRecoversAStaleSessionWithoutCancellingTwice() {
+        let h = DropdownHarness()
+        h.cancellation = .delayed
+        let a = h.open()
+        h.visible = false
+        h.lifecycle.state = .closed
+
+        XCTAssertTrue(h.lifecycle.hasStaleSession)
+        XCTAssertTrue(h.lifecycle.recoverClosedClick())
+        XCTAssertTrue(h.lifecycle.recoverClosedClick(), "macOS has not cleared the session yet")
+        XCTAssertEqual(h.cancelled.count, 1)
+        XCTAssertTrue(h.cancelled.first === a)
+
+        h.deliverDelayedEnd()
+        XCTAssertFalse(h.lifecycle.hasStaleSession)
+        XCTAssertFalse(h.lifecycle.recoverClosedClick())
+
+        let b = h.open()
+        XCTAssertFalse(h.lifecycle.recoverClosedClick(), "an open panel is not stale")
+        XCTAssertTrue(h.lifecycle.session === b)
+        XCTAssertEqual(h.cancelled.count, 1)
+    }
+
+    func testStatusClickClosesHotkeyPanelAndCancelsItsNewSession() {
+        let h = DropdownHarness()
+        h.lifecycle.perform(.hotkey)
+        XCTAssertTrue(h.visible)
+        let a = h.open()
+        XCTAssertFalse(h.visible)
+        XCTAssertEqual(h.cancelled.count, 1)
+        XCTAssertTrue(h.cancelled.first === a)
+    }
+
+    func testNewSessionBeginningDuringCloseOpensAfterTheClose() {
+        let h = DropdownHarness()
+        let a = h.open()
+        let b = FakeExpandedSession()
+        h.lifecycle.hidePanel = { [unowned h] in
+            h.visible = false
+            h.system = b
+            h.lifecycle.begin(b)
+        }
+        h.lifecycle.perform(.userClose)
+
+        XCTAssertEqual(h.cancelled.count, 1)
+        XCTAssertTrue(h.cancelled.first === a)
+        XCTAssertTrue(h.lifecycle.session === b)
+        XCTAssertTrue(h.visible)
+        XCTAssertTrue(h.monitor)
     }
 }
