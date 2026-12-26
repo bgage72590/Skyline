@@ -258,9 +258,10 @@ final class Batch4Tests: XCTestCase {
                                                timeZone: ny, timeLabel: timeLabel).filter { $0.kind == .alert }.isEmpty)
     }
 
-    func testQuietHoursHoldBackAllButExtreme() {
+    func testQuietHoursHoldBackAdvisories() {
         let night = fixtureTime.addingTimeInterval(14 * 3600) // 11:30 PM ET
-        let r = report(alerts: [alert("s", .severe, ends: night.addingTimeInterval(9 * 3600)),
+        // Severe and Extreme come through at night (audit item 9, `QuietHoursTests`). A Moderate one waits.
+        let r = report(alerts: [alert("s", .moderate, ends: night.addingTimeInterval(9 * 3600)),
                                 alert("x", .extreme, ends: night.addingTimeInterval(3600))], at: night)
         var state = NotificationState()
         let planned = NotificationPlanner.plan(r, locationName: "NYC", prefs: prefsAll, state: &state, now: night, timeZone: ny, timeLabel: timeLabel)

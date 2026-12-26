@@ -1069,6 +1069,18 @@ public actor ForecastVerifier {
     public func benchmarkMetarCount(_ key: String) async -> Int { await benchmark.metarCount(for: key) }
     public func benchmarkByteSize() async -> Int { await benchmark.totalByteSize() }
     func benchmarkStation(for key: String) async -> MetarStationPick? { await benchmark.station(for: key) }
+
+    /// The station readings already on this Mac for a city since `since`, oldest first: the ones saved for
+    /// checking forecasts, and the last batch fetched for that. For Ask Skyline's questions about the weather so
+    /// far. It reads files and asks the network for nothing, and gives the history back afterwards the way the
+    /// other readers do.
+    public func storedObservations(_ key: String, since: Date) async -> [StationObservation] {
+        var byTime: [Date: StationObservation] = [:]
+        for o in await benchmark.metarObservations(for: key) where o.time >= since { byTime[o.time] = o }
+        for o in lastNWSObs[key] ?? [] where o.time >= since { byTime[o.time] = o }
+        await benchmark.releaseIdleHistory()
+        return byTime.values.sorted { $0.time < $1.time }
+    }
     func shouldSkipUSStationSeed(key: String, now: Date) async -> Bool {
         await benchmark.shouldSkipUSStationSeed(key: key, now: now)
     }

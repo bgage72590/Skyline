@@ -14,7 +14,8 @@ struct MenuBarLabel: View {
         var symbol: String
         var text: String
         var dimmed: Bool
-        var key: String { symbol + "|" + text + (dimmed ? "|d" : "") }
+        var warning = false
+        var key: String { symbol + "|" + text + (dimmed ? "|d" : "") + (warning ? "|w" : "") }
     }
 
     @ViewBuilder var body: some View {
@@ -41,6 +42,9 @@ struct MenuBarLabel: View {
                 Text(spec.text)
             }
             .monospacedDigit()
+            if spec.warning {
+                Image(systemName: "exclamationmark.triangle.fill")
+            }
         }
         .font(.system(size: 13, weight: .regular))
         .foregroundStyle(Color.black.opacity(spec.dimmed ? 0.45 : 1))

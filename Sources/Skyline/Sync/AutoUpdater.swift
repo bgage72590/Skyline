@@ -74,7 +74,6 @@ enum AutoUpdater {
     private static var observersInstalled = false
     private static var checking = false
     private static var lastCheck: Date?
-    private static var lastErrorLine: String?
     private static var launchCheckDone = false
     private static var retryBudget = AutoUpdateRetry.Budget()
     private static var readinessBudget = AutoUpdateRetry.ReadinessBudget()
@@ -119,13 +118,15 @@ enum AutoUpdater {
         #endif
     }
 
-    static var statusLine: String {
-        if let lastErrorLine { return lastErrorLine }
-        if let lastCheck {
-            return "Last checked \(lastCheck.formatted(date: .abbreviated, time: .shortened))."
-        }
-        return isEnabled ? "Automatic updates are on." : "Automatic updates are off."
+    /// The Settings line, in plain English. The reason codes stay in the log (`logLine`).
+    static var status: AutoUpdateStatus.Line {
+        let activity = UpdateActivity.shared
+        return AutoUpdateStatus.line(
+            reason: activity.lastReason, build: activity.lastReasonBuild, installedBuild: Updater.installedBuild,
+            lastCheck: activity.lastCheck.map { $0.formatted(date: .abbreviated, time: .shortened) }, enabled: isEnabled)
     }
+
+    static var statusLine: String { status.text }
 
     static func setEnabled(_ on: Bool) {
         UserDefaults.standard.set(on, forKey: defaultsKey)
@@ -189,6 +190,7 @@ enum AutoUpdater {
         guard destination(logFailure: true) != nil else { return }
         let prep = await prepare(wait: true)
         lastCheck = Date()
+        UpdateActivity.shared.lastCheck = lastCheck
         switch prep {
         case .current:
             logReason(.notNewer, build: Updater.installedBuild)
@@ -693,7 +695,8 @@ enum AutoUpdater {
     }
 
     private static func logReason(_ reason: AutoUpdateReason, build: Int) {
-        lastErrorLine = "Last update check: \(reason.rawValue)."
+        UpdateActivity.shared.lastReason = reason
+        UpdateActivity.shared.lastReasonBuild = build
         logLine(reason, build: build)
     }
 

@@ -96,6 +96,128 @@ final class AlertPollTests: XCTestCase {
         XCTAssertEqual(due(at: start, cities: [nyc], notify: [nyc], reports: [nyc.id: old], loading: [chicago.id]), ["New York"])
     }
 
+    // MARK: What is on screen (audit item 3)
+
+    private func shown(at now: Date, cities: [WeatherLocation], notify: [WeatherLocation] = [], prefs: NotificationPrefs? = nil,
+                       authorized: Bool = true, menuBar: WeatherLocation? = nil, viewed: WeatherLocation? = nil,
+                       windowVisible: Bool = false, reports: [String: WeatherReport], lastAsked: [String: Date] = [:],
+                       loading: Set<String> = []) -> [String] {
+        Poll.displayDue(now: now, cities: cities, notifyIDs: Set(notify.map(\.id)), prefs: prefs ?? warningsOn,
+                        authorized: authorized, menuBarID: menuBar?.id, viewedID: viewed?.id, windowVisible: windowVisible,
+                        reports: reports, lastAsked: lastAsked, loading: loading).map(\.name)
+    }
+
+    private func town(_ index: Int) -> WeatherLocation {
+        WeatherLocation(name: "Town \(index)", region: "Kansas", country: "United States",
+                        coordinate: Coordinate(latitude: 38.0 + Double(index) * 0.05, longitude: -98.0),
+                        timeZoneIdentifier: "America/Chicago", countryCode: "US")
+    }
+
+    /// The widget and the dropdown show the menu-bar city's warnings whether or not macOS lets Skyline notify.
+    func testTheMenuBarCityIsAskedAboutWithoutNotificationPermission() {
+        let old = AlertCheck.checked(start.addingTimeInterval(-3600))
+        let reports: [String: WeatherReport] = [nyc.id: report(nyc, check: old), chicago.id: report(chicago, check: old)]
+        let cities: [WeatherLocation] = [nyc, chicago]
+        // Refused by macOS, and the switch off: `due` asks for nothing, as it always has.
+        XCTAssertEqual(due(at: start, cities: cities, notify: [nyc, chicago], authorized: false, reports: reports), [])
+        XCTAssertEqual(shown(at: start, cities: cities, notify: [nyc, chicago], authorized: false, menuBar: nyc, reports: reports), ["New York"])
+        XCTAssertEqual(shown(at: start, cities: cities, prefs: NotificationPrefs(), menuBar: chicago, reports: reports), ["Chicago"])
+        XCTAssertEqual(shown(at: start, cities: cities, prefs: NotificationPrefs(), authorized: false, reports: reports), [],
+                       "no menu-bar city, no window: nothing on screen to keep fresh")
+    }
+
+    func testTheCityBeingLookedAtIsAskedAboutToo() {
+        let old = AlertCheck.checked(start.addingTimeInterval(-3600))
+        let reports: [String: WeatherReport] = [nyc.id: report(nyc, check: old), chicago.id: report(chicago, check: old),
+                                                london.id: report(london, check: .notCovered)]
+        let cities: [WeatherLocation] = [nyc, chicago, london]
+        XCTAssertEqual(shown(at: start, cities: cities, authorized: false, menuBar: nyc, viewed: chicago, windowVisible: true, reports: reports),
+                       ["New York", "Chicago"])
+        XCTAssertEqual(shown(at: start, cities: cities, authorized: false, menuBar: nyc, viewed: nyc, windowVisible: true,
+                             reports: reports, lastAsked: [chicago.id: start.addingTimeInterval(-60)]),
+                       ["New York"], "one city in both roles is asked about once")
+        XCTAssertEqual(shown(at: start, cities: cities, authorized: false, menuBar: london, viewed: london, reports: reports), [],
+                       "NWS issues nothing for London, on screen or not")
+    }
+
+    /// With warnings on and allowed, the cities that notify are asked about exactly as `due` asks.
+    func testNotifyingCitiesKeepTheirPace() {
+        let old = AlertCheck.checked(start.addingTimeInterval(-Poll.recent))
+        let reports: [String: WeatherReport] = [nyc.id: report(nyc, check: old), chicago.id: report(chicago, check: old)]
+        let cities: [WeatherLocation] = [nyc, chicago]
+        XCTAssertEqual(shown(at: start, cities: cities, notify: [nyc, chicago], reports: reports),
+                       due(at: start, cities: cities, notify: [nyc, chicago], reports: reports))
+        XCTAssertEqual(shown(at: start, cities: cities, notify: [chicago], reports: reports), ["Chicago"])
+        XCTAssertEqual(shown(at: start, cities: cities, notify: [chicago], reports: reports, loading: [chicago.id]), [])
+    }
+
+    func testAFastCityJustCheckedIsNotAskedAgain() {
+        func asked(_ secondsAgo: TimeInterval) -> [String] {
+            shown(at: start, cities: [nyc], authorized: false, menuBar: nyc,
+                  reports: [nyc.id: report(nyc, check: .checked(start.addingTimeInterval(-secondsAgo)))])
+        }
+        XCTAssertEqual(asked(5), [])
+        XCTAssertEqual(asked(Poll.recent - 1), [])
+        XCTAssertEqual(asked(Poll.recent), ["New York"])
+    }
+
+    /// The rest of the list is only kept fresh while its badges are on screen, and at a third of the pace.
+    func testOtherCitiesAreAskedAboutSlowlyAndOnlyWhileTheWindowShows() {
+        func asked(_ secondsAgo: TimeInterval, windowVisible: Bool) -> [String] {
+            shown(at: start, cities: [nyc, chicago], authorized: false, menuBar: nyc, windowVisible: windowVisible,
+                  reports: [nyc.id: report(nyc, check: .checked(start.addingTimeInterval(-10))),
+                            chicago.id: report(chicago, check: .checked(start.addingTimeInterval(-secondsAgo)))])
+        }
+        XCTAssertEqual(asked(3600, windowVisible: false), [], "nobody can see Chicago's badge")
+        XCTAssertEqual(asked(Poll.recent, windowVisible: true), [], "the fast pace isn't for it")
+        XCTAssertEqual(asked(Poll.slowRecent - 1, windowVisible: true), [])
+        XCTAssertEqual(asked(Poll.slowRecent, windowVisible: true), ["Chicago"])
+        // Every third pass, and never slower than about ten minutes.
+        XCTAssertGreaterThan(Poll.slowRecent, 2 * Poll.interval)
+        XCTAssertLessThanOrEqual(Poll.slowRecent, 3 * Poll.interval)
+        XCTAssertLessThanOrEqual(Poll.slowRecent + Poll.interval, 12 * 60)
+    }
+
+    /// Sixteen saved cities are never asked about in one burst: a few each pass, the longest unasked first.
+    func testALongListIsSpreadOverSeveralPasses() {
+        let towns: [WeatherLocation] = (0..<16).map(town)
+        XCTAssertTrue(towns.allSatisfy(\.isLikelyInNWSCoverage))
+        var checked: [String: Date] = [:]
+        for (index, city) in towns.enumerated() { checked[city.id] = start.addingTimeInterval(-3600 - Double(index)) }
+        func reports() -> [String: WeatherReport] {
+            var out: [String: WeatherReport] = [:]
+            for city in towns { out[city.id] = report(city, check: .checked(checked[city.id] ?? start)) }
+            return out
+        }
+        let first: [String] = shown(at: start, cities: towns, authorized: false, menuBar: towns[0], windowVisible: true, reports: reports())
+        XCTAssertEqual(first.count, 1 + Poll.slowBatch)
+        XCTAssertEqual(first.first, "Town 0", "the menu-bar city leads, at its own pace")
+        XCTAssertEqual(Array(first.dropFirst()), (0..<Poll.slowBatch).map { "Town \(15 - $0)" }, "then the ones unasked longest")
+
+        // An hour of passes: no pass asks about more than the menu-bar city and one batch, every city is asked
+        // about, and none is asked about more often than its pace allows.
+        var asks: [String: [Date]] = [:]
+        var now = start
+        while now < start.addingTimeInterval(3600) {
+            let names: [String] = shown(at: now, cities: towns, authorized: false, menuBar: towns[0], windowVisible: true, reports: reports())
+            XCTAssertLessThanOrEqual(names.count, 1 + Poll.slowBatch)
+            for name in names {
+                asks[name, default: []].append(now)
+                if let city = towns.first(where: { $0.name == name }) { checked[city.id] = now }
+            }
+            now = now.addingTimeInterval(Poll.interval)
+        }
+        XCTAssertEqual(asks.count, 16)
+        for (name, times) in asks where name != "Town 0" {
+            let gaps: [TimeInterval] = zip(times, times.dropFirst()).map { $1.timeIntervalSince($0) }
+            XCTAssertTrue(gaps.allSatisfy { $0 >= Poll.slowRecent }, "\(name): \(gaps)")
+            XCTAssertTrue(gaps.allSatisfy { $0 <= 15 * 60 }, "\(name): \(gaps)")
+        }
+        let total: Int = asks.values.reduce(0) { $0 + $1.count }
+        // The menu-bar city every pass (20), and fifteen others about every nine minutes.
+        XCTAssertLessThanOrEqual(total, 20 + 15 * 7, "about two requests a minute at the very most")
+    }
+
     func testWarningsJustDownloadedAreNotAskedForAgain() {
         func asked(_ secondsAgo: TimeInterval) -> [String] {
             due(at: start, cities: [nyc], notify: [nyc],
@@ -263,15 +385,17 @@ final class AlertPollTests: XCTestCase {
                                check: .checked(pass), now: pass)
         XCTAssertEqual(NotificationPlanner.planAlerts(both, locationName: "New York", prefs: prefs, state: &state, now: pass,
                                                       timeZone: ny, timeLabel: timeLabel).map(\.alertID), ["storm"])
-        // Quiet hours hold back all but extreme warnings, from the pass as from a full refresh.
+        // Quiet hours let Severe and Extreme warnings through, from the pass as from a full refresh. An advisory waits.
         let night = start.addingTimeInterval(14 * 3600) // 11:30 PM
         var nightState = NotificationState()
         let atNight = Poll.merged(report(nyc, check: .checked(night.addingTimeInterval(-200)), madeAt: night.addingTimeInterval(-200)),
                                   alerts: [warning("storm", .severe, event: "Severe Thunderstorm Warning", ends: night.addingTimeInterval(3600)),
+                                           warning("advisory", .moderate, event: "Wind Advisory", ends: night.addingTimeInterval(3600)),
                                            warning("tornado", .extreme, ends: night.addingTimeInterval(3600))],
                                   check: .checked(night), now: night)
-        XCTAssertEqual(NotificationPlanner.planAlerts(atNight, locationName: "New York", prefs: prefs, state: &nightState, now: night,
-                                                      timeZone: ny, timeLabel: timeLabel).map(\.alertID), ["tornado"])
+        var everything = prefs; everything.minimumSeverity = .minor
+        XCTAssertEqual(NotificationPlanner.planAlerts(atNight, locationName: "New York", prefs: everything, state: &nightState, now: night,
+                                                      timeZone: ny, timeLabel: timeLabel).map(\.alertID), ["tornado", "storm"])
         // Switched off, the planner sends nothing (and the pass wouldn't have run).
         prefs.alerts = false
         var offState = NotificationState()

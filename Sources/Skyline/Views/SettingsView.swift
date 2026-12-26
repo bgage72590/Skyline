@@ -198,7 +198,7 @@ struct NotificationSettings: View {
         } header: {
             Text("Notifications")
         } footer: {
-            Text("Weather warnings are checked every few minutes. Rain notices use the 15-minute nowcast, and Rain overnight sends one evening notice (6–10 PM) if rain or snow is likely before morning. Quiet hours hold back everything except extreme warnings, and the morning briefing comes for the menu-bar city.")
+            Text("Weather warnings are checked every few minutes. Rain notices use the 15-minute nowcast, and Rain overnight sends one evening notice (6–10 PM) if rain or snow is likely before morning. Quiet hours hold back everything except Severe and Extreme warnings, which still come through at night. A macOS Focus can silence those too unless Skyline is allowed in it. The morning briefing comes for the menu-bar city.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .sheet(isPresented: $showCitiesSheet) {
@@ -355,8 +355,11 @@ struct AutomaticUpdateRow: View {
     var body: some View {
         Toggle("Install updates automatically", isOn: $automatic)
             .onChange(of: automatic) { _, on in AutoUpdater.setEnabled(on) }
-        Text(updates.failure ?? AutoUpdater.statusLine)
-            .font(.caption).foregroundStyle(updates.failure == nil ? Color.secondary : Color.orange)
+        // A sentence, never a reason code (`AutoUpdateStatus`). A real failure keeps its own orange line.
+        let status = AutoUpdater.status
+        Text(updates.failure ?? status.text)
+            .font(.caption)
+            .foregroundStyle(updates.failure != nil || status.tone == .problem ? Color.orange : Color.secondary)
         Button(updates.busyTitle ?? "Update Skyline…") { UpdateAlerts.check() }
             .disabled(updates.isPending)
     }

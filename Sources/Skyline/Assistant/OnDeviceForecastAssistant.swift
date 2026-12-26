@@ -82,6 +82,13 @@ private actor OnDeviceSessionCache {
         }
         return LanguageModelSession(instructions: Instructions { "\(AskRisk.instructions)" })
     }
+
+    /// Gets the next pair of sessions ready once a question has used one, so a second question doesn't pay for
+    /// loading again. A session is single-turn and is never reused: each question still starts from the
+    /// instructions alone.
+    func restock() {
+        prewarm()
+    }
 }
 
 @available(macOS 26.0, *)
@@ -96,9 +103,15 @@ struct OnDeviceForecastAssistant: ForecastAssistantProvider {
         await OnDeviceSessionCache.shared.prewarm()
     }
 
+    /// Runs after an answer (or a failure), off to the side: nothing waits for it.
+    private static func restock() {
+        Task.detached(priority: .utility) { await OnDeviceSessionCache.shared.restock() }
+    }
+
     /// The model picks from fixed choices, so there is no sentence of its own to check. Skyline writes the answer.
     func read(_ question: String) async throws -> AskReading {
         let session = await OnDeviceSessionCache.shared.takeReadingSession()
+        defer { Self.restock() }
         let needs = try await session.respond(to: Prompt { "\(question)" }, generating: Needs.self,
                                               options: GenerationOptions(sampling: .greedy)).content
         return AskReading(subject: .init(rawValue: needs.subject) ?? .other, isOutdoors: needs.isOutdoors, needsCalm: needs.needsCalm,
@@ -107,6 +120,7 @@ struct OnDeviceForecastAssistant: ForecastAssistantProvider {
 
     func risk(_ question: String) async throws -> AskRisk {
         let session = await OnDeviceSessionCache.shared.takeRiskSession()
+        defer { Self.restock() }
         return .init(rawValue: try await session.respond(to: Prompt { "\(question)" }, generating: Look.self,
                                                          options: GenerationOptions(sampling: .greedy)).content.kind) ?? .danger
     }

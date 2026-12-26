@@ -5,9 +5,12 @@ import SkylineCore
 /// Dark sky gradient matching the app's look (day/night, rain darker).
 struct WidgetSky: View {
     let snapshot: WidgetSnapshot?
+    /// The entry's time. The sky follows the same "now" as the header (`WidgetSnapshot.nowHour`).
+    var date = Date()
     var body: some View {
-        let night = !(snapshot?.isDay ?? true)
-        let wet = snapshot?.condition.isPrecipitation ?? false
+        let current = snapshot?.nowHour(at: date)
+        let night = !(current?.isDay ?? true)
+        let wet = current.map { WeatherCondition(wmoCode: $0.weatherCode).isPrecipitation } ?? false
         LinearGradient(colors: night ? [Color(red: 0.05, green: 0.08, blue: 0.20), Color(red: 0.10, green: 0.14, blue: 0.30)]
                        : wet ? [Color(red: 0.25, green: 0.31, blue: 0.40), Color(red: 0.36, green: 0.43, blue: 0.52)]
                        : [Color(red: 0.16, green: 0.42, blue: 0.78), Color(red: 0.40, green: 0.64, blue: 0.92)],
@@ -40,12 +43,16 @@ struct SkylineWidgetView: View {
     }
 
     private func header(_ s: WidgetSnapshot, big: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
+        // The same "now" as the strip's first column: the snapshot's reading for its first hour, then the
+        // forecast for the hour under way. The two used to disagree once the data was an hour old.
+        let current = s.nowHour(at: entry.date)
+        let condition = WeatherCondition(wmoCode: current.weatherCode)
+        return VStack(alignment: .leading, spacing: 1) {
             Text(s.locationName).font(.headline).lineLimit(1)
-            Text(s.units.temperatureString(s.temperature)).font(.system(size: big, weight: .light)).minimumScaleFactor(0.6)
+            Text(s.units.temperatureString(current.temperature)).font(.system(size: big, weight: .light)).minimumScaleFactor(0.6)
             HStack(spacing: 4) {
-                Image(systemName: s.condition.symbolName(isDay: s.isDay)).symbolRenderingMode(.multicolor)
-                Text(s.condition.description).lineLimit(1)
+                Image(systemName: condition.symbolName(isDay: current.isDay)).symbolRenderingMode(.multicolor)
+                Text(condition.description).lineLimit(1)
             }
             .font(.caption.weight(.medium))
             if let hl = s.highLow(at: entry.date) {

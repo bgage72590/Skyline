@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import SkylineCore
 
 /// The menu-bar icon Skyline draws itself. `MenuBarLabel` still renders the image; this puts it
@@ -69,6 +70,9 @@ final class MenuBarController: NSObject {
     private var clickGeneration = 0
     private var iconPress = DropdownIconPress()
     private var iconMonitor: Any?
+    /// What the item last told VoiceOver and its tooltip, and which watch on the store is the current one.
+    private var spokenLabel: String?
+    private var spokenGeneration = 0
 
     @MainActor
     func install() {
@@ -80,8 +84,8 @@ final class MenuBarController: NSObject {
         guard let button = item.button else { return }
         button.identifier = MenuBarStatusID.button
         button.imagePosition = .imageOnly
-        button.setAccessibilityLabel("Skyline")
-        button.toolTip = "Skyline"
+        button.setAccessibilityLabel(MenuBarSpokenLabel.appName)
+        button.toolTip = MenuBarSpokenLabel.appName
         installClick(item, button)
         applyIcon(IntentStore.shared?.menuBarImage)
         MenuBarIcon.apply = { [weak self] image in
@@ -98,6 +102,40 @@ final class MenuBarController: NSObject {
         } else {
             button?.image = NSImage(systemSymbolName: "cloud.sun", accessibilityDescription: "Skyline")
         }
+        trackSpokenLabel()
+    }
+
+    /// Keeps the tooltip and the VoiceOver label saying what the item shows: "Skyline — 42°F in New York, Partly
+    /// Cloudy", and the most severe warning in force. The temperature is drawn into the image, so without this
+    /// both said only "Skyline".
+    ///
+    /// Called whenever the icon is drawn, and again by itself when the city, the condition, the units or the
+    /// warnings change under the same icon. Observation fires once per watch, so each change sets a new one,
+    /// and an older watch that fires late is ignored.
+    @MainActor
+    private func trackSpokenLabel() {
+        spokenGeneration &+= 1
+        let generation = spokenGeneration
+        let text = withObservationTracking {
+            Self.spokenText(IntentStore.shared)
+        } onChange: { [weak self] in
+            // After the change has landed (onChange runs just before it), and on the main actor.
+            Task { @MainActor [weak self] in
+                guard let self, self.spokenGeneration == generation else { return }
+                self.trackSpokenLabel()
+            }
+        }
+        guard text != spokenLabel else { return }
+        spokenLabel = text
+        item?.button?.setAccessibilityLabel(text)
+        item?.button?.toolTip = text
+    }
+
+    @MainActor
+    private static func spokenText(_ store: WeatherStore?) -> String {
+        guard let store, let location = store.menuBarLocation else { return MenuBarSpokenLabel.appName }
+        return MenuBarSpokenLabel.text(report: store.menuBarReport, city: IntentStore.name(location), units: store.units,
+                                       isStale: store.menuBarLabelSpec?.dimmed == true)
     }
 
     func hasExpandedSession() -> Bool { currentSession() != nil }

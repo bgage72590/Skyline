@@ -936,7 +936,10 @@ public extension ForecastAssistantProvider {
 
 public enum ForecastAssistantSession {
     /// `earlier` is what this person already asked about this place, oldest first, so "what about Thursday?" has something to follow.
-    /// `patience` is how long to wait for the model. It usually needs a second or two, and longer the first time.
+    /// `patience` is how long to wait for the model over the whole question: reading it and the second look share the
+    /// one wait, so a slow Mac keeps a person waiting once and not twice. It usually needs a second or two, and longer
+    /// the first time. A slow read still leaves the second look `secondLookShare(of:)`, because a go-ahead nobody
+    /// had time to check is withheld.
     ///
     /// Skyline's own answer comes first, and for most questions that is the whole of it, so it's the same on a Mac with
     /// no model to ask. The model only helps with a question the rules don't know, and with the second look.
@@ -954,10 +957,11 @@ public enum ForecastAssistantSession {
         // Most questions end here, settled by the forecast itself, without asking whether this Mac has a model.
         guard !isSettled || replies.needsSecondLook(turn.text) else { return .answered(turn, provider: nil) }
         let (provider, missing) = choose(preference, among: providers)
+        let deadline = ContinuousClock.now + patience
         var helped = false
         if !isSettled {
             // The model helps with the plans no rule knows about.
-            if let provider, let reading = await model(within: patience, { try await provider.read(AskReading.prompt(trimmed)) }) {
+            if let provider, let reading = await model(until: deadline, { try await provider.read(AskReading.prompt(trimmed)) }) {
                 turn = ForecastAssistantTurn(text: replies.answer(reading).text, grounded: true)
                 helped = true
             } else {
@@ -969,11 +973,20 @@ public enum ForecastAssistantSession {
         // with no model there is nobody to take it.
         if replies.needsSecondLook(turn.text) {
             var risk: AskRisk?
-            if let provider { risk = await model(within: patience) { try await provider.risk(AskRisk.prompt(trimmed, after: earlier.last)) } }
+            if let provider {
+                let limit = max(deadline, ContinuousClock.now + secondLookShare(of: patience))
+                risk = await model(until: limit) { try await provider.risk(AskRisk.prompt(trimmed, after: earlier.last)) }
+            }
             helped = helped || risk != nil
             if risk != .ordinary { turn.text = replies.withoutGoAhead(turn.text, risk) }
         }
         return .answered(turn, provider: helped ? provider?.kind : nil)
+    }
+
+    /// The least the second look is given when reading the question used up the wait: a quarter of it, and never more
+    /// than two seconds. So the longest anyone waits is ten seconds, where two full waits came to sixteen.
+    public static func secondLookShare(of patience: Duration) -> Duration {
+        min(patience / 4, .seconds(2))
     }
 
     /// Gets the model ready while the person is still typing. The first question it reads would otherwise spend most of
@@ -997,11 +1010,13 @@ public enum ForecastAssistantSession {
 
     /// What the model says, or nil when it fails or takes too long. A stuck model is left behind, because waiting for it
     /// to stop would still be waiting.
-    private static func model<Answer: Sendable>(within limit: Duration, _ ask: @escaping @Sendable () async throws -> Answer) async -> Answer? {
+    private static func model<Answer: Sendable>(until limit: ContinuousClock.Instant,
+                                                _ ask: @escaping @Sendable () async throws -> Answer) async -> Answer? {
+        guard limit > .now else { return nil }
         let (results, inbox) = AsyncStream.makeStream(of: Answer?.self)
         let work = Task { inbox.yield(try? await ask()) }
         let alarm = Task {
-            try? await Task.sleep(for: limit)
+            try? await Task.sleep(until: limit, clock: .continuous)
             inbox.yield(nil)
         }
         defer {

@@ -22,6 +22,12 @@ final class UpdateActivity {
     /// Why the last automatic update didn't go in. The dropdown and Settings show it, because an alert would stop the next one.
     var failure: String?
 
+    /// How the last update check ended, the build it was about, and when the feed was last read. Settings turns
+    /// these into a sentence (`AutoUpdateStatus`), and reads them here so the row changes when they do.
+    var lastReason: AutoUpdateReason?
+    var lastReasonBuild = 0
+    var lastCheck: Date?
+
     var isPending: Bool { phase != .idle }
 
     /// What the update button says while a build is downloading or going in. Nil the rest of the time, so idle menu titles stay put.

@@ -83,7 +83,8 @@ public struct PlannedNotification: Equatable, Sendable {
     public var body: String
     public var locationID: String
     public var alertID: String?
-    /// Delivered even in quiet hours / Focus where allowed (extreme warnings only).
+    /// Marked time-sensitive for macOS (extreme warnings only). Quiet hours are a separate rule:
+    /// `NotificationPlanner.breaksQuietHours`.
     public var timeSensitive = false
 }
 
@@ -131,6 +132,23 @@ public enum NotificationPlanner {
         alert.severity == .unknown ? .minor : alert.severity
     }
 
+    /// Whether a warning is sent during quiet hours instead of waiting for the morning.
+    ///
+    /// Extreme always is. Severe is too: a Severe Thunderstorm or Flash Flood Warning at 2 AM is over by 7.
+    /// The one exception is a Severe message NWS marks as about the future or the past (a Winter Storm or
+    /// Hurricane Watch, days ahead), which loses nothing by waiting. Moderate and Minor always wait.
+    public static func breaksQuietHours(_ alert: WeatherAlert) -> Bool {
+        switch alert.severity {
+        case .extreme:
+            return true
+        case .severe:
+            let urgency = alert.urgency?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return urgency != "future" && urgency != "past"
+        case .moderate, .minor, .unknown:
+            return false
+        }
+    }
+
     /// Don't repeat a rain notification of the same kind within this long.
     public static let rainRepeatAfter: TimeInterval = 2 * 3600
 
@@ -172,8 +190,8 @@ public enum NotificationPlanner {
                     for k in keys { state.alerts[k] = max(state.alerts[k] ?? until, until) }
                     continue
                 }
-                // Quiet hours hold back all but extreme warnings; held ones go out after, if still active.
-                if quiet && alert.severity < .extreme { continue }
+                // Quiet hours hold back advisories and watches; held ones go out after, if still active.
+                if quiet && !breaksQuietHours(alert) { continue }
                 var body = alert.headline ?? alert.areaDescription ?? alert.event
                 // NWS headlines usually say "until …" already; don't say it twice (QA batch 4).
                 if let end = alert.endTime, !body.localizedCaseInsensitiveContains("until") {
