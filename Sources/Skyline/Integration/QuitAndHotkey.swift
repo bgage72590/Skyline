@@ -263,6 +263,18 @@ enum GlobalHotkey {
         return withAction ?? any
     }
 
+    /// macOS 27 can put a replica of the status button on each display. Every one of them is the icon.
+    static func statusWindowFrames() -> [NSRect] {
+        var frames: [NSRect] = []
+        for w in NSApp.windows where w.className == "NSStatusBarWindow" {
+            guard let b = find(in: w.contentView) else { continue }
+            if b.identifier == MenuBarStatusID.button || b.identifier == nil || b.target === MenuBarController.shared {
+                frames.append(w.frame)
+            }
+        }
+        return frames
+    }
+
     private static func find(in view: NSView?) -> NSStatusBarButton? {
         guard let view else { return nil }
         if let b = view as? NSStatusBarButton { return b }

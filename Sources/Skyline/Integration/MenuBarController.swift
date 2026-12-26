@@ -1,4 +1,5 @@
 import AppKit
+import os
 import Observation
 import SkylineCore
 
@@ -17,46 +18,58 @@ enum MenuBarStatusID {
 /// against the macOS 26 SDK.
 @MainActor
 enum MenuBarActions {
-    static var state = DropdownPresentation.closed
-    private static var endGate = DropdownEndGate.idle
-    private static var handling = false
+    static let lifecycle: DropdownLifecycle<NSObject> = {
+        let lifecycle = DropdownLifecycle<NSObject>()
+        lifecycle.systemSession = { MenuBarController.shared.currentSession() }
+        lifecycle.isPanelVisible = { GlobalHotkey.isPanelOpen }
+        lifecycle.showPanel = { GlobalHotkey.showPanel() }
+        lifecycle.hidePanel = { GlobalHotkey.hidePanel() }
+        lifecycle.cancelSession = { MenuBarController.shared.cancelExpandedSession($0) }
+        lifecycle.panelShown = {
+            MenuBarController.shared.removeRecoveryMonitors()
+            MenuBarController.shared.dropdownShown()
+        }
+        lifecycle.panelHidden = { MenuBarController.shared.dropdownHidden() }
+        lifecycle.transitionFinished = {
+            MenuBarController.shared.updateRecoveryMonitors()
+            scheduleReconciliation()
+        }
+        lifecycle.log = { event in
+            switch event {
+            case .sessionBegan:
+                menuLog.info("expanded session began")
+            case .sessionEnded(let ignored):
+                menuLog.info("expanded session ended, ignored=\(ignored, privacy: .public)")
+            case .reentrant(let event):
+                menuLog.info("reentrant dropdown event: \(String(describing: event), privacy: .public)")
+            case .recovery(let reason):
+                menuLog.info("dropdown recovery: \(reason, privacy: .public)")
+            }
+        }
+        return lifecycle
+    }()
+
+    static let menuLog = Logger(subsystem: SkylineLog.subsystem, category: "menubar")
+    private static var reconciliationScheduled = false
+
+    static var state: DropdownPresentation { lifecycle.state }
 
     static func perform(_ event: DropdownPresentation.Event) {
-        if handling {
-            // A hide resigns key, which asks to close again. Fold the state and do not cancel twice.
-            state = DropdownPresentation.handle(state, event, panelVisible: false).0
-            return
-        }
-        handling = true
-        defer { handling = false }
-        let visible = GlobalHotkey.isPanelOpen
-        let (next, commands) = DropdownPresentation.handle(state, event, panelVisible: visible)
-        state = next
-        for command in commands {
-            switch command {
-            case .show:
-                if !GlobalHotkey.showPanel() { state.open = false } else if !visible { MenuBarController.shared.dropdownShown() }
-            case .hide:
-                GlobalHotkey.hidePanel()
-                MenuBarController.shared.dropdownHidden()
-            case .cancelSession:
-                // Count the cancel before invoking it: a synchronous did-end must be ignored,
-                // or it hides a panel this same call is about to show.
-                if MenuBarController.shared.hasExpandedSession() {
-                    endGate.noteOwnCancel()
-                    MenuBarController.shared.cancelExpandedSession()
-                }
-            }
+        lifecycle.perform(event)
+    }
+
+    static func scheduleReconciliation() {
+        guard !reconciliationScheduled else { return }
+        reconciliationScheduled = true
+        Task { @MainActor in
+            reconciliationScheduled = false
+            reconcile()
         }
     }
 
-    static func systemDidEnd() {
-        switch endGate.receiveSystemEnd() {
-        case .ignore:
-            state.session = false
-        case .deliver:
-            perform(.sessionEnded)
-        }
+    static func reconcile() {
+        lifecycle.reconcile()
+        MenuBarController.shared.updateRecoveryMonitors()
     }
 }
 
@@ -70,6 +83,10 @@ final class MenuBarController: NSObject {
     private var clickGeneration = 0
     private var iconPress = DropdownIconPress()
     private var iconMonitor: Any?
+    private var localIconMonitor: Any?
+    private var recoveryMonitors: [Any] = []
+    private var recoveryPressed = false
+    private var systemObservers: [(NotificationCenter, NSObjectProtocol)] = []
     /// What the item last told VoiceOver and its tooltip, and which watch on the store is the current one.
     private var spokenLabel: String?
     private var spokenGeneration = 0
@@ -87,6 +104,7 @@ final class MenuBarController: NSObject {
         button.setAccessibilityLabel(MenuBarSpokenLabel.appName)
         button.toolTip = MenuBarSpokenLabel.appName
         installClick(item, button)
+        installSystemObservers()
         applyIcon(IntentStore.shared?.menuBarImage)
         MenuBarIcon.apply = { [weak self] image in
             self?.applyIcon(image)
@@ -138,10 +156,7 @@ final class MenuBarController: NSObject {
                                        isStale: store.menuBarLabelSpec?.dimmed == true)
     }
 
-    func hasExpandedSession() -> Bool { currentSession() != nil }
-
-    func cancelExpandedSession() {
-        guard let session = currentSession() else { return }
+    fileprivate func cancelExpandedSession(_ session: NSObject) {
         let cancel = NSSelectorFromString("cancel")
         guard session.responds(to: cancel) else { return }
         _ = session.perform(cancel)
@@ -153,39 +168,133 @@ final class MenuBarController: NSObject {
             _ = item.perform(setter, with: self)
             usesExpandedSession = true
         }
-        // On macOS 27 the session delegate opens the panel, and `dropdownShown` watches for the click
+        // On macOS 27 the session delegate opens the panel, and the controller watches for the click
         // that closes it. The action is still set for keyboard navigation (Return), and in case a later
         // macOS delivers the closing click here. The opening click's action is dropped (clickGeneration).
         button.target = self
         button.action = #selector(statusClicked)
     }
 
-    /// macOS 27 tells Skyline nothing when the icon is clicked with the dropdown open (`DropdownIconPress`),
+    @MainActor
+    private func installSystemObservers() {
+        let workspace = NSWorkspace.shared.notificationCenter
+        observe(workspace, NSWorkspace.willSleepNotification) { MenuBarActions.perform(.userClose) }
+        observe(workspace, NSWorkspace.activeSpaceDidChangeNotification) { MenuBarActions.perform(.userClose) }
+        observe(workspace, NSWorkspace.didWakeNotification) {
+            MenuBarActions.menuLog.info("dropdown recovery: wake")
+            MenuBarActions.reconcile()
+        }
+        observe(NotificationCenter.default, NSApplication.didChangeScreenParametersNotification) {
+            if GlobalHotkey.isPanelOpen {
+                if NSScreen.screens.isEmpty || !GlobalHotkey.reanchor() {
+                    MenuBarActions.menuLog.info("dropdown recovery: screen change closed dropdown")
+                    MenuBarActions.perform(.userClose)
+                }
+            } else {
+                MenuBarActions.reconcile()
+            }
+        }
+    }
+
+    @MainActor
+    private func observe(_ center: NotificationCenter, _ name: Notification.Name,
+                         _ action: @escaping @MainActor @Sendable () -> Void) {
+        let token = center.addObserver(forName: name, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { action() }
+        }
+        systemObservers.append((center, token))
+    }
+
+    /// macOS 27 tells Skyline nothing when the icon is clicked with the dropdown open (DropdownIconPress),
     /// so watch for that click while it is open. Mouse events need no permission.
     @MainActor
     func dropdownShown() {
-        guard usesExpandedSession, iconMonitor == nil else { return }
+        guard usesExpandedSession, iconMonitor == nil, localIconMonitor == nil else { return }
         iconPress.shown(at: ProcessInfo.processInfo.systemUptime)
-        iconMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
-            // A global event has no window, so its location is already in screen coordinates.
-            let isDown = event.type == .leftMouseDown, began = event.timestamp, point = event.locationInWindow
-            MainActor.assumeIsolated { self?.iconMouse(isDown: isDown, began: began, point: point) }
-        }
+        let monitors = makeMouseMonitors(recovery: false)
+        iconMonitor = monitors.global
+        localIconMonitor = monitors.local
     }
 
     @MainActor
     func dropdownHidden() {
         if let iconMonitor { NSEvent.removeMonitor(iconMonitor) }
+        if let localIconMonitor { NSEvent.removeMonitor(localIconMonitor) }
         iconMonitor = nil
+        localIconMonitor = nil
         iconPress.hidden()
+    }
+
+    /// Exists only while the dropdown is closed and macOS still holds a stale session.
+    @MainActor
+    func updateRecoveryMonitors() {
+        guard usesExpandedSession, MenuBarActions.lifecycle.hasStaleSession else {
+            removeRecoveryMonitors()
+            return
+        }
+        guard recoveryMonitors.isEmpty else { return }
+        recoveryPressed = false
+        let monitors = makeMouseMonitors(recovery: true)
+        if let global = monitors.global { recoveryMonitors.append(global) }
+        if let local = monitors.local { recoveryMonitors.append(local) }
+    }
+
+    @MainActor
+    func removeRecoveryMonitors() {
+        for monitor in recoveryMonitors { NSEvent.removeMonitor(monitor) }
+        recoveryMonitors.removeAll()
+        recoveryPressed = false
+    }
+
+    @MainActor
+    private func makeMouseMonitors(recovery: Bool) -> (global: Any?, local: Any?) {
+        let global = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
+            // A global event has no window, so its location is already in screen coordinates.
+            let isDown = event.type == .leftMouseDown, began = event.timestamp, point = event.locationInWindow
+            MainActor.assumeIsolated { self?.monitoredMouse(recovery: recovery, isDown: isDown, began: began, point: point) }
+        }
+        let local = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
+            let isDown = event.type == .leftMouseDown, began = event.timestamp
+            let location = event.locationInWindow, windowNumber = event.windowNumber
+            MainActor.assumeIsolated {
+                let point: NSPoint
+                if windowNumber > 0, let window = NSApp.window(withWindowNumber: windowNumber) {
+                    point = window.convertPoint(toScreen: location)
+                } else {
+                    point = NSEvent.mouseLocation
+                }
+                self?.monitoredMouse(recovery: recovery, isDown: isDown, began: began, point: point)
+            }
+            return event
+        }
+        return (global, local)
+    }
+
+    @MainActor
+    private func monitoredMouse(recovery: Bool, isDown: Bool, began: TimeInterval, point: NSPoint) {
+        if recovery {
+            recoveryMouse(isDown: isDown, point: point)
+        } else {
+            iconMouse(isDown: isDown, began: began, point: point)
+        }
+    }
+
+    @MainActor
+    private func isOnIcon(_ point: NSPoint) -> Bool {
+        var frames = GlobalHotkey.statusWindowFrames()
+        if let primary = item?.button?.window?.frame, !frames.contains(primary) {
+            frames.append(primary)
+        }
+        return frames.contains { frame in
+            DropdownIconPress.isOnIcon(
+                x: point.x, y: point.y,
+                status: DropdownBox(x: frame.origin.x, y: frame.origin.y, width: frame.width, height: frame.height))
+        }
     }
 
     @MainActor
     private func iconMouse(isDown: Bool, began: TimeInterval, point: NSPoint) {
-        guard let frame = item?.button?.window?.frame else { return }
-        let onIcon = DropdownIconPress.isOnIcon(
-            x: point.x, y: point.y,
-            status: DropdownBox(x: frame.origin.x, y: frame.origin.y, width: frame.width, height: frame.height))
+        let onIcon = isOnIcon(point)
         if isDown {
             iconPress.mouseDown(at: began, onIcon: onIcon)
         } else if iconPress.mouseUp(onIcon: onIcon), GlobalHotkey.isPanelOpen {
@@ -193,7 +302,39 @@ final class MenuBarController: NSObject {
         }
     }
 
-    private func currentSession() -> NSObject? {
+    @MainActor
+    private func recoveryMouse(isDown: Bool, point: NSPoint) {
+        let onIcon = isOnIcon(point)
+        if isDown {
+            guard onIcon, !GlobalHotkey.isPanelOpen, MenuBarActions.lifecycle.hasStaleSession else {
+                recoveryPressed = false
+                return
+            }
+            MenuBarActions.lifecycle.recoverClosedClick()
+            recoveryPressed = true
+            return
+        }
+        let pressed = recoveryPressed
+        recoveryPressed = false
+        if pressed && onIcon { finishRecoveryClick() }
+    }
+
+    /// If macOS still holds the cancelled session after the click, open the dropdown ourselves.
+    /// Otherwise leave the click to macOS, which can now begin a normal session.
+    @MainActor
+    private func finishRecoveryClick() {
+        let generation = clickGeneration
+        Task { @MainActor [weak self] in
+            guard let self, self.clickGeneration == generation, !GlobalHotkey.isPanelOpen else { return }
+            if MenuBarActions.lifecycle.hasStaleSession {
+                MenuBarActions.menuLog.info("dropdown recovery: opening after stale session")
+                MenuBarActions.perform(.hotkey)
+            }
+            self.updateRecoveryMonitors()
+        }
+    }
+
+    fileprivate func currentSession() -> NSObject? {
         guard usesExpandedSession, let item else { return nil }
         let getter = NSSelectorFromString("expandedInterfaceSession")
         guard item.responds(to: getter) else { return nil }
@@ -208,10 +349,16 @@ final class MenuBarController: NSObject {
                 return
             }
             let generation = clickGeneration
+            let staleWhenClicked = !GlobalHotkey.isPanelOpen && MenuBarActions.lifecycle.hasStaleSession
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    guard let self, self.clickGeneration == generation, GlobalHotkey.isPanelOpen else { return }
-                    MenuBarActions.perform(.userClose)
+                    guard let self, self.clickGeneration == generation else { return }
+                    if GlobalHotkey.isPanelOpen {
+                        MenuBarActions.perform(.userClose)
+                    } else if staleWhenClicked, MenuBarActions.lifecycle.hasStaleSession {
+                        MenuBarActions.lifecycle.recoverClosedClick()
+                        self.finishRecoveryClick()
+                    }
                 }
             }
         }
@@ -222,7 +369,7 @@ final class MenuBarController: NSObject {
         MainActor.assumeIsolated {
             clickGeneration &+= 1
             let generation = clickGeneration
-            MenuBarActions.perform(.sessionBegan)
+            MenuBarActions.lifecycle.begin(session)
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, self.clickGeneration == generation else { return }
@@ -234,6 +381,6 @@ final class MenuBarController: NSObject {
 
     @objc(statusItemDidEndExpandedInterfaceSession:animated:)
     func statusItemDidEndExpandedInterfaceSession(_ statusItem: NSStatusItem, animated: Bool) {
-        MainActor.assumeIsolated { MenuBarActions.systemDidEnd() }
+        MainActor.assumeIsolated { MenuBarActions.lifecycle.systemDidEnd() }
     }
 }
