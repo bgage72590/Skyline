@@ -422,6 +422,9 @@ public struct WeatherReport: Codable, Hashable, Sendable {
     public var sourceNotice: String? = nil
     /// Whether the warnings could be checked. Nil on reports saved by older builds.
     public var alertCheck: AlertCheck? = nil
+    /// The official station reading "now" and the next hours were anchored to. Nil, and omitted, when there
+    /// was none young enough, and on reports saved by older builds.
+    public var officialObservation: OfficialObservationBadge? = nil
 
     /// False when an empty list doesn't mean there are no warnings.
     public var knowsAlerts: Bool {
@@ -561,7 +564,7 @@ extension WeatherReport {
         case location, fetchedAt, timeZoneIdentifier, current, hourly, daily, minutely, alerts
         case airQuality, sources, nwsOffice, dataAsOf, isOfflineFallback, forecastAsOf, fallbackCause
         case nwsGridID, earlierOutlook, severeOutlooks, modelSeries, forecastMode, winterStorm
-        case nwsAsOf, metAsOf, openMeteoDegraded, sourceNotice, alertCheck
+        case nwsAsOf, metAsOf, openMeteoDegraded, sourceNotice, alertCheck, officialObservation
     }
 
     public init(from decoder: Decoder) throws {
@@ -592,6 +595,7 @@ extension WeatherReport {
         openMeteoDegraded = try c.decodeIfPresent(Bool.self, forKey: .openMeteoDegraded)
         sourceNotice = try c.decodeIfPresent(String.self, forKey: .sourceNotice)
         alertCheck = (try? c.decodeIfPresent(AlertCheck.self, forKey: .alertCheck)) ?? nil
+        officialObservation = (try? c.decodeIfPresent(OfficialObservationBadge.self, forKey: .officialObservation)) ?? nil
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -622,6 +626,7 @@ extension WeatherReport {
         try c.encodeIfPresent(openMeteoDegraded, forKey: .openMeteoDegraded)
         try c.encodeIfPresent(sourceNotice, forKey: .sourceNotice)
         try c.encodeIfPresent(alertCheck, forKey: .alertCheck)
+        try c.encodeIfPresent(officialObservation, forKey: .officialObservation)
     }
 }
 
