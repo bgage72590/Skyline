@@ -70,9 +70,14 @@ public enum AccuracySync {
                 $0.r.issued != $1.r.issued ? $0.r.issued < $1.r.issued : tieKey($0) < tieKey($1)
             }
             // Same (location, valid, issue time): one record, models filled in from the other copies.
+            // So is the station, from a copy of the same reading: a Mac on a build from before a pair kept
+            // its station writes the file without it, and the id must survive that round trip.
             var first = sorted[0]
             for other in sorted.dropFirst() {
                 for (model, values) in other.r.f where first.r.f[model] == nil { first.r.f[model] = values }
+                if first.o.stationID == nil, other.o.stationID != nil, other.o.sameReading(as: first.o) {
+                    first.o.stationID = other.o.stationID
+                }
             }
             out.append(first)
         }
@@ -106,6 +111,10 @@ public enum AccuracySync {
     /// run counts once (earliest issue time and its values, later ones only fill missing models). One Mac's
     /// own issuances are >= 3 h apart, so they never collapse. Computed from the whole set every time, so
     /// it doesn't depend on merge order.
+    ///
+    /// The collapse reads whatever it is given. Where two Macs checked a city against two stations, the
+    /// other station's copies have to be taken out first (`TruthStation.filtered`,
+    /// `VerifiedHistory.collapsedForScoring(for:)`), or the earliest copy's station wins hour by hour.
     public static func collapsedForScoring(_ records: [VerifiedRecord]) -> [VerifiedRecord] {
         collapsedForScoring { yield in
             for v in records { yield(v) }
@@ -242,29 +251,48 @@ public struct AccuracyFile: Equatable, Sendable {
 
     // MARK: Wire format
 
-    /// {"v":1,"reset":{"g":gen,"at":epoch},"locs":[...],"models":[...],
+    /// {"v":1,"reset":{"g":gen,"at":epoch},"locs":[...],"models":[...],"stations":[...],
     ///  "g":[{"l":locIndex,"i":issuedEpoch,"r":[[validMinusIssued, obsT, obsW, obsWet, obsP,
-    ///                                           modelIndex, t, pop, p, w, modelIndex, ...], ...]}]}
+    ///                                           modelIndex, t, pop, p, w, modelIndex, ...], ...],
+    ///        "s":[stationIndex, ...]}]}
     /// Rows are grouped by issuance (one location/issue time shared by ~21 rows); location and model
     /// names are stored once. Values are kept at full precision (scores are unchanged); null = missing.
+    ///
+    /// `stations` and a group's `s` say which station each row's observation came from: one index into
+    /// `stations` per row of `r`, -1 for a row with none. Both are left out when no row has a station, so a
+    /// file of pairs from before the station was kept is written byte for byte as it was. The format number
+    /// stays 1: a build that doesn't know the two keys skips them and reads everything else.
     private struct Wire: Codable {
         var v: Int
         var reset: ResetWire?
         var w: Int64?
         var locs: [String]
         var models: [String]
+        var stations: [String]?
         var g: [Group?]
 
         struct ResetWire: Codable { var g: Int; var at: Int64 }
         /// Lenient (M3): a malformed group or row is skipped, never the whole file.
         struct Group: Codable {
             var l: Int; var i: Int64; var r: [[Double?]]
-            init(l: Int, i: Int64, r: [[Double?]]) { self.l = l; self.i = i; self.r = r }
+            /// One station index per row of `r`. Nil when no row has one, and when the list doesn't line up
+            /// with the rows (the rows are then read without stations).
+            var s: [Int]?
+            init(l: Int, i: Int64, r: [[Double?]], s: [Int]? = nil) { self.l = l; self.i = i; self.r = r; self.s = s }
             init(from decoder: Decoder) throws {
                 let c = try decoder.container(keyedBy: CodingKeys.self)
                 l = try c.decode(Int.self, forKey: .l)
                 i = try c.decode(Int64.self, forKey: .i)
-                r = (try c.decode([Lenient<[Double?]>].self, forKey: .r)).compactMap(\.value)
+                let rows = try c.decode([Lenient<[Double?]>].self, forKey: .r)
+                // A skipped row takes its station with it, so the two lists stay in step.
+                if let indices = try? c.decodeIfPresent([Int].self, forKey: .s), indices.count == rows.count {
+                    let kept = zip(rows, indices).filter { $0.0.value != nil }
+                    r = kept.compactMap(\.0.value)
+                    s = kept.map(\.1)
+                } else {
+                    r = rows.compactMap(\.value)
+                    s = nil
+                }
             }
         }
 
@@ -275,6 +303,7 @@ public struct AccuracyFile: Equatable, Sendable {
             w = try? c.decodeIfPresent(Int64.self, forKey: .w)
             locs = try c.decode([String].self, forKey: .locs)
             models = try c.decode([String].self, forKey: .models)
+            stations = try? c.decodeIfPresent([String].self, forKey: .stations)
             g = (try c.decode([Lenient<Group>].self, forKey: .g)).map(\.value)
         }
 
@@ -286,8 +315,12 @@ public struct AccuracyFile: Equatable, Sendable {
             models = Array(Set(f.pairs.flatMap(\.r.f.keys))).sorted()
             let locIndex = Dictionary(uniqueKeysWithValues: locs.enumerated().map { ($1, $0) })
             let modelIndex = Dictionary(uniqueKeysWithValues: models.enumerated().map { ($1, $0) })
+            let stationNames = Array(Set(f.pairs.compactMap(\.o.stationID))).sorted()
+            stations = stationNames.isEmpty ? nil : stationNames
+            let stationIndex = Dictionary(uniqueKeysWithValues: stationNames.enumerated().map { ($1, $0) })
             struct Key: Hashable { var l: Int; var i: Int64 }
             var groups: [Key: [[Double?]]] = [:]
+            var groupStations: [Key: [Int]] = [:]
             var order: [Key] = []
             for p in f.pairs {
                 let issued = Int64(p.r.issued.timeIntervalSince1970.rounded(.down))
@@ -301,8 +334,12 @@ public struct AccuracyFile: Equatable, Sendable {
                 }
                 if groups[key] == nil { order.append(key) }
                 groups[key, default: []].append(row)
+                groupStations[key, default: []].append(p.o.stationID.flatMap { stationIndex[$0] } ?? -1)
             }
-            g = order.map { Group(l: $0.l, i: $0.i, r: groups[$0]!) }
+            g = order.map { key in
+                let indices = groupStations[key] ?? []
+                return Group(l: key.l, i: key.i, r: groups[key]!, s: indices.contains { $0 >= 0 } ? indices : nil)
+            }
         }
 
         var file: AccuracyFile? {
@@ -310,8 +347,11 @@ public struct AccuracyFile: Equatable, Sendable {
             for case let group? in g {
                 guard locs.indices.contains(group.l) else { continue }
                 let issued = Date(timeIntervalSince1970: TimeInterval(group.i))
-                rows: for row in group.r {
+                let names = stations ?? []
+                rows: for (at, row) in group.r.enumerated() {
                     guard row.count >= 5, (row.count - 5) % 5 == 0, let d = row[0], d.isFinite else { continue }
+                    let station = group.s.flatMap { $0.indices.contains(at) ? $0[at] : nil }
+                        .flatMap { names.indices.contains($0) ? names[$0] : nil }
                     var f: [String: SourceValues] = [:]
                     var k = 5
                     while k < row.count {
@@ -321,7 +361,8 @@ public struct AccuracyFile: Equatable, Sendable {
                     }
                     pairs.append(VerifiedRecord(
                         ForecastRecord(loc: locs[group.l], issued: issued, valid: issued.addingTimeInterval(d), f: f),
-                        ObservedHour(t: row[1], w: row[2], wet: row[3].map { $0 != 0 }, p: row[4])))
+                        ObservedHour(t: row[1], w: row[2], wet: row[3].map { $0 != 0 }, p: row[4],
+                                     stationID: station)))
                 }
             }
             return AccuracyFile(reset: reset.map { AccuracyReset(generation: $0.g, at: Date(timeIntervalSince1970: TimeInterval($0.at))) },

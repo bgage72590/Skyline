@@ -1242,7 +1242,7 @@ private final class A1NWSSimClient: HTTPClient, @unchecked Sendable {
     private func bump(_ host: String) { lock.lock(); hosts[host, default: 0] += 1; lock.unlock() }
     private let stations = """
     {"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-73.88,40.78]},
-     "properties":{"stationIdentifier":"KLGA","name":"La Guardia","elevation":{"unitCode":"wmoUnit:m","value":3}}}]}
+     "properties":{"stationIdentifier":"KLGA","name":"New York, La Guardia Airport","provider":"ASOS","elevation":{"unitCode":"wmoUnit:m","value":3}}}]}
     """
     func get(_ url: URL, headers: [String: String]) async throws -> Data { try await fetch(url, headers: headers).data }
     func fetch(_ url: URL, headers: [String: String]) async throws -> HTTPFetchResult {

@@ -493,8 +493,59 @@ public enum BenchmarkScorer {
         }
     }
 
+    /// The day-ahead daily high and low as they were on screen, against the finished day's readings: the
+    /// same truth and the same day-ahead issue the daily MAE uses. Next to them, on the same days, the
+    /// blend's value before the correction and the error the daily offset was learned from (`training`'s
+    /// daily rows). Days from before the shown value was recorded are left out.
+    /// - Returns: nil when no day could be scored.
+    public static func dailyShown(issues: [DailyForecastIssue], obs: [DailyObservedExtremes],
+                                  training: [TrainingRow] = []) -> DailyShownScore? {
+        struct Sums {
+            var n = 0, learnedN = 0
+            var shownAbs = 0.0, shownError = 0.0, blendAbs = 0.0, blendError = 0.0, learnedError = 0.0
+            mutating func add(shown: Double?, blend: Double?, observed: Double, learned: Double?) {
+                guard let shown, let blend, shown.isFinite, blend.isFinite, observed.isFinite else { return }
+                n += 1
+                shownAbs += Swift.abs(shown - observed); shownError += shown - observed
+                blendAbs += Swift.abs(blend - observed); blendError += blend - observed
+                if let learned, learned.isFinite { learnedN += 1; learnedError += learned }
+            }
+            var side: DailyShownScore.Side? {
+                guard n > 0 else { return nil }
+                let days = Double(n)
+                return DailyShownScore.Side(n: n, shownMAE: shownAbs / days, shownBias: shownError / days,
+                                            blendMAE: blendAbs / days, blendBias: blendError / days,
+                                            learnedBias: learnedN > 0 ? learnedError / Double(learnedN) : nil,
+                                            learnedN: learnedN)
+            }
+        }
+        struct Learned: Hashable { var loc: String; var day: Int; var target: CorrectionTarget }
+        func learnedKey(_ loc: String, _ day: Date, _ target: CorrectionTarget) -> Learned {
+            Learned(loc: loc, day: Int(day.timeIntervalSince1970.rounded()), target: target)
+        }
+        var learned: [Learned: Double] = [:]
+        // A daily row holds one error. The store keeps one row for a place, day and target.
+        for row in training where row.target.isDaily && row.hourBlock == nil && row.n > 0 {
+            let key = learnedKey(row.loc, row.localDay, row.target)
+            if learned[key] == nil { learned[key] = row.sumE / Double(row.n) }
+        }
+        let skyline = BenchmarkForecastKind.skyline.rawValue
+        var high = Sums(), low = Sums()
+        // Oldest day first, so the sums always add up in the same order.
+        for o in obs.sorted(by: { ($0.localDay, $0.loc) < ($1.localDay, $1.loc) }) {
+            guard let issue = dayAheadIssue(for: o, in: issues) else { continue }
+            high.add(shown: issue.shownHighC, blend: issue.highs[skyline], observed: o.highC,
+                     learned: learned[learnedKey(o.loc, o.localDay, .dailyHigh)])
+            low.add(shown: issue.shownLowC, blend: issue.lows[skyline], observed: o.lowC,
+                    learned: learned[learnedKey(o.loc, o.localDay, .dailyLow)])
+        }
+        guard high.n > 0 || low.n > 0 else { return nil }
+        return DailyShownScore(high: high.side, low: low.side)
+    }
+
     public static func summary(hourly: [BenchmarkHourlyPair], dailyIssues: [DailyForecastIssue],
-                               dailyObs: [DailyObservedExtremes], station: MetarStationPick?) -> BenchmarkSummary {
+                               dailyObs: [DailyObservedExtremes], station: MetarStationPick?,
+                               training: [TrainingRow] = []) -> BenchmarkSummary {
         var rows: [BenchmarkSummary.Row] = []
         for kind in BenchmarkForecastKind.allCases {
             let h = hourlyMAE(hourly, kind: kind)
@@ -507,7 +558,8 @@ public enum BenchmarkScorer {
         return BenchmarkSummary(rows: rows, stationID: station?.stationID, stationName: station?.name,
                                 stationDistanceKm: station?.distanceKm,
                                 metNorwayAttribution: METNorwayClient.attribution,
-                                dailyChance: dailyChance(issues: dailyIssues, obs: dailyObs))
+                                dailyChance: dailyChance(issues: dailyIssues, obs: dailyObs),
+                                dailyShown: dailyShown(issues: dailyIssues, obs: dailyObs, training: training))
     }
 
     /// Fix 4: MET Norway credit and row share one visibility rule.

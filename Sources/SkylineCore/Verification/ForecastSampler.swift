@@ -172,13 +172,19 @@ public enum ForecastSampler {
     /// wet: Skyline's from `daily` (the blend's day chance, which the caller passes before it is raised to
     /// the wettest hour), Best Match's from Open-Meteo, and the wettest hour of `blendedHourly`. NWS gives a
     /// day chance only inside the blend and MET Norway gives none, so neither has one here.
+    ///
+    /// `shownDaily` is the same days as they reached the screen, after the bias correction. Each day's shown
+    /// high and low are recorded next to the uncorrected ones, to measure what was shown. Nothing else is
+    /// read from it, so the scores and the learning stay on the uncorrected blend.
     public static func dailyIssues(location key: String, issued: Date, daily: [DailyForecast],
                                    openMeteo om: OpenMeteoResponse, timeZone: TimeZone,
                                    metNorway: [MetNorwayHour] = [],
-                                   blendedHourly: [HourlyForecast] = []) -> [DailyForecastIssue] {
+                                   blendedHourly: [HourlyForecast] = [],
+                                   shownDaily: [DailyForecast] = []) -> [DailyForecastIssue] {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = timeZone
         let tzID = timeZone.identifier
+        let shownByDay = Dictionary(shownDaily.map { (cal.startOfDay(for: $0.date), $0) }, uniquingKeysWith: { a, _ in a })
         let bestMatchHourlyChance = om.hourlyColumn("precipitation_probability", model: .bestMatch) ?? []
         let bestMatchDailyChance = om.dailyColumn("precipitation_probability_max", model: .bestMatch) ?? []
         let blendedChance = blendedHourly.map { (time: $0.time, chance: $0.precipitationProbability) }
@@ -226,7 +232,9 @@ public enum ForecastSampler {
                                           rawHourlyMaxC: rawMax, rawHourlyMinC: rawMin,
                                           highLowRule: DailyForecastIssue.reconciledToHourlyRule,
                                           chances: chances.isEmpty ? nil : chances,
-                                          rawHourlyPeakChance: peakChance(blendedChance, day: localDay, calendar: cal)))
+                                          rawHourlyPeakChance: peakChance(blendedChance, day: localDay, calendar: cal),
+                                          shownHighC: shownByDay[localDay]?.high,
+                                          shownLowC: shownByDay[localDay]?.low))
         }
         return out
     }

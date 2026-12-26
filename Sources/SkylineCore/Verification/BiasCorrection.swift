@@ -11,9 +11,17 @@ public enum BiasCorrection {
     public static let rampPerDayC = 0.5
     public static let shrink = 40.0
     /// Day-prior on the live path. `n/(n+40)` leaves about half of a steady bias after two
-    /// months (`60/100`). `n/(n+12)` applies most of it. A training search preferred this over
-    /// 40 and over switching between them from the trailing window.
-    public static let fastShrink = 12.0
+    /// months (`60/100`). `n/(n+6)` applies most of it inside three weeks. A training search preferred
+    /// a short prior over 40 and over switching between them from the trailing window.
+    ///
+    /// It was 12 until the walk-forward replay compared the two on six weeks of checked pairs from ten
+    /// places (`SkylineBacktest --collapse --prior`), with the rest of the bias layer as it is now. On
+    /// every hour of the log 6 brought the displayed error from 2.387 to 2.372 °F, and from 2.356 to
+    /// 2.337 on the last five weeks. It was the better of the two on 31 days and the worse on 9, and
+    /// stayed ahead with any one place left out. The gain is small and uneven: most of it came from the
+    /// two places with the largest standing bias, one place was 0.02 °F worse, and the last two weeks
+    /// alone do not tell the two apart. Run that comparison again before moving it.
+    public static let fastShrink = 6.0
     /// Legacy estimate window. `estimate` / held-out keep this default so older callers stay put.
     /// The live correction uses `fastHalfLifeDays`.
     public static let halfLifeDays = 14.0
@@ -57,6 +65,16 @@ public enum BiasCorrection {
     public static let hourlyGatePairs = 300
     public static let dailyGateDays = 14
     public static let dailyGatePairs = 20
+    /// An hourly correction stays off where the day-to-day spread of the daily-mean error is above this
+    /// (°C, see `dailyErrorSpread`). A correction removes a steady bias. Where the error swings by more than
+    /// 2 °C from one day to the next there is none to remove: the mean of the last few days says little
+    /// about tomorrow, and subtracting it made the forecast worse in the one such place in the first six
+    /// weeks of data (interior Alaska in winter, spread 2.6 to 2.9 °C against 0.6 to 0.9 elsewhere).
+    public static let maxDailyErrorSpreadC = 2.0
+    /// The spread is taken over the last this-many days that have pairs.
+    public static let spreadWindowDays = 21
+    /// With fewer days than this the spread is not judged, and does not hold a correction off.
+    public static let spreadMinDays = 7
 
     #if canImport(os)
     private static let log = Logger(subsystem: "com.briangage.Skyline", category: "accuracy")
@@ -121,6 +139,36 @@ public enum BiasCorrection {
         }
     }
 
+    // MARK: Day-to-day spread of the error
+
+    /// The sample standard deviation (°C) of the daily-mean error over the last `spreadWindowDays` days that
+    /// have pairs. Each day counts once, however many pairs it has. Time-of-day rows are not read: the
+    /// lead-bucket row already holds the whole day.
+    /// - Returns: nil with fewer than `spreadMinDays` days.
+    public static func dailyErrorSpread(rows: [TrainingRow]) -> Double? {
+        var sums: [Date: (sum: Double, n: Int)] = [:]
+        for row in rows where row.hourBlock == nil && row.sumE.isFinite && row.n > 0 {
+            let day = sums[row.localDay] ?? (0, 0)
+            sums[row.localDay] = (day.sum + row.sumE, day.n + row.n)
+        }
+        // Oldest first, so the sums below always add up in the same order.
+        let means = sums.keys.sorted().suffix(spreadWindowDays).compactMap { day in
+            sums[day].map { $0.sum / Double($0.n) }
+        }
+        guard means.count >= max(2, spreadMinDays) else { return nil }
+        let mean = means.reduce(0, +) / Double(means.count)
+        let squares = means.reduce(0) { $0 + ($1 - mean) * ($1 - mean) }
+        return (squares / Double(means.count - 1)).squareRoot()
+    }
+
+    /// Whether a target's error is steady enough to correct. Hourly targets only: a daily high or low has one
+    /// error a day, which swings more than a mean of many hours does, and its spread has not been measured.
+    /// A spread that can't be judged yet passes.
+    public static func spreadPasses(rows: [TrainingRow], target: CorrectionTarget) -> Bool {
+        guard target.isHourly, let spread = dailyErrorSpread(rows: rows) else { return true }
+        return spread <= maxDailyErrorSpreadC
+    }
+
     public static func dayThreshold(for target: CorrectionTarget) -> Int {
         switch target {
         case .dailyHigh, .dailyLow: return dailyGateDays
@@ -139,7 +187,7 @@ public enum BiasCorrection {
 
     /// Age-weighted mean error e (forecast − observed) × n/(n+shrinkPrior), clamped to ±2 °C.
     /// `n` is distinct local days. `shrinkPrior` defaults to 40 so older callers stay put.
-    /// The live path passes `fastShrink` (12). `rows` must already be filtered to localDay < asOf.
+    /// The live path passes `fastShrink` (6). `rows` must already be filtered to localDay < asOf.
     public static func estimate(rows: [TrainingRow], asOf: Date,
                                 halfLifeDays: Double = halfLifeDays,
                                 shrinkPrior: Double = shrink) -> (targetC: Double, n: Int) {
@@ -171,8 +219,9 @@ public enum BiasCorrection {
 
     /// Shrink prior whose offset has the lower pair MAE on the trailing graded window.
     /// Fewer than 7 graded days keeps `shrink` (40). The live path does not call this: a
-    /// training search preferred `fastShrink` on every city. The replay still offers it as
-    /// the adaptive option. Each graded day is fit on rows strictly before that day.
+    /// training search preferred the short prior on every city, and the live path always uses
+    /// `fastShrink`. The replay still offers it as the adaptive option. Each graded day is fit on rows
+    /// strictly before that day.
     public static func preferredShrink(rows: [TrainingRow], pairErrors: [HeldOutError], asOfDay: Date,
                                        dayKey: @Sendable (Date) -> Date = { $0 },
                                        halfLifeDays: Double = fastHalfLifeDays) -> Double {
@@ -459,28 +508,51 @@ public enum BiasCorrection {
     /// Pair-level held-out gain (A2 / C5 / A12). Each graded day's offset is `estimate` + `clamp`
     /// on strictly earlier rows only. `dayKey` is city-local midnight live and UTC valid-day in the replay.
     /// Non-finite pair errors are skipped. No pairs → days 0, gain 0, MAEs nil.
+    ///
+    /// `blockRows` are the target's time-of-day rows (`hourBlock` set). With them, a pair that says what time
+    /// of day it was valid (`HeldOutError.localHour`) is graded on the offset that hour is shown with: each
+    /// 6-hour block's own offset where the block has enough days and pairs, the lead offset where it
+    /// doesn't, and a straight line between block middles (`timeOfDayOffset`). The check used to grade the
+    /// lead offset alone, so it switched a correction on or off by an offset the screen did not show.
+    /// Without `blockRows`, or for a pair with no hour, the lead offset is graded as before.
     public static func heldOutGain(rows: [TrainingRow], pairErrors: [HeldOutError], asOfDay: Date,
                                    dayKey: @Sendable (Date) -> Date = { $0 },
                                    halfLifeDays: Double = halfLifeDays,
-                                   shrinkPrior: Double = shrink) -> HeldOutGain {
+                                   shrinkPrior: Double = shrink,
+                                   blockRows: [TrainingRow] = []) -> HeldOutGain {
         let asOf = dayKey(asOfDay)
-        var byDay: [Date: [Double]] = [:]
+        var byDay: [Date: [HeldOutError]] = [:]
         for sample in pairErrors {
             guard sample.error.isFinite else { continue }
             let d = dayKey(sample.day)
             guard d < asOf else { continue }
-            byDay[d, default: []].append(sample.error)
+            byDay[d, default: []].append(sample)
         }
         let graded = Array(byDay.keys.sorted().suffix(autoOffWindowDays))
         let fitRows = rows.filter { dayKey($0.localDay) < asOf }
+        let fitBlocks = Dictionary(grouping: blockRows.filter { $0.hourBlock != nil && dayKey($0.localDay) < asOf },
+                                   by: { $0.hourBlock ?? 0 })
         var raw = 0.0, corr = 0.0, m = 0
         for d in graded {
             let prior = fitRows.filter { dayKey($0.localDay) < d }
-            let offset = -estimate(rows: prior, asOf: d, halfLifeDays: halfLifeDays,
-                                   shrinkPrior: shrinkPrior).targetC
-            for e in byDay[d] ?? [] {
-                raw += abs(e)
-                corr += abs(e + offset)
+            let flat = -estimate(rows: prior, asOf: d, halfLifeDays: halfLifeDays,
+                                 shrinkPrior: shrinkPrior).targetC
+            var blocks: [Int: Double] = [:]
+            for (block, rows) in fitBlocks {
+                let earlier = rows.filter { dayKey($0.localDay) < d }
+                let days = Set(earlier.map { Int(dayKey($0.localDay).timeIntervalSince1970) }).count
+                let pairs = earlier.reduce(0) { $0 + max(0, $1.n) }
+                guard days >= todMinDays, pairs >= todMinPairs else { continue }
+                blocks[block] = -estimate(rows: earlier, asOf: d, halfLifeDays: halfLifeDays,
+                                          shrinkPrior: shrinkPrior).targetC
+            }
+            for sample in byDay[d] ?? [] {
+                var offset = flat
+                if !blocks.isEmpty, let hour = sample.localHour, hour.isFinite {
+                    offset = clamp(timeOfDayOffset(localHour: hour, blocks: blocks, flat: flat))
+                }
+                raw += abs(sample.error)
+                corr += abs(sample.error + offset)
                 m += 1
             }
         }
@@ -517,10 +589,11 @@ public enum BiasCorrection {
                                        pairErrors: [HeldOutError], asOf: Date,
                                        dayKey: @Sendable (Date) -> Date,
                                        halfLifeDays: Double = halfLifeDays,
-                                       shrinkPrior: Double = shrink) -> (CorrectionEntry, CorrectionLogEntry?) {
+                                       shrinkPrior: Double = shrink,
+                                       blockRows: [TrainingRow] = []) -> (CorrectionEntry, CorrectionLogEntry?) {
         var e = entry
         let gain = heldOutGain(rows: rows, pairErrors: pairErrors, asOfDay: asOf, dayKey: dayKey,
-                               halfLifeDays: halfLifeDays, shrinkPrior: shrinkPrior)
+                               halfLifeDays: halfLifeDays, shrinkPrior: shrinkPrior, blockRows: blockRows)
         let phase0 = heldOutPhase(of: entry)
         let wasOn = phase0 == .on
         let days = gain.days
@@ -568,6 +641,8 @@ public enum BiasCorrection {
     public static let offStationPending = "off: station (pending)"
     /// Siting failure after back-off or for a non-US / failed key.
     public static let offStation = "off: station"
+    /// Off because the error swings too much from day to day to have a steady part (`spreadPasses`).
+    public static let offUnsteady = "off: error varies too much day to day"
     /// Paused because held-out days did not help. Turns back on at a ≥0.05 °F cut (C6 / C10).
     public static var autoOffLine: String {
         let cut = String(format: "%.2f", heldOutOnGainC * 1.8)
@@ -579,7 +654,8 @@ public enum BiasCorrection {
                                   qaOverride: Bool = false,
                                   target: CorrectionTarget = .dailyHigh,
                                   nPairs: Int = 0,
-                                  stationPending: Bool = false) -> String {
+                                  stationPending: Bool = false,
+                                  unsteady: Bool = false) -> String {
         if !switchOn { return "off: switched off" }
         if !sitingOK { return stationPending ? offStationPending : offStation }
         // Gate before paused (C11): an ungated target must not say "paused".
@@ -588,6 +664,9 @@ public enum BiasCorrection {
             let needPairs = pairThreshold(for: target)
             return "off (\(nDays)/\(needDays) days · \(nPairs)/\(needPairs) pairs)"
         }
+        // Enough data, and it says there is no steady bias here. Before "paused": the held-out check
+        // grades an offset this target does not apply.
+        if unsteady { return offUnsteady }
         if let e = entry, e.autoOff { return autoOffLine }
         let applied = entry?.appliedC ?? 0
         let shown = units(applied)
@@ -685,19 +764,28 @@ public struct CorrectionEntry: Codable, Hashable, Sendable {
     /// Time-of-day offsets (°C) keyed by `"0"`, `"6"`, `"12"`, `"18"`. Nil on files from before
     /// time-of-day learning, which keeps the lead-bucket offset for every hour.
     public var todAppliedC: [String: Double]?
+    /// Day-to-day spread of the daily-mean error (°C, rounded to 1e-4) on the last refresh, for an hourly
+    /// target with enough days to judge (`BiasCorrection.dailyErrorSpread`). Above
+    /// `BiasCorrection.maxDailyErrorSpreadC` the correction is off. Nil on files from before the spread
+    /// was measured, on daily targets, and while there are too few days.
+    public var spreadC: Double?
 
     public init(loc: String, target: CorrectionTarget, appliedC: Double = 0, targetC: Double = 0,
                 appliedOn: Date? = nil, autoOff: Bool = false, autoOffReason: String? = nil,
                 autoOffAt: Date? = nil, n: Int = 0, heldOutDays: Int? = nil,
                 heldOutRawMAEC: Double? = nil, heldOutCorrMAEC: Double? = nil,
-                todAppliedC: [String: Double]? = nil) {
+                todAppliedC: [String: Double]? = nil, spreadC: Double? = nil) {
         self.loc = loc; self.target = target; self.appliedC = appliedC; self.targetC = targetC
         self.appliedOn = appliedOn; self.autoOff = autoOff; self.autoOffReason = autoOffReason
         self.autoOffAt = autoOffAt; self.n = n
         self.heldOutDays = heldOutDays; self.heldOutRawMAEC = heldOutRawMAEC
         self.heldOutCorrMAEC = heldOutCorrMAEC
         self.todAppliedC = todAppliedC
+        self.spreadC = spreadC
     }
+
+    /// True when the last refresh found the error too changeable to correct.
+    public var isUnsteady: Bool { spreadC.map { $0 > BiasCorrection.maxDailyErrorSpreadC } ?? false }
 
     public var key: String { "\(loc)|\(target.rawValue)" }
 }
@@ -767,10 +855,15 @@ public struct CorrectionsFile: Codable, Hashable, Sendable {
 public struct HeldOutError: Hashable, Sendable {
     public var day: Date
     public var error: Double
+    /// Hours since local midnight at the pair's valid time (0 ..< 24), which decides the time-of-day offset
+    /// the hour is shown with. Nil for a daily error, and where the hour isn't known: the pair is then
+    /// graded on the lead offset alone.
+    public var localHour: Double?
 
-    public init(day: Date, error: Double) {
+    public init(day: Date, error: Double, localHour: Double? = nil) {
         self.day = day
         self.error = error
+        self.localHour = localHour
     }
 }
 

@@ -16,7 +16,10 @@ struct VerifiedHistory: Sendable {
     }
 
     private struct ShardManifest: Codable, Sendable {
-        var version: Int = 1
+        /// 2 since a pair keeps its station. Shards written by a build that didn't keep it (version 1) are
+        /// built again from `verified.jsonl`, and an older build does the same with these.
+        static let currentVersion = 2
+        var version: Int = ShardManifest.currentVersion
         var jsonlSize: UInt64
         var jsonlMtime: Double
         var cutoff: Double
@@ -57,9 +60,18 @@ struct VerifiedHistory: Sendable {
     }
 
     /// Streams one city's records without allocating an intermediate `[VerifiedRecord]` array.
-    func forEach(for key: String, since: Date = .distantPast, _ body: (VerifiedRecord) -> Void) {
+    /// With `truth`, only the records scoring reads: those from the city's station at the time, and those
+    /// that name no station (`TruthStation.Timeline.accepts`).
+    func forEach(for key: String, since: Date = .distantPast, truth: TruthStation.Timeline? = nil,
+                 _ body: (VerifiedRecord) -> Void) {
         guard meta[key] != nil, let city = cityForRead(key) else { return }
-        city.forEach(loc: key, since: since, body)
+        city.forEach(loc: key, since: since, truth: truth, body)
+    }
+
+    /// The city's truth station over time, worked out from every record held for it.
+    func truthTimeline(for key: String) -> TruthStation.Timeline {
+        guard meta[key] != nil, let city = cityForRead(key) else { return TruthStation.Timeline() }
+        return TruthStation.timeline(city.sightings())
     }
 
     /// Streams all cities' records in deterministic key order, one city at a time.
@@ -69,18 +81,23 @@ struct VerifiedHistory: Sendable {
         }
     }
 
-    /// One city's records, all of them or those valid from `since` on.
-    func records(for key: String, since: Date = .distantPast) -> [VerifiedRecord] {
+    /// One city's records, all of them or those valid from `since` on. With `truth`, only those scoring reads.
+    func records(for key: String, since: Date = .distantPast, truth: TruthStation.Timeline? = nil) -> [VerifiedRecord] {
         guard meta[key] != nil, let city = cityForRead(key) else { return [] }
-        return city.records(loc: key, since: since)
+        return city.records(loc: key, since: since, truth: truth)
     }
 
     /// Cross-Mac collapsed records for scoring, streamed directly from the packed city without allocating an
     /// uncollapsed `[VerifiedRecord]` array first.
-    func collapsedForScoring(for key: String) -> [VerifiedRecord] {
+    ///
+    /// One truth station first, then the collapse: the collapse keeps the observation of whichever copy was
+    /// issued first, so another station's copy has to be gone before it runs. `truth` is the city's timeline
+    /// when the caller already has it; otherwise it is worked out here.
+    func collapsedForScoring(for key: String, truth: TruthStation.Timeline? = nil) -> [VerifiedRecord] {
         guard meta[key] != nil, let city = cityForRead(key) else { return [] }
+        let timeline = truth ?? TruthStation.timeline(city.sightings())
         return AccuracySync.collapsedForScoring { yield in
-            city.forEach(loc: key, since: .distantPast, yield)
+            city.forEach(loc: key, since: .distantPast, truth: timeline, yield)
         }
     }
 
@@ -226,7 +243,7 @@ struct VerifiedHistory: Sendable {
         guard let dir = shardDirectory, let jsonl = sourceJSONL, unpersistedKeys.isEmpty else { return }
         let stamp = Self.fileStamp(for: jsonl)
         let manifest = ShardManifest(
-            version: 1,
+            version: ShardManifest.currentVersion,
             jsonlSize: stamp.size,
             jsonlMtime: stamp.mtime,
             cutoff: manifestCutoff,
@@ -308,7 +325,7 @@ extension VerifiedHistory {
         let manifestURL = shardDirectory.appendingPathComponent("manifest.json")
         if let data = try? Data(contentsOf: manifestURL),
            let manifest = try? JSONDecoder().decode(ShardManifest.self, from: data),
-           manifest.version == 1,
+           manifest.version == ShardManifest.currentVersion,
            manifest.jsonlSize == stamp.size,
            abs(manifest.jsonlMtime - stamp.mtime) < 0.001,
            abs(manifest.cutoff - cutoff.timeIntervalSinceReferenceDate) < 1 {
@@ -341,7 +358,7 @@ extension VerifiedHistory {
     }
 }
 
-/// One city's records, side by side in three arrays.
+/// One city's records, side by side in four arrays.
 private struct City {
     /// Issued and valid, two numbers a record, as `Date` holds them.
     var times: [Double] = []
@@ -351,6 +368,33 @@ private struct City {
     var values: [Double] = []
     /// Sources this build doesn't know, by record: a newer build on another Mac may share some.
     var others: [Int: [String: SourceValues]] = [:]
+    /// The station each record's observation came from, one byte a record: 0 for none, else one more than its
+    /// place in `stationNames`. A city has a handful of stations in 45 days. Past 255 a record keeps none,
+    /// which scoring treats like a record saved before the station was kept.
+    var stationRows: [UInt8] = []
+    var stationNames: [String] = []
+
+    private mutating func stationCode(_ id: String?) -> UInt8 {
+        guard let id else { return 0 }
+        if let known = stationNames.firstIndex(of: id) { return UInt8(known + 1) }
+        guard stationNames.count < Int(UInt8.max) else { return 0 }
+        stationNames.append(id)
+        return UInt8(stationNames.count)
+    }
+
+    private func station(_ row: Int) -> String? {
+        let code = Int(stationRows[row])
+        return code == 0 ? nil : stationNames[code - 1]
+    }
+
+    /// Every record that names its station, as that station and the hour it was valid.
+    func sightings() -> [TruthStation.Sighting] {
+        masks.indices.compactMap { row in
+            station(row).map {
+                TruthStation.Sighting(stationID: $0, valid: Date(timeIntervalSinceReferenceDate: times[2 * row + 1]))
+            }
+        }
+    }
 
     /// Five bits a source: listed at all, then temperature, chance, amount and wind. The observation has the top five:
     /// temperature, wind, amount, whether it's known to be wet or dry, and wet.
@@ -400,6 +444,7 @@ private struct City {
         times.append(record.r.valid.timeIntervalSinceReferenceDate)
         masks.append(mask)
         values.append(contentsOf: numbers)
+        stationRows.append(stationCode(record.o.stationID))
     }
 
     private func record(_ row: Int, valuesAt start: Int, loc: String) -> VerifiedRecord {
@@ -420,22 +465,28 @@ private struct City {
         var o = ObservedHour()
         o.t = number(Bit.observed); o.w = number(Bit.observed + 1); o.p = number(Bit.observed + 2)
         if Bit.isSet(mask, Bit.wetKnown) { o.wet = Bit.isSet(mask, Bit.wet) }
+        o.stationID = station(row)
         return VerifiedRecord(ForecastRecord(loc: loc, issued: Date(timeIntervalSinceReferenceDate: times[2 * row]),
                                              valid: Date(timeIntervalSinceReferenceDate: times[2 * row + 1]), f: f), o)
     }
 
-    func forEach(loc: String, since: Date = .distantPast, _ body: (VerifiedRecord) -> Void) {
+    func forEach(loc: String, since: Date = .distantPast, truth: TruthStation.Timeline? = nil,
+                 _ body: (VerifiedRecord) -> Void) {
         let cutoff = since.timeIntervalSinceReferenceDate
+        // An empty timeline accepts everything, so the check is skipped.
+        let truth = truth.flatMap { $0.isEmpty ? nil : $0 }
         var at = 0
         for row in masks.indices {
-            if times[2 * row + 1] >= cutoff { body(record(row, valuesAt: at, loc: loc)) }
+            let valid = times[2 * row + 1]
+            let scored = truth?.accepts(stationID: station(row), valid: Date(timeIntervalSinceReferenceDate: valid)) ?? true
+            if valid >= cutoff, scored { body(record(row, valuesAt: at, loc: loc)) }
             at += Self.numbers(in: masks[row])
         }
     }
 
-    func records(loc: String, since: Date = .distantPast) -> [VerifiedRecord] {
+    func records(loc: String, since: Date = .distantPast, truth: TruthStation.Timeline? = nil) -> [VerifiedRecord] {
         var out: [VerifiedRecord] = []
-        forEach(loc: loc, since: since) { out.append($0) }
+        forEach(loc: loc, since: since, truth: truth) { out.append($0) }
         return out
     }
 
@@ -460,6 +511,7 @@ private struct City {
                 out.times.append(contentsOf: times[(2 * row)..<(2 * row + 2)])
                 out.masks.append(masks[row])
                 out.values.append(contentsOf: values[at..<end])
+                out.stationRows.append(out.stationCode(station(row)))
             }
             at = end
         }
@@ -504,21 +556,30 @@ private struct City {
 
     // MARK: - Binary shard serialization (exact Double / UInt64 layout)
 
-    private static let binaryMagic: UInt32 = 0x56484331 // "VHC1"
+    /// "VHC2": six counts, then issue and valid times, masks, values, one station byte a record, and a JSON
+    /// tail with the station names and the sources this build doesn't know. "VHC1" had no stations. Its
+    /// shards are not read: their manifest is version 1, and the history is built again from `verified.jsonl`.
+    private static let binaryMagic: UInt32 = 0x56484332
+
+    private struct Tail: Codable {
+        var others: [Int: [String: SourceValues]]?
+        var stations: [String]?
+    }
 
     func writeBinary(to url: URL) -> Bool {
-        let othersData: Data
-        if others.isEmpty {
-            othersData = Data()
+        let tailData: Data
+        if others.isEmpty, stationNames.isEmpty {
+            tailData = Data()
         } else {
-            guard let encoded = try? JSONEncoder().encode(others) else { return false }
-            othersData = encoded
+            let tail = Tail(others: others.isEmpty ? nil : others, stations: stationNames.isEmpty ? nil : stationNames)
+            guard let encoded = try? JSONEncoder().encode(tail) else { return false }
+            tailData = encoded
         }
-        let headerBytes = 5 * MemoryLayout<UInt32>.size
+        let headerBytes = 6 * MemoryLayout<UInt32>.size
         let timesBytes = times.count * MemoryLayout<Double>.size
         let masksBytes = masks.count * MemoryLayout<UInt64>.size
         let valuesBytes = values.count * MemoryLayout<Double>.size
-        var data = Data(capacity: headerBytes + timesBytes + masksBytes + valuesBytes + othersData.count)
+        var data = Data(capacity: headerBytes + timesBytes + masksBytes + valuesBytes + stationRows.count + tailData.count)
         func appendU32(_ v: UInt32) {
             var le = v.littleEndian
             withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
@@ -527,11 +588,13 @@ private struct City {
         appendU32(UInt32(times.count))
         appendU32(UInt32(masks.count))
         appendU32(UInt32(values.count))
-        appendU32(UInt32(othersData.count))
+        appendU32(UInt32(stationRows.count))
+        appendU32(UInt32(tailData.count))
         times.withUnsafeBytes { data.append(contentsOf: $0) }
         masks.withUnsafeBytes { data.append(contentsOf: $0) }
         values.withUnsafeBytes { data.append(contentsOf: $0) }
-        if !othersData.isEmpty { data.append(othersData) }
+        data.append(contentsOf: stationRows)
+        if !tailData.isEmpty { data.append(tailData) }
         do {
             try data.write(to: url, options: .atomic)
             return true
@@ -542,7 +605,7 @@ private struct City {
 
     static func readBinary(from url: URL) -> City? {
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
-        let headerBytes = 5 * MemoryLayout<UInt32>.size
+        let headerBytes = 6 * MemoryLayout<UInt32>.size
         guard data.count >= headerBytes else { return nil }
         return data.withUnsafeBytes { raw -> City? in
             guard let base = raw.baseAddress else { return nil }
@@ -555,12 +618,13 @@ private struct City {
             let timesCount = Int(readU32(1))
             let masksCount = Int(readU32(2))
             let valuesCount = Int(readU32(3))
-            let othersCount = Int(readU32(4))
-            guard timesCount == masksCount * 2 else { return nil }
+            let stationsCount = Int(readU32(4))
+            let tailCount = Int(readU32(5))
+            guard timesCount == masksCount * 2, stationsCount == masksCount else { return nil }
             let timesBytes = timesCount * MemoryLayout<Double>.size
             let masksBytes = masksCount * MemoryLayout<UInt64>.size
             let valuesBytes = valuesCount * MemoryLayout<Double>.size
-            let expected = headerBytes + timesBytes + masksBytes + valuesBytes + othersCount
+            let expected = headerBytes + timesBytes + masksBytes + valuesBytes + stationsCount + tailCount
             guard data.count == expected else { return nil }
 
             var city = City()
@@ -586,13 +650,21 @@ private struct City {
                 }
                 offset += valuesBytes
             }
-            if othersCount > 0 {
-                let slice = Data(bytes: base.advanced(by: offset), count: othersCount)
-                guard let decoded = try? JSONDecoder().decode([Int: [String: SourceValues]].self, from: slice) else {
-                    return nil
+            if stationsCount > 0 {
+                city.stationRows = Array(repeating: 0, count: stationsCount)
+                _ = city.stationRows.withUnsafeMutableBytes { dst in
+                    memcpy(dst.baseAddress!, base.advanced(by: offset), stationsCount)
                 }
-                city.others = decoded
+                offset += stationsCount
             }
+            if tailCount > 0 {
+                let slice = Data(bytes: base.advanced(by: offset), count: tailCount)
+                guard let tail = try? JSONDecoder().decode(Tail.self, from: slice) else { return nil }
+                city.others = tail.others ?? [:]
+                city.stationNames = tail.stations ?? []
+            }
+            // A station byte with no name behind it is a damaged shard.
+            guard city.stationRows.allSatisfy({ Int($0) <= city.stationNames.count }) else { return nil }
             return city
         }
     }

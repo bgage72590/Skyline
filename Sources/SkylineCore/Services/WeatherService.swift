@@ -711,6 +711,9 @@ public actor WeatherService {
             let measureTZ = om.timezone
             let measureDaily = measureFresh ? rawDaily : []
             let measureHourly = measureFresh ? rawHourly : []
+            // The days as they are shown: nothing after the correction moves a high or a low. Measured
+            // next to the uncorrected ones, never learned from.
+            let measureShown = measureFresh ? daily : []
             let measureCoord = coord
             let measureIsUS = location.isLikelyInNWSCoverage
             let measureElev = om.elevation
@@ -741,7 +744,8 @@ public actor WeatherService {
                                            cityElevationM: measureElev)
                 await verifier.runMeasurement(key: key, coordinate: measureCoord, timeZoneIdentifier: measureTZ,
                                               daily: measureDaily, openMeteo: omForVerify, blended: measureHourly,
-                                              isUS: measureIsUS, cityElevationM: measureElev)
+                                              isUS: measureIsUS, cityElevationM: measureElev,
+                                              shownDaily: measureShown)
             }
         }
 
