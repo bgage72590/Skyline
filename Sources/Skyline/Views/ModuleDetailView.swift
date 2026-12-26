@@ -259,7 +259,8 @@ struct ModuleDetailView: View {
         d.hours(from: report.hourly, timeZone: tz).compactMap { h in
             let v: Double?
             switch module {
-            case .conditions: v = units.temperature(h.temperature)
+            // Today's hours that have passed show what the city's station measured, where it reported.
+            case .conditions: v = units.temperature(report.observedTemperature(at: h.time) ?? h.temperature)
             case .feelsLike: v = h.apparentTemperature.map(units.temperature)
             case .uv: v = h.uvIndex
             case .wind: v = h.windSpeed.map(units.speed)
@@ -269,7 +270,9 @@ struct ModuleDetailView: View {
             case .pressure: v = h.pressure.map { units.pressure($0) }
             case .sun, .moon, .airQuality, .confidence, .accuracy: v = nil
             }
-            let spread = (module == .conditions) ? h.temperatureSpread.map(units.temperatureDelta) : nil
+            // A measured hour has no spread between models.
+            let measured = module == .conditions && report.observedTemperature(at: h.time) != nil
+            let spread = (module == .conditions && !measured) ? h.temperatureSpread.map(units.temperatureDelta) : nil
             return v.map { ChartPoint(time: h.time, value: $0, spread: spread) }
         }
     }
@@ -305,6 +308,12 @@ struct ModuleDetailView: View {
         case .pressure: units.pressure == .inHg ? String(format: "%.2f inHg", v) : "\(Int(v.rounded())) hPa"
         case .sun, .moon, .airQuality, .confidence, .accuracy: ""
         }
+    }
+
+    /// " · observed" for an hour the station measured, " · past" for any other hour behind the clock.
+    private func pastLabel(_ time: Date, now: Date) -> String {
+        if module == .conditions, report.observedTemperature(at: time) != nil { return " · observed" }
+        return time < now ? " · past" : ""
     }
 
     @ViewBuilder
@@ -368,7 +377,7 @@ struct ModuleDetailView: View {
                         .lineStyle(StrokeStyle(lineWidth: 1))
                         .annotation(position: .top, spacing: 2,
                                     overflowResolution: .init(x: .fit(to: .chart), y: .fit(to: .chart))) {
-                            ScrubCallout(title: Fmt.time(selected.time, tz) + (selected.time < now ? " · past" : ""),
+                            ScrubCallout(title: Fmt.time(selected.time, tz) + pastLabel(selected.time, now: now),
                                          value: valueText(selected.value) + (selected.spread.map { $0 >= 1 ? " ±\(Int(($0 / 2).rounded()))°" : "" } ?? ""))
                         }
                     if module != .precipitation {
@@ -397,6 +406,11 @@ struct ModuleDetailView: View {
             .chartScrubber(times: pts.map(\.time), selection: $scrub)
             .environment(\.timeZone, tz)
             .frame(height: inspector ? 230 : 260)
+            if module == .conditions, isToday, report.observedHourlyTemperatures?.isEmpty == false {
+                let station = report.observedTemperatureStation ?? "the official station"
+                Label("Hours so far today: measured at \(station).", systemImage: "thermometer")
+                    .font(.caption).foregroundStyle(Glass.secondaryText)
+            }
             if module == .conditions, pts.contains(where: { ($0.spread ?? 0) > 0 }) {
                 Label("Shaded band: spread between forecast models. Wider = less certain.", systemImage: "square.fill")
                     .font(.caption).foregroundStyle(Glass.secondaryText)

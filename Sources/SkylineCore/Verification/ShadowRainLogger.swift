@@ -254,6 +254,20 @@ public actor ShadowRainLogger {
         return record
     }
 
+    /// Forgets every throttle and deletes both files ("Reset Accuracy Data"). A download that is out may
+    /// still write its one line afterwards.
+    public func reset() {
+        nbmLoaded = true
+        nbmAttempts = [:]
+        radarLast = [:]
+        sizes = [:]
+        agePruned = [:]
+        guard let directory else { return }
+        for name in [ShadowRain.nbmFile, ShadowRain.radarFile] {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+        }
+    }
+
     /// Keeps a throttle from growing with every place ever looked at: past `maxPlaces`, the older half goes.
     private func trim<Value>(_ places: inout [String: Value], time: (Value) -> Date) {
         guard places.count > ShadowRain.maxPlaces else { return }

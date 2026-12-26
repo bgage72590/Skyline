@@ -399,6 +399,10 @@ public enum ForecastBlender {
                     nwsWeight: w(.nws, variable), fallback: bestMatchDirection)
             }
 
+            // The gust is blended from the models alone and the wind from the models and NWS, so the mean
+            // gust can come out under the mean wind. Clamped here, once, for everything that reads the hour.
+            let windSpeed = weightedMean(samples("wind_speed_10m", nwsValue: nws?.windSpeedKmh))
+            let windGust = Self.gustAtLeastWind(weightedMean(samples("wind_gusts_10m")), wind: windSpeed)
             result.append(HourlyForecast(
                 time: time, temperature: temp,
                 apparentTemperature: weightedMean(samples("apparent_temperature")),
@@ -406,14 +410,14 @@ public enum ForecastBlender {
                 precipitation: precip,
                 weatherCode: code, isDay: isDay,
                 uvIndex: weightedMean(samples("uv_index")),
-                windSpeed: weightedMean(samples("wind_speed_10m", nwsValue: nws?.windSpeedKmh)),
+                windSpeed: windSpeed,
                 windDirection: blendedWindDirection(),
                 humidity: weightedMean(samples("relative_humidity_2m", nwsValue: nws?.relativeHumidity)),
                 temperatureSpread: spread,
                 dewPoint: weightedMean(samples("dew_point_2m")),
                 pressure: weightedMean(samples("pressure_msl")),
                 visibility: weightedMean(samples("visibility")),
-                windGust: weightedMean(samples("wind_gusts_10m"))))
+                windGust: windGust))
             result[result.count - 1].precipitationProbabilitySpread = popSpread
             result[result.count - 1].snowfall = snow.map { max(0, $0) }
         }
@@ -831,6 +835,11 @@ public enum ForecastBlender {
             }
             readings = SourceReading.withShares(readings, family: family)
 
+            // Same NOAA de-dup as highs, and HRRR left out: its daily wind only covers part of the day
+            // (the same reason `precipitation_sum` skips it). NWS wind is not a daily input.
+            let windSpeedMax = weightedMean(daySamples("wind_speed_10m_max", .wind, without: [.hrrr]))
+            let windGustMax = Self.gustAtLeastWind(weightedMean(daySamples("wind_gusts_10m_max", .wind, without: [.hrrr])),
+                                                   wind: windSpeedMax)
             var forecast = DailyForecast(
                 date: day, weatherCode: code, high: high, low: low,
                 precipitationProbability: pop.map { min(100, max(0, $0)) },
@@ -838,10 +847,8 @@ public enum ForecastBlender {
                 sunrise: firstValue("sunrise", i).map { Date(timeIntervalSince1970: $0) },
                 sunset: firstValue("sunset", i).map { Date(timeIntervalSince1970: $0) },
                 uvIndexMax: firstValue("uv_index_max", i),
-                // Same NOAA de-dup as highs, and HRRR left out: its daily wind only covers part of the day
-                // (the same reason `precipitation_sum` skips it). NWS wind is not a daily input.
-                windSpeedMax: weightedMean(daySamples("wind_speed_10m_max", .wind, without: [.hrrr])),
-                windGustMax: weightedMean(daySamples("wind_gusts_10m_max", .wind, without: [.hrrr])),
+                windSpeedMax: windSpeedMax,
+                windGustMax: windGustMax,
                 windDirectionDominant: firstValue("wind_direction_10m_dominant", i),
                 summary: (highP ?? lowP).map { $0.detailedForecast.isEmpty ? $0.shortForecast : $0.detailedForecast },
                 highSpread: highValues.count > 1 ? highValues.max()! - highValues.min()! : nil)
@@ -1161,5 +1168,15 @@ public enum Nowcast {
         }
         // A single light blip isn't rain starting: no line, just as no notification (QA batch 4).
         return nil
+    }
+}
+
+extension ForecastBlender {
+    /// A gust is never below the sustained wind it is a gust of. Nil stays nil, and a gust with no wind
+    /// beside it is left as it is.
+    public static func gustAtLeastWind(_ gust: Double?, wind: Double?) -> Double? {
+        guard let gust else { return nil }
+        guard let wind, wind.isFinite else { return gust }
+        return max(gust, wind)
     }
 }

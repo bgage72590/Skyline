@@ -2,7 +2,7 @@ import Foundation
 import SkylineCore
 
 /// `swift run SkylineBacktest <verified.jsonl> [--since yyyy-mm-dd] [--until yyyy-mm-dd] [--tune]`
-/// `    [--collapse] [--prior days] [--held-out shown|lead|off] [--spread degrees|off]`
+/// `    [--wind] [--collapse] [--prior days] [--held-out shown|lead|off] [--spread degrees|off]`
 ///
 /// Replays the verification log with the previous learner and the current one.
 /// `--since` and `--until` limit which valid times are scored (UTC, until exclusive).
@@ -18,6 +18,7 @@ import SkylineCore
 ///   time-of-day part included; `lead` the lead offset alone; `off` no held-out rule.
 /// - `--spread` is the day-to-day spread of the daily-mean error (°C) above which the correction stays
 ///   off. `off` never holds it off.
+/// - `--wind` replays the per-city wind scale instead, and prints the raw and corrected wind error.
 /// Exit 0 after printing the table. Exit 2 when the path is missing.
 @main
 struct SkylineBacktestMain {
@@ -27,6 +28,7 @@ struct SkylineBacktestMain {
         var until: Date?
         var tune = false
         var collapse = false
+        var wind = false
         var prior: Double = BiasCorrection.fastShrink
         var gate = ForecastReplay.BiasGate.live
         var path: String?
@@ -35,6 +37,11 @@ struct SkylineBacktestMain {
             let arg = args[index]
             if arg == "--tune" {
                 tune = true
+                index += 1
+                continue
+            }
+            if arg == "--wind" {
+                wind = true
                 index += 1
                 continue
             }
@@ -80,14 +87,17 @@ struct SkylineBacktestMain {
             path = arg
             index += 1
         }
-        guard let path, !path.isEmpty else {
+        guard let path, !path.isEmpty, !(wind && tune) else {
             usage()
             return
         }
         do {
             var records = try ForecastReplay.read(path: path)
             if collapse { records = AccuracySync.collapsedForScoring(records) }
-            if tune {
+            if wind {
+                let options = ForecastReplay.Options(scoreFrom: since, scoreUntil: until)
+                print(WindReplay.evaluate(records, options: options).text)
+            } else if tune {
                 print(ForecastReplay.tune(records))
             } else {
                 let options = ForecastReplay.Options(scoreFrom: since, scoreUntil: until,
@@ -111,7 +121,7 @@ struct SkylineBacktestMain {
 
     static func usage() {
         let text = "usage: SkylineBacktest <verified.jsonl> [--since yyyy-mm-dd] [--until yyyy-mm-dd] [--tune]"
-            + " [--collapse] [--prior days] [--held-out shown|lead|off] [--spread degrees|off]\n"
+            + " [--wind] [--collapse] [--prior days] [--held-out shown|lead|off] [--spread degrees|off]\n"
         FileHandle.standardError.write(Data(text.utf8))
         exit(2)
     }

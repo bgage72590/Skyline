@@ -244,6 +244,8 @@ final class WeatherStore {
     @ObservationIgnored private var staggerQueue: [WeatherLocation] = []
     /// Bumped on cancel so a finishing worker does not clear a newer stagger task.
     @ObservationIgnored private var staggerGeneration = 0
+    /// The one rebuild after the accuracy history loads has been arranged (`rebuildOnceAccuracyHistoryLoads`).
+    @ObservationIgnored private var historyRebuildStarted = false
     /// Last background dequeue time — hide/wake/restart must not collapse spacing below 15 s.
     @ObservationIgnored private var lastStaggerDequeueAt: Date?
 
@@ -497,14 +499,17 @@ final class WeatherStore {
 
     // MARK: Loading
 
+    /// - Parameter afterHistoryLoad: the one rebuild after the accuracy history has loaded
+    ///   (`rebuildOnceAccuracyHistoryLoads`). It skips the 10-minute store guard and asks the service for a
+    ///   report of its own. The forecast still comes from the download cache while that is fresh.
     func load(_ location: WeatherLocation, force: Bool = false,
               allowNetwork: Bool? = nil, role: RefreshPlanner.Role? = nil,
-              lightBackground: Bool? = nil) async {
+              lightBackground: Bool? = nil, afterHistoryLoad: Bool = false) async {
         let resolvedRole = role ?? roleFor(location.id)
         // 10-min store guard: only fresh-cadence with no explicit allowNetwork (CR M3).
         // A live NWS/MET stand-in, or a forecast host still in backoff, must retry when the backoff ends.
         let hostBackoff = await service.backoff(for: OpenMeteoQuota.forecastHost) != nil
-        if !force, RefreshPlanner.appliesStoreGuard(role: role, allowNetwork: allowNetwork),
+        if !force, !afterHistoryLoad, RefreshPlanner.appliesStoreGuard(role: role, allowNetwork: allowNetwork),
            let existing = reports[location.id], errors[location.id] == nil, !existing.isOfflineFallback,
            !SourceFallbackRoute.bypassesStoreGuard(degraded: existing.openMeteoDegraded == true,
                                                    hostBackoff: hostBackoff),
@@ -523,7 +528,8 @@ final class WeatherStore {
                                                   allowNetwork: allowNetwork, role: resolvedRole,
                                                   windowVisible: isMainWindowVisible,
                                                   isNotifyCity: notifyIDs.contains(location.id),
-                                                  lightBackground: lightBackground)
+                                                  lightBackground: lightBackground,
+                                                  afterHistoryLoad: afterHistoryLoad)
             // My Location moved while this was loading: this answer is for the old place (L4).
             // Not recorded as an attempt.
             if location.isCurrentLocation,
@@ -536,6 +542,7 @@ final class WeatherStore {
             if defaults.bool(forKey: "SkylineDemoRain") { report.minutely = Self.demoRain(from: report.current.time) }
             reports[location.id] = report
             publishWidget()
+            rebuildOnceAccuracyHistoryLoads()
 
             // Cache-only warm-up (launch): keep whatever was on disk without an offline banner (§4.3).
             if allowNetwork == false {
@@ -806,6 +813,25 @@ final class WeatherStore {
         let ordinals = picked.compactMap { id in allLocations.firstIndex(where: { $0.id == id }).map { $0 + 1 } }
         SkylineLog.refreshDropdown(ordinals: ordinals)
         if !stale.isEmpty { enqueueStagger(stale) }
+    }
+
+    /// The first forecasts after launch are built while the accuracy history is still being read. They use
+    /// the station and readings the last run saved, and a city with nothing saved goes without the official
+    /// reading until its next refresh, up to 10 minutes on. So once, when the history is in, the viewed and
+    /// menu-bar cities are built again past the store guard. The forecast itself is still cached: the only
+    /// new request is the station's. Started by the first report to land, when the read is already under way.
+    private func rebuildOnceAccuracyHistoryLoads() {
+        guard !historyRebuildStarted else { return }
+        historyRebuildStarted = true
+        let service = self.service
+        Task { [weak self] in
+            guard await service.waitForAccuracyHistory(), let self else { return }
+            var seen = Set<String>()
+            for location in [self.selectedLocation, self.menuBarLocation].compactMap({ $0 })
+            where seen.insert(location.id).inserted && self.reports[location.id] != nil {
+                await self.load(location, afterHistoryLoad: true)
+            }
+        }
     }
 
     func refreshAll(force: Bool) async {
@@ -1209,8 +1235,9 @@ final class WeatherStore {
 
     /// Settings › Reset Accuracy Data (L23).
     func resetAccuracyData() async {
-        await service.verifier?.reset()
-        await service.history?.reset()
+        // One call: the verifier, the saved outlooks, and the display-only stores (station readings, the
+        // anchor's learned decay, the shadow logs).
+        await service.resetAccuracyData()
         accuracy = [:]
         for location in allLocations { await refreshAccuracy(for: location) }
     }

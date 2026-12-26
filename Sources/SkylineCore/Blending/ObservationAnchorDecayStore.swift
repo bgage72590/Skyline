@@ -214,6 +214,16 @@ public actor ObservationAnchorDecayStore {
         return changed
     }
 
+    /// Forgets every city's measured decay and the reports waiting to be scored, and deletes the file
+    /// ("Reset Accuracy Data"). Every city is back on the default decay and horizon.
+    public func reset() {
+        loaded = true
+        cities = [:]
+        if let directory {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(Self.fileName))
+        }
+    }
+
     /// Past `maxPlaces`, the cities touched longest ago go.
     private func trim() {
         guard cities.count > Self.maxPlaces else { return }

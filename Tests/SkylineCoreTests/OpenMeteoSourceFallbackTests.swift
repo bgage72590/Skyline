@@ -412,10 +412,13 @@ final class OpenMeteoSourceFallbackTests: XCTestCase {
                                 encoding: .utf8)
         XCTAssertTrue(source.contains("-SkylineSourceFallback"))
         XCTAssertTrue(source.contains("-SkylineSimulateOMDown"))
+        var texts: [String] = try ServiceSource.weatherServiceFiles().map(\.text)
+        XCTAssertGreaterThan(texts.count, 1, "the service and its extensions were found")
         for rel in ["Sources/SkylineCore/Services/SourceFallback.swift",
-                    "Sources/SkylineCore/Services/WeatherService.swift",
                     "Sources/Skyline/Stores/WeatherStore.swift"] {
-            let text = try String(contentsOf: repoRoot().appendingPathComponent(rel), encoding: .utf8)
+            texts.append(try String(contentsOf: repoRoot().appendingPathComponent(rel), encoding: .utf8))
+        }
+        for text in texts {
             for line in text.split(separator: "\n") where line.contains("-SkylineSourceFallback") || line.contains("-SkylineSimulateOMDown") {
                 XCTAssertFalse(line.contains("UserDefaults"), String(line))
             }
@@ -423,8 +426,8 @@ final class OpenMeteoSourceFallbackTests: XCTestCase {
     }
 
     func testFallbackPathDoesNotScoreOrCorrect() throws {
-        let text = try String(contentsOf: repoRoot().appendingPathComponent("Sources/SkylineCore/Services/WeatherService.swift"),
-                              encoding: .utf8)
+        // Whichever service file holds the fallback path: both functions are declared in the same one.
+        let text = try ServiceSource.file(declaring: "func assembleLiveAlternate").text
         guard let start = text.range(of: "func assembleLiveAlternate") else {
             return XCTFail("assembleLiveAlternate missing")
         }
@@ -619,13 +622,13 @@ final class OpenMeteoSourceFallbackTests: XCTestCase {
 
     /// `sha256sum` when it is on PATH, otherwise `shasum -a 256`. Throws when neither runs.
     func sha256Hex(_ data: Data) throws -> String {
-        if let hex = try? hash(command: "sha256sum", arguments: [], data: data) { return hex }
-        if let hex = try? hash(command: "shasum", arguments: ["-a", "256"], data: data) { return hex }
+        if let hex = try? digestHex(command: "sha256sum", arguments: [], data: data) { return hex }
+        if let hex = try? digestHex(command: "shasum", arguments: ["-a", "256"], data: data) { return hex }
         struct NoDigest: Error {}
         throw NoDigest()
     }
 
-    func hash(command: String, arguments: [String], data: Data) throws -> String {
+    func digestHex(command: String, arguments: [String], data: Data) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = [command] + arguments

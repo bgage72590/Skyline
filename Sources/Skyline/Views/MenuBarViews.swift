@@ -386,6 +386,18 @@ struct MenuBarContentView: View {
                         .font(.callout.weight(.medium)).monospacedDigit()
                         .lineLimit(1).minimumScaleFactor(0.8)
                 }
+                // "Observed at KNYC, 12 min ago": the station reading "now" was anchored to. Hidden without one.
+                if let badge = report.officialObservation {
+                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                        if let caption = badge.caption(at: context.date) {
+                            Text(caption)
+                                .font(.caption)
+                                .opacity(0.75)
+                                .lineLimit(1).minimumScaleFactor(0.8)
+                                .accessibilityLabel(badge.accessibilityText(at: context.date) ?? caption)
+                        }
+                    }
+                }
             }
             Spacer(minLength: 8)
             VStack(alignment: .trailing, spacing: 0) {
