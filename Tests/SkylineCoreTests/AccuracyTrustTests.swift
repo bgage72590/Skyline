@@ -500,7 +500,11 @@ final class AccuracyTrustTests: XCTestCase {
         // Rain blending and calibration: the saved place's lower-48 answer goes to the blend (nowcast gate),
         // the calibrated curve is applied with its lead term, the icons are decided again on the calibrated
         // chance (hours, and the days drawn again from them), and the amount lift skips suppressed leads.
-        XCTAssertEqual(added.count, 565, serviceDiff)
+        // The display anchor on the official station's reading (and today's observed high and low) comes after
+        // the raw series is captured and after the winter totals, and the nearby-station shadow log is started
+        // beside it. Measurement still takes the raw copies; the winter scorecard reads the hours as they were
+        // before the anchor.
+        XCTAssertEqual(added.count, 654, serviceDiff)
         XCTAssertTrue(added.contains { $0.contains("PopCalibration.apply") }, serviceDiff)
         XCTAssertFalse(serviceDiff.contains("BiasCorrection"), serviceDiff)
     }

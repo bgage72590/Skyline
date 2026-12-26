@@ -156,6 +156,13 @@ public actor WeatherService {
     private let sourceFallbackEnabled: @Sendable () -> Bool
     /// The verify task started for a source-fallback report, so tests can wait without sleeping.
     private var sourceVerifyTask: Task<Void, Never>?
+    /// The official station's readings for the display anchor. Never read by measurement.
+    private let observationFeed: OfficialObservationFeed
+    /// Each city's own anchor decay and horizon.
+    private let anchorDecay: ObservationAnchorDecayStore
+    /// Shadow log of the non-airport stations nearby. Nothing on screen reads it.
+    private let nearbyStations: NearbyStationShadowLogger
+    private var nearbyStationsTask: Task<Void, Never>?
 
     public init(client: HTTPClient = URLSessionHTTPClient(),
                 cache: ResponseCache = ResponseCache(directory: ResponseCache.defaultDirectory()),
@@ -164,7 +171,13 @@ public actor WeatherService {
                 persistQuotaMarker: Bool = true,
                 now: @escaping @Sendable () -> Date = { Date() },
                 winterSettings: WinterSettings? = nil,
-                sourceFallbackEnabled: @escaping @Sendable () -> Bool = { SourceFallbackSwitch.isEnabled() }) {
+                sourceFallbackEnabled: @escaping @Sendable () -> Bool = { SourceFallbackSwitch.isEnabled() },
+                observationFeed: OfficialObservationFeed = .shared,
+                anchorDecay: ObservationAnchorDecayStore = .shared,
+                nearbyStations: NearbyStationShadowLogger = .shared) {
+        self.observationFeed = observationFeed
+        self.anchorDecay = anchorDecay
+        self.nearbyStations = nearbyStations
         self.client = client
         self.cache = cache
         self.verifier = verifier
@@ -646,6 +659,14 @@ public actor WeatherService {
                                                issued: issuedNow, gate: winterGate, factory: winterSettings.factory)
         daily = winterApplied.daily
         let winterCandidates = winterApplied.candidates
+        // T1 / T3: the hours and today's row are pulled toward what the official station measured. Display
+        // only. Measurement took `rawHourly` and `rawDaily` above, and the winter scorecard reads
+        // `unanchoredHourly`, so no score, weight or correction ever sees a reading through this.
+        let unanchoredHourly = hourly
+        let official = await officialObservations(key: key, timeZone: tz, cityElevationM: om.elevation,
+                                                  allowNetwork: allowNetwork)
+        let anchored = await anchorToOfficial(official, key: key, hourly: &hourly, daily: &daily,
+                                              current: current, now: issuedNow, timeZone: tz)
         // The headline is the blend at the issued clock, not the Open-Meteo valid time.
         // "Feels like" keeps its offset from the air temperature. Header fields that the blend
         // actually has replace the single-model current; cloud, UV, precip amount, day flag and
@@ -663,6 +684,8 @@ public actor WeatherService {
             if let pressure = header.pressure { current.pressure = pressure }
             if let visibility = header.visibility { current.visibility = visibility }
         }
+        // The reading plus the forecast's own change since it, in place of the interpolated blend.
+        if let anchored { ObservationAnchor.applyHeadline(anchored, to: &current) }
         // Dew point never above the corrected headline temperature (B8). Only when corrected: PR 1 bytes unchanged.
         if corrected, let dp = current.dewPoint { current.dewPoint = min(dp, current.temperature) }
         // The header's "Rain" agrees with the 15-minute nowcast (dropdown review S3).
@@ -724,7 +747,7 @@ public actor WeatherService {
                                               forecastGridData: gridURL,
                                               isUSA: AppliedTemperatureWeightStore.isUSALocationKey(key),
                                               measurementEnabled: true, days: winterCandidates,
-                                              modelKinds: WinterTotals.modelKindString(hourly: hourly, issued: issuedNow))
+                                              modelKinds: WinterTotals.modelKindString(hourly: unanchoredHourly, issued: issuedNow))
                 let collector = verifier.winter
                 let station = winterStation
                 winterCollectTask = Task.detached(priority: .utility) {
@@ -779,6 +802,23 @@ public actor WeatherService {
                                                          now: current.time)
         report.forecastMode = .blend
         report.winterStorm = winterStormForReport
+        if let anchored, let station = official?.station {
+            report.officialObservation = OfficialObservationBadge(
+                observedAtStation: station.id, stationName: station.name,
+                observedTemperatureC: anchored.reading.temperatureC, observedAt: anchored.reading.time,
+                anchorShiftC: anchored.anchorC)
+        }
+        // Shadow only, for a city on screen: what the non-airport stations nearby report. Nothing waits for it.
+        if role != .background, allowNetwork != false, let stations = nws?.point.observationStations {
+            let logger = nearbyStations, client = client, elevation = om.elevation, service = self
+            let officialReadings = official?.observations
+            nearbyStationsTask = Task.detached(priority: .utility) {
+                await logger.recordIfDue(key: key, pin: coord, pinElevationM: elevation, stationsURL: stations,
+                                         official: officialReadings, client: client) {
+                    await service.backoff(for: NearbyStationShadow.host) != nil
+                }
+            }
+        }
         if displayOn && winterSettings.displayQA && !stripStaleSnow {
             report = WinterDisplay.applyQA(report, now: issuedNow, factory: winterSettings.factory)
         }
@@ -800,6 +840,55 @@ public actor WeatherService {
             report.modelSeries = []
         }
         return report
+    }
+
+    /// The city's truth station and its readings for today, for the display anchor. Nil when the anchor is
+    /// switched off, or the city has no station yet. The readings are nil when none were ever fetched.
+    ///
+    /// A station that fails the siting rule is returned without readings and none are asked for. No request
+    /// is made on a cache-only load, or while the station's host has asked for a pause.
+    private func officialObservations(key: String, timeZone: TimeZone, cityElevationM: Double?,
+                                      allowNetwork: Bool?) async -> (station: OfficialStation, observations: OfficialObservations?)? {
+        guard ObservationAnchor.isEnabled(), let verifier,
+              let station = await verifier.officialStationIfKnown(for: key, cityElevationM: cityElevationM) else { return nil }
+        guard station.sitingOK else { return (station, nil) }
+        let host = station.feed == .nwsStation ? "api.weather.gov" : "aviationweather.gov"
+        let mayFetch = allowNetwork != false && backoff(for: host) == nil
+        let observations = await observationFeed.observations(key: key, station: station, timeZone: timeZone,
+                                                              client: client, allowNetwork: mayFetch)
+        return (station, observations)
+    }
+
+    /// T1 then T3, on the displayed hours and days only.
+    ///
+    /// T1 needs a reading at most 90 minutes old from the city's own station. T3 needs only today's readings
+    /// from it: a maximum measured four hours ago is still today's.
+    /// - Returns: what the anchor did, or nil when there was no reading to anchor on.
+    private func anchorToOfficial(_ official: (station: OfficialStation, observations: OfficialObservations?)?,
+                                  key: String, hourly: inout [HourlyForecast], daily: inout [DailyForecast],
+                                  current: CurrentConditions, now: Date, timeZone: TimeZone) async -> ObservationAnchor.Applied? {
+        guard let official, let observations = official.observations else { return nil }
+        guard case .success(let reading) = ObservationAnchor.usableReading(observations, station: official.station, now: now) else {
+            // No fresh reading, or not this station's. Only the first leaves today's extremes usable.
+            if official.station.sitingOK, observations.stationID.caseInsensitiveCompare(official.station.id) == .orderedSame {
+                ObservationAnchor.applyObservedExtremes(daily: &daily, readings: observations.readings, now: now, timeZone: timeZone)
+            }
+            return nil
+        }
+        let parameters = await anchorDecay.parameters(for: key, resolvingWith: observations.readings, now: now)
+        let unanchored = hourly
+        let applied = ObservationAnchor.apply(hourly: &hourly, daily: &daily, current: current, reading: reading,
+                                              now: now, timeZone: timeZone, parameters: parameters)
+        if let applied {
+            await anchorDecay.note(key: key, issued: now, anchorC: applied.anchorC, unanchored: unanchored)
+        }
+        ObservationAnchor.applyObservedExtremes(daily: &daily, readings: observations.readings, now: now, timeZone: timeZone)
+        return applied
+    }
+
+    /// Tests that need the nearby-station round to finish.
+    func waitForNearbyStationsForTesting() async {
+        await nearbyStationsTask?.value
     }
 
     /// Sky-only NWS override. Reuses the hourly forecast already fetched. Missing, stale, gapped
