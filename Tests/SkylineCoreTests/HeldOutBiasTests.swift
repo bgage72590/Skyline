@@ -55,7 +55,7 @@ final class HeldOutBiasTests: XCTestCase {
         let slow = BiasCorrection.estimate(rows: steady, asOf: at).targetC
         let fast = BiasCorrection.estimate(rows: steady, asOf: at, shrinkPrior: BiasCorrection.fastShrink).targetC
         XCTAssertEqual(slow, 1.5 * 40 / 80, accuracy: 1e-9)
-        XCTAssertEqual(fast, 1.5 * 40 / 52, accuracy: 1e-9)
+        XCTAssertEqual(fast, 1.5 * 40 / (40 + BiasCorrection.fastShrink), accuracy: 1e-9)
         XCTAssertGreaterThan(fast, slow)
 
         let errors = (20..<40).flatMap { d in
@@ -668,7 +668,9 @@ final class HeldOutBiasTests: XCTestCase {
             let start = day(-d)
             for i in 0..<40 {
                 let valid = start.addingTimeInterval(Double(i % 20 + 1) * 3600)
-                let issued = valid.addingTimeInterval(-Double(3 + i / 20) * 3600)
+                // Two forecasts of each hour, issued three hours apart as one Mac's are. Under 90 minutes
+                // apart they are two Macs' copies of one forecast and count once toward the 300 pairs.
+                let issued = valid.addingTimeInterval(-Double(2 + 3 * (i / 20)) * 3600)
                 recs.append(VerifiedRecord(
                     ForecastRecord(loc: key, issued: issued, valid: valid,
                                    f: [VerificationSource.blend.rawValue: SourceValues(t: 12),

@@ -178,7 +178,7 @@ final class ModelWeightsTests: XCTestCase {
         XCTAssertEqual(daily[1].windGustMax ?? -1, gust, accuracy: 1e-6)
     }
 
-    // MARK: B2 — nearest ASOS airport, else the first station
+    // MARK: B2 — nearest ASOS airport, else no station (more in TruthQualityTests)
 
     func testNearestASOSAirportBeatsFirstListEntry() throws {
         let point = Coordinate(latitude: 37.78, longitude: -122.42) // downtown SF
@@ -214,7 +214,7 @@ final class ModelWeightsTests: XCTestCase {
         XCTAssertEqual(chosen.id, "KLGA")
     }
 
-    func testNoASOSFallsBackToFirstStation() throws {
+    func testNoASOSAirportMeansNoStation() throws {
         let point = Coordinate(latitude: 34.05, longitude: -118.25)
         let json = """
         {"type":"FeatureCollection","features":[
@@ -224,8 +224,9 @@ final class ModelWeightsTests: XCTestCase {
            "properties":{"stationIdentifier":"KSDB","name":"Sandberg","provider":"ASOS"}}
         ]}
         """
-        let chosen = try XCTUnwrap(NWSObservationParser.verificationStation(Data(json.utf8), near: point))
-        XCTAssertEqual(chosen.id, "FHMC1")
+        // A river gauge first on the list used to become the truth. Sandberg is ASOS and not an airport.
+        XCTAssertNil(try NWSObservationParser.verificationStation(Data(json.utf8), near: point))
+        XCTAssertEqual(try NWSObservationParser.firstStation(Data(json.utf8))?.id, "FHMC1")
     }
 
     func testVerifierStoresNearestASOS() async throws {

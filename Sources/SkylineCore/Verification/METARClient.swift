@@ -178,6 +178,10 @@ public enum METARClient {
         return out.sorted { $0.time < $1.time }
     }
 
+    /// What a US reading is filed under when its station wasn't known (`BenchmarkStore.recordNWSTemps`).
+    /// Not a station, so a pair made from such a row names none.
+    static let unknownNWSStationID = "NWS"
+
     /// Convert stored station rows to `StationObservation` for reuse with `ObservationAggregator` / daily extremes.
     ///
     /// A METAR report is marked as one, so two of them half an hour apart are enough to label an hour: a
@@ -194,7 +198,8 @@ public enum METARClient {
             return StationObservation(time: $0.time, temperatureC: $0.temperatureC, windKmh: $0.windKmh,
                                       precipLastHourMM: $0.precipMM, precipitating: $0.wet ?? false,
                                       feed: $0.isMETARReport ? .metarReport : .nwsStation,
-                                      weatherObserved: !couldNotTell)
+                                      weatherObserved: !couldNotTell,
+                                      stationID: $0.stationID == unknownNWSStationID ? nil : $0.stationID)
         }
     }
 

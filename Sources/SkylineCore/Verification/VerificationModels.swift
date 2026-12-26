@@ -120,11 +120,27 @@ public struct ObservedHour: Codable, Hashable, Sendable {
     public var wet: Bool?
     /// Measured precipitation (mm) for that hour, when the station reports it.
     public var p: Double?
+    /// The station that measured the hour (`KJFK`). Saved as `s`, and left out of the line when nil, as it is
+    /// on every pair saved before the station was kept. Two Macs can check the same city against two
+    /// stations, so scoring keeps one station per city (`TruthStation`) and needs to know whose reading
+    /// each pair holds.
+    public var stationID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case t, w, wet, p
+        case stationID = "s"
+    }
 
     /// Non-finite values are dropped (M3, see `SourceValues.init`).
-    public init(t: Double? = nil, w: Double? = nil, wet: Bool? = nil, p: Double? = nil) {
+    public init(t: Double? = nil, w: Double? = nil, wet: Bool? = nil, p: Double? = nil, stationID: String? = nil) {
         func ok(_ x: Double?) -> Double? { x.flatMap { $0.isFinite ? $0 : nil } }
         self.t = ok(t); self.w = ok(w); self.wet = wet; self.p = ok(p)
+        self.stationID = TruthStation.normalized(stationID)
+    }
+
+    /// True when `other` holds the same reading, whichever station either says it came from.
+    func sameReading(as other: ObservedHour) -> Bool {
+        t == other.t && w == other.w && wet == other.wet && p == other.p
     }
 
     /// The smallest hourly amount (mm) that counts as measurable rain. It is the amount a forecast has to
@@ -303,17 +319,73 @@ public struct DailyForecastIssue: Codable, Hashable, Sendable {
     /// day chance is raised to when it is lower. Nil when the hours don't cover the whole window, and on
     /// rows written before it was recorded.
     public var rawHourlyPeakChance: Double?
+    /// The day's high as it was on screen (°C): the blend's daily high after the bias correction and after
+    /// it was widened to the corrected hours (`BiasCorrection.apply`). `highs["skyline"]` is the same day
+    /// before the correction. Kept to measure the shown value (`DailyShownScore`); nothing learns from it.
+    /// Nil on rows written before it was recorded.
+    public var shownHighC: Double?
+    /// The day's low as it was on screen (°C). See `shownHighC`.
+    public var shownLowC: Double?
 
     public init(loc: String, issued: Date, localDay: Date, timeZoneIdentifier: String,
                 highs: [String: Double], lows: [String: Double],
                 rawHourlyMaxC: Double? = nil, rawHourlyMinC: Double? = nil,
                 highLowRule: Int? = nil,
-                chances: [String: Double]? = nil, rawHourlyPeakChance: Double? = nil) {
+                chances: [String: Double]? = nil, rawHourlyPeakChance: Double? = nil,
+                shownHighC: Double? = nil, shownLowC: Double? = nil) {
         self.loc = loc; self.issued = issued; self.localDay = localDay
         self.timeZoneIdentifier = timeZoneIdentifier; self.highs = highs; self.lows = lows
         self.rawHourlyMaxC = rawHourlyMaxC; self.rawHourlyMinC = rawHourlyMinC
         self.highLowRule = highLowRule
         self.chances = chances; self.rawHourlyPeakChance = rawHourlyPeakChance
+        self.shownHighC = shownHighC.flatMap { $0.isFinite ? $0 : nil }
+        self.shownLowC = shownLowC.flatMap { $0.isFinite ? $0 : nil }
+    }
+}
+
+/// How the day-ahead daily high and low that were on screen did against what the station measured.
+/// Measurement only: nothing is tuned from it and nothing shown changes.
+///
+/// The daily offsets are learned from one quantity and applied to another. They are learned from the
+/// highest and lowest hour of the uncorrected hourly curve, against the station's on-the-hour readings
+/// (`BenchmarkStore.learnTraining`). They are applied to the blend's daily high and low, which the screen
+/// shows and which are scored against every reading of the day. Each side below puts the three next to each
+/// other on the same days: the shown value, the blend's value before the correction, and the error the
+/// offset was learned from.
+public struct DailyShownScore: Codable, Hashable, Sendable {
+    public struct Side: Codable, Hashable, Sendable {
+        /// Days scored: those with a shown value, the blend's value, and a finished day of readings.
+        public var n: Int
+        /// Mean |shown − observed|, °C.
+        public var shownMAE: Double
+        /// Mean (shown − observed), °C. Below zero the screen ran cold.
+        public var shownBias: Double
+        /// The same for the blend's daily value before the correction.
+        public var blendMAE: Double
+        public var blendBias: Double
+        /// Mean of the error the daily offset was learned from on those days (the uncorrected hourly curve's
+        /// extreme minus the station's on-the-hour extreme). The offset is right for the shown value only as
+        /// far as this agrees with `blendBias`. Nil when none of the days has a training row yet.
+        public var learnedBias: Double?
+        /// How many of the days that mean covers.
+        public var learnedN: Int
+
+        public init(n: Int, shownMAE: Double, shownBias: Double, blendMAE: Double, blendBias: Double,
+                    learnedBias: Double? = nil, learnedN: Int = 0) {
+            self.n = n; self.shownMAE = shownMAE; self.shownBias = shownBias
+            self.blendMAE = blendMAE; self.blendBias = blendBias
+            self.learnedBias = learnedBias; self.learnedN = learnedN
+        }
+
+        /// How much of the blend's error the correction took off the shown value, °C. Below zero it added some.
+        public var gain: Double { blendMAE - shownMAE }
+    }
+
+    public var high: Side?
+    public var low: Side?
+
+    public init(high: Side? = nil, low: Side? = nil) {
+        self.high = high; self.low = low
     }
 }
 
@@ -473,14 +545,19 @@ public struct BenchmarkSummary: Codable, Hashable, Sendable, Equatable {
     /// How the day-ahead daily rain chance did. Nil until a day with a recorded chance has been checked, and
     /// on summaries saved before the chance was recorded.
     public var dailyChance: DailyChanceScore?
+    /// How the daily high and low that were on screen did. Nil until a day with a recorded shown value has
+    /// been checked, and on summaries saved before it was recorded.
+    public var dailyShown: DailyShownScore?
 
     public init(rows: [Row], stationID: String? = nil, stationName: String? = nil,
                 stationDistanceKm: Double? = nil,
                 metNorwayAttribution: String = "Data: MET Norway, CC BY 4.0",
-                pairedHourly: PairedHourly? = nil, dailyChance: DailyChanceScore? = nil) {
+                pairedHourly: PairedHourly? = nil, dailyChance: DailyChanceScore? = nil,
+                dailyShown: DailyShownScore? = nil) {
         self.rows = rows; self.stationID = stationID; self.stationName = stationName
         self.stationDistanceKm = stationDistanceKm; self.metNorwayAttribution = metNorwayAttribution
         self.pairedHourly = pairedHourly; self.dailyChance = dailyChance
+        self.dailyShown = dailyShown
     }
 }
 

@@ -663,6 +663,9 @@ public actor WeatherService {
         // only. Measurement took `rawHourly` and `rawDaily` above, and the winter scorecard reads
         // `unanchoredHourly`, so no score, weight or correction ever sees a reading through this.
         let unanchoredHourly = hourly
+        // The days as the bias correction left them, before the display anchor, for the shown daily
+        // high/low measurement (T5): the anchor is display only and stays out of every record.
+        let unanchoredDaily = daily
         let official = await officialObservations(key: key, timeZone: tz, cityElevationM: om.elevation,
                                                   allowNetwork: allowNetwork)
         let anchored = await anchorToOfficial(official, key: key, hourly: &hourly, daily: &daily,
@@ -734,6 +737,9 @@ public actor WeatherService {
             let measureTZ = om.timezone
             let measureDaily = measureFresh ? rawDaily : []
             let measureHourly = measureFresh ? rawHourly : []
+            // The days as they are shown: nothing after the correction moves a high or a low. Measured
+            // next to the uncorrected ones, never learned from.
+            let measureShown = measureFresh ? unanchoredDaily : []
             let measureCoord = coord
             let measureIsUS = location.isLikelyInNWSCoverage
             let measureElev = om.elevation
@@ -764,7 +770,8 @@ public actor WeatherService {
                                            cityElevationM: measureElev)
                 await verifier.runMeasurement(key: key, coordinate: measureCoord, timeZoneIdentifier: measureTZ,
                                               daily: measureDaily, openMeteo: omForVerify, blended: measureHourly,
-                                              isUS: measureIsUS, cityElevationM: measureElev)
+                                              isUS: measureIsUS, cityElevationM: measureElev,
+                                              shownDaily: measureShown)
             }
         }
 
