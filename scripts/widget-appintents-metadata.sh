@@ -25,6 +25,8 @@ AI_DIR="$BUILD_DIR/appintents-widget"; rm -rf "$AI_DIR"; mkdir -p "$AI_DIR"
 SDK="$(xcrun --show-sdk-path)"
 TRIPLE="$(uname -m)-apple-macosx15.0"
 TOOLCHAIN="$(dirname "$(dirname "$(dirname "$(xcrun -f swiftc)")")")"
+# SwiftUI macros such as @State live in the macOS platform's plugins, not the toolchain's.
+PLATFORM_PLUGINS="$(xcode-select -p)/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins"
 SOURCES=$(find "$ROOT/Sources/SkylineWidget" -name '*.swift' | sort)
 printf '%s\n' $SOURCES > "$AI_DIR/sources.txt"
 CV_LIST="$AI_DIR/constvals.txt"; : > "$CV_LIST"
@@ -35,7 +37,7 @@ for f in $(grep -l 'AppIntent\|AppEntity\|EntityQuery' $SOURCES); do
   if xcrun swiftc -frontend -c -primary-file "$f" $(echo "$SOURCES" | grep -vx "$f") \
       -module-name SkylineWidget -sdk "$SDK" -target "$TRIPLE" -I "$MODULE_BIN/Modules" -I "$MODULE_BIN" \
       ${DEFINE:+$DEFINE} -application-extension \
-      -swift-version 5 -O -plugin-path "$TOOLCHAIN/usr/lib/swift/host/plugins" \
+      -swift-version 5 -O -plugin-path "$TOOLCHAIN/usr/lib/swift/host/plugins" -plugin-path "$PLATFORM_PLUGINS" \
       -const-gather-protocols-file "$ROOT/scripts/appintents-protocols.json" \
       -emit-const-values-path "$AI_DIR/$name.swiftconstvalues" -o "$AI_DIR/$name.o" 2>"$AI_DIR/$name.log"; then
     echo "$AI_DIR/$name.swiftconstvalues" >> "$CV_LIST"
