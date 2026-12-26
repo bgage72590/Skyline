@@ -129,7 +129,8 @@ struct AccuracyPanel: View {
                             units: { units.temperatureDelta($0) },
                             qaOverride: qaActive,
                             target: s.target, nPairs: s.nPairs,
-                            stationPending: s.line == BiasCorrection.offStationPending),
+                            stationPending: s.line == BiasCorrection.offStationPending,
+                            unsteady: s.line == BiasCorrection.offUnsteady),
                         appliedC: s.appliedC, nDays: s.nDays, nPairs: s.nPairs, gated: s.gated,
                         autoOff: s.autoOff, sitingOK: s.sitingOK)
                     return copy

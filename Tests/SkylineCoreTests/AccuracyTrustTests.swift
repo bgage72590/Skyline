@@ -496,11 +496,14 @@ final class AccuracyTrustTests: XCTestCase {
         // The BiasCorrection.apply call itself is unchanged, so that word stays out of the diff.
         // The first report after launch takes its weights from the small saved files; the history is read behind it.
         // The alerts-only poll adds alerts(for:) and a ttl parameter on fetchAlerts.
-        XCTAssertEqual(removed.count, 54, serviceDiff)
+        // The measurement call is also handed the days as shown (one more argument on its last line).
+        XCTAssertEqual(removed.count, 55, serviceDiff)
         // Rain blending and calibration: the saved place's lower-48 answer goes to the blend (nowcast gate),
         // the calibrated curve is applied with its lead term, the icons are decided again on the calibrated
         // chance (hours, and the days drawn again from them), and the amount lift skips suppressed leads.
-        XCTAssertEqual(added.count, 565, serviceDiff)
+        // Measuring the shown daily high and low: the corrected days are captured for the measurement
+        // task and passed to it. They are read there, never written back.
+        XCTAssertEqual(added.count, 570, serviceDiff)
         XCTAssertTrue(added.contains { $0.contains("PopCalibration.apply") }, serviceDiff)
         XCTAssertFalse(serviceDiff.contains("BiasCorrection"), serviceDiff)
     }

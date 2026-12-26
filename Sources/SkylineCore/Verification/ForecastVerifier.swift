@@ -68,7 +68,27 @@ public actor ForecastVerifier {
         var stationID: String?
         var stationName: String?
         var stationFetched: Date?
+        /// The station this city's pairs are scored against (`TruthStation`), as last worked out here. Kept
+        /// only to notice a change. Nil in files from before a pair kept its station.
+        var truthStationID: String?
+        /// The last changes of that station, oldest first, so a jump in a city's scores can be traced.
+        var truthStationChanges: [TruthStationChange]?
+        /// Whether the US station passes the siting rule learning needs (`BiasCorrection.sitingPasses`).
+        /// Nil until the station's distance is known; the weights then learn as they did before the rule.
+        /// False as well once the place is found to have no official station (`forgetStation`).
+        var sitingOK: Bool?
     }
+
+    /// One change of a city's truth station, as this Mac noticed it.
+    struct TruthStationChange: Codable, Hashable, Sendable {
+        var from: String
+        var to: String
+        /// The old station's last pair. Hours after it are scored against `to`.
+        var after: Date
+        /// When this Mac noticed.
+        var noted: Date
+    }
+    static let maxTruthStationChanges = 20
 
     private let directory: URL
     private let client: HTTPClient
@@ -91,6 +111,8 @@ public actor ForecastVerifier {
     private var meta: [String: Meta] = [:]
     private var cachedScores: [String: AccuracyScorer.Scores] = [:]
     private var cachedWeights: [String: BlendWeights] = [:]
+    /// Each city's truth station over time, worked out from its pairs and dropped when they change.
+    private var truthTimelines: [String: TruthStation.Timeline] = [:]
     /// Isolated, unsynced store for METAR / MET Norway / daily benchmark (Accuracy PR 1).
     private let benchmark: BenchmarkStore
     /// Review fix: last NWS observations fetched by verifyIfDue, reused (in memory only) for the US
@@ -236,14 +258,15 @@ public actor ForecastVerifier {
               let data = try? await client.get(url, headers: ["Accept": "application/geo+json"]),
               let obs = try? NWSObservationParser.decode(data) else { saveMeta(); return }
         lastNWSObs[key] = obs
-        pairPending(with: obs, key: key)
+        pairPending(with: obs, key: key, stationID: station)
         saveMeta()
     }
 
-    /// Pairs due forecasts with observations (also used by tests).
-    public func ingest(observations obs: [StationObservation], key: String) async {
+    /// Pairs due forecasts with observations (also used by tests). `stationID` is the station the
+    /// observations were asked of; a reading that names its own station keeps that.
+    public func ingest(observations obs: [StationObservation], key: String, stationID: String? = nil) async {
         await loadHistory()
-        pairPending(with: obs, key: key)
+        pairPending(with: obs, key: key, stationID: stationID)
     }
 
     /// A forecast hour is paired once and its label is never looked at again, so it is not paired until the
@@ -251,7 +274,7 @@ public actor ForecastVerifier {
     /// hour passed, it got its label from whichever readings had been published by then: a dry label where
     /// the hourly amount arrived a few minutes later, and no label at all where too few readings were in.
     /// Until then the hour waits on the list, as it already did for up to 36 hours when a station was late.
-    private func pairPending(with obs: [StationObservation], key: String) {
+    private func pairPending(with obs: [StationObservation], key: String, stationID: String? = nil) {
         let t = now()
         var newPairs: [VerifiedRecord] = []
         let latest = obs.map(\.time).max() ?? .distantPast
@@ -260,7 +283,7 @@ public actor ForecastVerifier {
         let pendingChanged = pending.filterCity(key) { r in
             guard r.valid <= dueCutoff else { return true }
             if ObservationAggregator.labelIsSettled(validTime: r.valid, latestObservation: latest),
-               let o = ObservationAggregator.observe(obs, validTime: r.valid) {
+               let o = ObservationAggregator.observe(obs, validTime: r.valid, stationID: stationID) {
                 newPairs.append(VerifiedRecord(r, o))
                 return false
             }
@@ -349,6 +372,7 @@ public actor ForecastVerifier {
     /// Accuracy PR 2 (B15): also clears benchmark/, corrections, training, metar-verified, and caches.
     public func reset() async {
         pending = PendingHistory(); verified = VerifiedHistory(); meta = [:]; cachedScores = [:]; cachedWeights = [:]
+        truthTimelines = [:]
         cachedWeightsMerged = [:]; cachedAppliedDay = [:]
         appliedTemperature = AppliedTemperatureWeightStore()
         cachedOffsets = [:]; cachedTod = [:]; cachedStatuses = [:]; correctionsReady = false
@@ -449,6 +473,7 @@ public actor ForecastVerifier {
         verified.evictResident()
         if resetWon {
             cachedScores = [:]; cachedWeights = [:]
+            truthTimelines = [:]
             heldOutPools = [:]
             clearPopLearning()
             winter.store.generation.bump()
@@ -514,19 +539,27 @@ public actor ForecastVerifier {
         // USA also recomputes when the city-local day rolls, so the rate limit can take its step.
         if let w = cachedWeights[key], (cachedWeightsMerged[key] ?? false) == merge,
            !usa || cachedAppliedDay[key] == dayStamp { return w }
-        // Learn from every member's full record (see `dedupingNOAAFamily(dropDuplicates:)`); display stays de-duplicated.
-        var records = verified.collapsedForScoring(for: key)
-        if merge {
-            records = AccuracySync.collapsedForScoring(records + extra)
+        // A US station that fails the siting rule teaches nothing, as a METAR station abroad that fails it
+        // already didn't (`runMeasurement`): too far or too far up or down, it measures another place. The
+        // proposal is then the weights as shipped, and the daily rate limit walks the applied ones back.
+        let proposal: BlendWeights
+        if usa, meta[key]?.sitingOK == false {
+            proposal = .neutral
+        } else {
+            // Learn from every member's full record (see `dedupingNOAAFamily(dropDuplicates:)`); display stays de-duplicated.
+            var records = verified.collapsedForScoring(for: key, truth: truthTimeline(key))
+            if merge {
+                records = AccuracySync.collapsedForScoring(records + TruthStation.filtered(extra))
+            }
+            records = RRFSBackfill.merge(records, points: RRFSBackfillStore.points(in: directory, key: key))
+            let learning = AccuracyScorer.score(records, now: now(),
+                                               halfLifeDays: AdaptiveWeighting.weightHalfLifeDays, dedupe: false)
+            var cfg = config
+            cfg.kinds = [.temperature, .rain]
+            cfg.rrfsMinDays = AdaptiveWeighting.rrfsGraduateDays
+            cfg.longLeadStricterGates = usa
+            proposal = AdaptiveWeighting.weights(from: learning, config: cfg)
         }
-        records = RRFSBackfill.merge(records, points: RRFSBackfillStore.points(in: directory, key: key))
-        let learning = AccuracyScorer.score(records, now: now(),
-                                           halfLifeDays: AdaptiveWeighting.weightHalfLifeDays, dedupe: false)
-        var cfg = config
-        cfg.kinds = [.temperature, .rain]
-        cfg.rrfsMinDays = AdaptiveWeighting.rrfsGraduateDays
-        cfg.longLeadStricterGates = usa
-        let proposal = AdaptiveWeighting.weights(from: learning, config: cfg)
         let w = usa ? rateLimitedUSAWeights(key: key, proposal: proposal, localDay: dayStamp) : proposal
         cachedWeights[key] = w
         cachedWeightsMerged[key] = merge
@@ -681,6 +714,7 @@ public actor ForecastVerifier {
             }
         }
         let siting = await benchmark.sitingOK(for: key, cityElevationM: cityElevationM)
+        await noteUSSiting(siting, key: key)
         // Always a pair map. Nil used to fall back to sumE/n and turn hourly targets on (F1).
         let grading: [CorrectionTarget: [HeldOutError]]
         if pool.qualifyingPairs > 0 {
@@ -735,11 +769,13 @@ public actor ForecastVerifier {
             // QA override still shows the in-use line for a target that passes the day/pair gate.
             let heldDays = entry?.heldOutDays ?? -1
             let gated = qa ? gate : (gate && heldDays >= BiasCorrection.heldOutMinDays)
+            // A QA override applies whatever the spread says, so its line says "in use".
             let line = BiasCorrection.statusLine(entry: entry, gated: gated, sitingOK: sitingOK,
                                                  switchOn: switchOn, nDays: nDays,
                                                  units: { $0 }, qaOverride: qa,
                                                  target: target, nPairs: nPairs,
-                                                 stationPending: stationPending)
+                                                 stationPending: stationPending,
+                                                 unsteady: !qa && (entry?.isUnsteady ?? false))
             out.append(CorrectionStatus(loc: key, target: target, line: line,
                                         appliedC: offsets[target] ?? 0, nDays: nDays, nPairs: nPairs,
                                         gated: gated, autoOff: entry?.autoOff ?? false, sitingOK: sitingOK))
@@ -752,7 +788,7 @@ public actor ForecastVerifier {
         let s = scores(key)
         let t = now()
         let m = meta[key]
-        let lastWeek = verified.records(for: key, since: t.addingTimeInterval(-7 * 86400))
+        let lastWeek = verified.records(for: key, since: t.addingTimeInterval(-7 * 86400), truth: truthTimeline(key))
         let recentRecords = AccuracySync.collapsedForScoring(lastWeek).filter { $0.r.leadHours < 48 }
         let recent = AccuracyScorer.score(recentRecords, now: t, halfLifeDays: 0)
         let candidates = recent.overall.values.filter { $0.source != .blend && $0.tempN >= config.minSamples }
@@ -788,17 +824,18 @@ public actor ForecastVerifier {
         await loadHistory()
         let stored = await benchmark.hourlyPairs(for: key)
         summary.pairedHourly = Self.derivedPairedHourly(stored: stored, verified: verified,
-                                                        key: key, now: now())
+                                                        key: key, now: now(), truth: truthTimeline(key))
         await benchmark.releaseIdleHistory()
         return summary
     }
 
     /// Display-only pairing streamed directly from packed history without unpacking all records into an array.
     static func derivedPairedHourly(stored: [BenchmarkHourlyPair], verified: VerifiedHistory,
-                                    key: String, now: Date) -> PairedHourly {
+                                    key: String, now: Date,
+                                    truth: TruthStation.Timeline? = nil) -> PairedHourly {
         let cutoff = now.addingTimeInterval(-BenchmarkStore.retentionDays * 86400)
         var derived: [BenchmarkHourlyPair] = []
-        verified.forEach(for: key, since: cutoff) { rec in
+        verified.forEach(for: key, since: cutoff, truth: truth ?? verified.truthTimeline(for: key)) { rec in
             guard let observed = rec.o.t else { return }
             if let forecast = rec.r.values(.blend)?.t {
                 derived.append(BenchmarkHourlyPair(loc: key, issued: rec.r.issued, valid: rec.r.valid,
@@ -848,11 +885,15 @@ public actor ForecastVerifier {
     }
 
     /// Runs METAR / MET Norway / daily measurement + PR 2 training / corrections refresh.
+    /// `daily` and `blended` are the uncorrected blend, which is what is scored and learned from.
+    /// `shownDaily` is the days as they reached the screen; only their high and low are recorded, to
+    /// measure the shown value (`DailyShownScore`).
     public func runMeasurement(key: String, coordinate: Coordinate, timeZoneIdentifier: String,
                                daily: [DailyForecast], openMeteo om: OpenMeteoResponse,
                                blended: [HourlyForecast], isUS: Bool,
                                nwsObservations: [StationObservation] = [],
-                               cityElevationM: Double? = nil) async {
+                               cityElevationM: Double? = nil,
+                               shownDaily: [DailyForecast] = []) async {
         guard AccuracyMeasurement.isEnabled() else { return }
         await loadHistory()
         let nwsObservations = nwsObservations.isEmpty ? (lastNWSObs[key] ?? []) : nwsObservations
@@ -870,7 +911,8 @@ public actor ForecastVerifier {
             await benchmark.recordNWSTemps(key: key, stationID: meta[key]?.stationID, obs: nwsObservations)
         }
         let issues = ForecastSampler.dailyIssues(location: key, issued: issued, daily: daily, openMeteo: om,
-                                                 timeZone: tz, metNorway: metHours, blendedHourly: blended)
+                                                 timeZone: tz, metNorway: metHours, blendedHourly: blended,
+                                                 shownDaily: shownDaily)
         await benchmark.recordDailyIssues(issues)
 
         var pairs: [BenchmarkHourlyPair] = []
@@ -1043,6 +1085,8 @@ public actor ForecastVerifier {
         for rec in records {
             verified.appendInMemoryOnly(rec)
             heldOutPools[rec.r.loc] = nil
+            truthTimelines[rec.r.loc] = nil
+            cachedScores[rec.r.loc] = nil
             notePopPairs(rec.r.loc)
         }
     }
@@ -1060,9 +1104,14 @@ public actor ForecastVerifier {
         var errors: [CorrectionTarget: [HeldOutError]]
     }
 
-    /// One pass over `verified` for `key`: dedupe (issued, valid), lead ≥ 1 h, finite blend and observed
-    /// temperatures. Training rows are complete local days inside the retention window. Pair errors are
-    /// kept for the last 15 local days only (C2 / C3).
+    /// One pass over the pairs scoring reads for `key`: one truth station, cross-Mac copies collapsed
+    /// (`AccuracySync.collapsedForScoring`), lead ≥ 1 h, finite blend and observed temperatures. Training
+    /// rows are complete local days inside the retention window. Pair errors are kept for the last 15 local
+    /// days only (C2 / C3).
+    ///
+    /// The copies used to be dropped only when two had the same issue time to the second. Two Macs issue the
+    /// same forecast minutes apart, so about a third of a two-Mac city's pairs were counted twice, and the
+    /// 300-pair gate was reached on some 200 forecasts.
     private func heldOutPool(key: String, timeZoneIdentifier: String) -> HeldOutPoolCache {
         let tz = TimeZone(identifier: timeZoneIdentifier) ?? TimeZone(secondsFromGMT: 0)!
         var cal = Calendar(identifier: .gregorian)
@@ -1072,7 +1121,6 @@ public actor ForecastVerifier {
             return cached
         }
         heldOutPoolBuilds += 1
-        struct Dedup: Hashable { var issued: Date; var valid: Date }
         struct Pair {
             var issued: Date
             var valid: Date
@@ -1080,19 +1128,19 @@ public actor ForecastVerifier {
             var target: CorrectionTarget
             var error: Double
             var block: Int
+            var localHour: Double
         }
-        var seen = Set<Dedup>()
         var pairs: [Pair] = []
         let minLead = BiasCorrection.minLeadHoursForLearning
-        verified.forEach(for: key) { rec in
-            guard rec.r.leadHours >= minLead else { return }
-            guard let bt = rec.r.values(.blend)?.t, bt.isFinite, let ot = rec.o.t, ot.isFinite else { return }
-            guard seen.insert(Dedup(issued: rec.r.issued, valid: rec.r.valid)).inserted else { return }
+        for rec in verified.collapsedForScoring(for: key, truth: truthTimeline(key)) {
+            guard rec.r.leadHours >= minLead else { continue }
+            guard let bt = rec.r.values(.blend)?.t, bt.isFinite, let ot = rec.o.t, ot.isFinite else { continue }
             let day = cal.startOfDay(for: rec.r.valid)
             let target = CorrectionTarget(bucket: LeadBucket(leadHours: rec.r.leadHours))
             let block = BiasCorrection.localHourBlock(rec.r.valid, timeZone: tz)
             pairs.append(Pair(issued: rec.r.issued, valid: rec.r.valid, day: day, target: target,
-                              error: bt - ot, block: block))
+                              error: bt - ot, block: block,
+                              localHour: BiasCorrection.localHour(rec.r.valid, timeZone: tz)))
         }
         let earliest = now().addingTimeInterval((-Self.retentionDays + 1) * 86400)
         let recent = cal.date(byAdding: .day, value: -14, to: today) ?? today
@@ -1108,7 +1156,7 @@ public actor ForecastVerifier {
             guard let first = sorted.first else { continue }
             if first.day >= recent {
                 errors[first.target, default: []].append(contentsOf: sorted.map {
-                    HeldOutError(day: first.day, error: $0.error)
+                    HeldOutError(day: first.day, error: $0.error, localHour: $0.localHour)
                 })
             }
             guard first.day < today else { continue }
@@ -1136,9 +1184,66 @@ public actor ForecastVerifier {
 
     private func scores(_ key: String) -> AccuracyScorer.Scores {
         if let s = cachedScores[key] { return s }
-        let s = AccuracyScorer.score(verified.collapsedForScoring(for: key), now: now())
+        let s = AccuracyScorer.score(verified.collapsedForScoring(for: key, truth: truthTimeline(key)), now: now())
         cachedScores[key] = s
         return s
+    }
+
+    // MARK: One truth station per city
+
+    /// The city's truth station over time (`TruthStation`), from every pair held for it, this Mac's and the
+    /// others'. Worked out once per change of the pairs. A change of the current station is logged and kept.
+    private func truthTimeline(_ key: String) -> TruthStation.Timeline {
+        if let cached = truthTimelines[key] { return cached }
+        let timeline = verified.truthTimeline(for: key)
+        truthTimelines[key] = timeline
+        noteTruthStation(timeline, key: key)
+        return timeline
+    }
+
+    private func noteTruthStation(_ timeline: TruthStation.Timeline, key: String) {
+        guard let current = timeline.current, meta[key]?.truthStationID != current else { return }
+        let previous = meta[key]?.truthStationID
+        meta[key, default: Meta()].truthStationID = current
+        if let previous {
+            let after = timeline.switches.last { $0.to == current }?.after ?? now()
+            var changes = meta[key]?.truthStationChanges ?? []
+            changes.append(TruthStationChange(from: previous, to: current, after: after, noted: now()))
+            meta[key]?.truthStationChanges = Array(changes.suffix(Self.maxTruthStationChanges))
+            let hours = Int(TruthStation.silenceBeforeSwitch / 3600)
+            BiasCorrection.accuracyLog("truth station \(key): \(previous) -> \(current) (\(previous) silent \(hours) h or more)")
+        }
+        saveMeta()
+    }
+
+    /// The station this city's pairs are scored against now. Nil while no pair names its station.
+    func truthStationID(for key: String) async -> String? {
+        await loadHistory()
+        return truthTimeline(key).current
+    }
+
+    /// The changes of truth station this Mac has noticed for `key`, oldest first.
+    func truthStationChanges(for key: String) async -> [TruthStationChange] {
+        await loadHistory()
+        _ = truthTimeline(key)
+        return meta[key]?.truthStationChanges ?? []
+    }
+
+    /// Records whether a US city's station passes the siting rule, so the weights can respect it without
+    /// asking the benchmark store (`learnedWeights` can't wait). Only once the station's distance is known:
+    /// before that the answer would be "no" for every city on its first refresh.
+    private func noteUSSiting(_ siting: Bool, key: String) async {
+        guard AppliedTemperatureWeightStore.isUSALocationKey(key) else { return }
+        guard await benchmark.station(for: key) != nil else { return }
+        guard meta[key]?.sitingOK != siting else { return }
+        meta[key, default: Meta()].sitingOK = siting
+        cachedWeights[key] = nil
+        saveMeta()
+    }
+
+    /// Whether the US station passes the siting rule, as last recorded. Nil when not known yet.
+    func usStationSitingOK(for key: String) -> Bool? {
+        loadState(); return meta[key]?.sitingOK
     }
 
     /// Launch/verify path: seed the US benchmark station when missing, before the obs throttle.
@@ -1170,10 +1275,7 @@ public actor ForecastVerifier {
         if await benchmark.shouldSkipUSStationSeed(key: key, now: now()) { return }
         guard let forecastPoint else { return }
 
-        let cachedID = meta[key]?.stationID
-        let cachedFresh = cachedID != nil
-            && meta[key]?.stationFetched.map { now().timeIntervalSince($0) < Self.verificationStationMaxAge } == true
-        if cachedFresh, let id = cachedID {
+        if let id = freshStationID(key) {
             await seedUSBenchmarkStationIfNeeded(key: key, verifyingID: id, stationsURL: stationsURL,
                                                  near: forecastPoint, cityElevationM: cityElevationM)
             if await benchmark.station(for: key) != nil {
@@ -1186,9 +1288,13 @@ public actor ForecastVerifier {
         if seedFetched.contains(key) { return }
         seedFetched.insert(key)
         guard let data = try? await client.get(stationsURL, headers: ["Accept": "application/geo+json"]),
-              let chosen = try? NWSObservationParser.verificationStation(data, near: forecastPoint) else {
+              let picked = try? pickStation(data, key: key, near: forecastPoint) else {
             await benchmark.noteUSStationSeedFailure(key: key,
                                                      until: now().addingTimeInterval(Self.usStationSeedNegativeCache))
+            return
+        }
+        guard let chosen = picked.station else {
+            await forgetStation(key)
             return
         }
         meta[key, default: Meta()].stationID = chosen.id
@@ -1219,10 +1325,7 @@ public actor ForecastVerifier {
     private func station(for key: String, stationsURL: URL?, near forecastPoint: Coordinate?,
                          cityElevationM: Double? = nil) async -> String? {
         if let inflight = seedInFlight[key] { await inflight.value }
-        let cachedID = meta[key]?.stationID
-        let cachedFresh = cachedID != nil
-            && meta[key]?.stationFetched.map { now().timeIntervalSince($0) < Self.verificationStationMaxAge } == true
-        if cachedFresh, let id = cachedID {
+        if let id = freshStationID(key) {
             // Fix 3: even on a 7-day verification-station cache hit, seed/replace benchmark meta
             // when missing or pointing at a different station id.
             await seedUSBenchmarkStationIfNeeded(key: key, verifyingID: id, stationsURL: stationsURL,
@@ -1230,13 +1333,17 @@ public actor ForecastVerifier {
             return id
         }
         // Skip a fresh stations GET only while the 24 h US seed back-off is active.
-        if await benchmark.shouldSkipUSStationSeed(key: key, now: now()) { return meta[key]?.stationID }
-        guard let stationsURL else { return meta[key]?.stationID }
+        if await benchmark.shouldSkipUSStationSeed(key: key, now: now()) { return lastOfficialStationID(key) }
+        guard let stationsURL else { return lastOfficialStationID(key) }
         guard let data = try? await client.get(stationsURL, headers: ["Accept": "application/geo+json"]),
-              let chosen = try? NWSObservationParser.verificationStation(data, near: forecastPoint) else {
+              let picked = try? pickStation(data, key: key, near: forecastPoint) else {
             await benchmark.noteUSStationSeedFailure(key: key,
                                                      until: now().addingTimeInterval(Self.usStationSeedNegativeCache))
-            return meta[key]?.stationID
+            return lastOfficialStationID(key)
+        }
+        guard let chosen = picked.station else {
+            await forgetStation(key)
+            return nil
         }
         meta[key, default: Meta()].stationID = chosen.id
         meta[key]?.stationName = chosen.name
@@ -1247,6 +1354,52 @@ public actor ForecastVerifier {
             if let cityElevationM { await benchmark.seedCityElevation(cityElevationM, key: key) }
         }
         return chosen.id
+    }
+
+    /// The cached verification station, while it is under 7 days old. An id that no airport has (`SFOC1`)
+    /// is never fresh: it was taken when the first entry of any network stood in for a missing airport,
+    /// and the next look at the list replaces it or finds the place has no official station.
+    private func freshStationID(_ key: String) -> String? {
+        guard let id = meta[key]?.stationID, NWSObservationParser.hasICAOStyleID(id),
+              let fetched = meta[key]?.stationFetched,
+              now().timeIntervalSince(fetched) < Self.verificationStationMaxAge else { return nil }
+        return id
+    }
+
+    /// The cached station whatever its age, for when the list can't be asked. Never an id no airport has.
+    private func lastOfficialStationID(_ key: String) -> String? {
+        meta[key]?.stationID.flatMap { NWSObservationParser.hasICAOStyleID($0) ? $0 : nil }
+    }
+
+    /// A list that was read. `station` is nil when it has no official station on it.
+    private struct StationPick { var station: (id: String, name: String?)? }
+
+    /// The official station on a gridpoint list, the city's current truth station when it is one of the
+    /// candidates. Throws when the list can't be read, which is not the same as a list with no station.
+    private func pickStation(_ data: Data, key: String, near point: Coordinate?) throws -> StationPick {
+        StationPick(station: try NWSObservationParser.verificationStation(data, near: point,
+                                                                         preferring: truthTimeline(key).current))
+    }
+
+    /// The list was read and has no official station: this place has no truth. The cached station goes, so
+    /// nothing is checked against it, and the list is looked at again after a day. What was learned from a
+    /// station that stood in is let go as well: the weights go back to the shipped ones (`learnedWeights`),
+    /// and with no benchmark station the siting rule fails, so no correction is applied.
+    private func forgetStation(_ key: String) async {
+        if meta[key]?.stationID != nil {
+            BiasCorrection.accuracyLog("no official station on the list for \(key): forecasts go unchecked")
+        }
+        meta[key]?.stationID = nil
+        meta[key]?.stationName = nil
+        meta[key]?.stationFetched = nil
+        if AppliedTemperatureWeightStore.isUSALocationKey(key), meta[key]?.sitingOK != false {
+            meta[key, default: Meta()].sitingOK = false
+            cachedWeights[key] = nil
+        }
+        saveMeta()
+        await benchmark.forgetStation(key: key)
+        await benchmark.noteUSStationSeedFailure(key: key,
+                                                 until: now().addingTimeInterval(Self.usStationSeedNegativeCache))
     }
 
     /// Fix 3: for US keys, when benchmark has no station or a mismatched id, fetch stations once
@@ -1380,7 +1533,7 @@ public actor ForecastVerifier {
             popRefreshGeneration[key] = popPairGeneration[key] ?? 0
             return
         }
-        let records = verified.collapsedForScoring(for: key)
+        let records = verified.collapsedForScoring(for: key, truth: truthTimeline(key))
         let tz = timeZone(forWeightKey: key)
         let assessed = PopCalibration.assess(records: records, timeZone: tz, now: now())
         let previous = popCal.entry(for: key)
@@ -1463,7 +1616,7 @@ public actor ForecastVerifier {
         guard !popWeightsReadOnly else { return [:] }
         let day = appliedLocalDay(for: key)
         if cachedPopApplied[key] == day, let cached = cachedPopWeights[key] { return cached }
-        let records = verified.collapsedForScoring(for: key)
+        let records = verified.collapsedForScoring(for: key, truth: truthTimeline(key))
         let proposal = PopWeightLearner.proposal(records: records, now: now())
         let previous = appliedPop.locations[key]
         let limited = AdaptiveWeighting.rateLimitedWeights(
@@ -1496,6 +1649,7 @@ public actor ForecastVerifier {
     private func notePairs(_ key: String) {
         cachedScores[key] = nil
         cachedWeights[key] = nil
+        truthTimelines[key] = nil
         heldOutPools[key] = nil
         notePopPairs(key)
     }

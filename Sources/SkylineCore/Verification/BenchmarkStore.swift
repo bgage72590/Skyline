@@ -179,7 +179,7 @@ public actor BenchmarkStore {
         var seen = have
         let rows = obs.compactMap { o -> MetarObservationRecord? in
             guard let t = o.temperatureC, seen.insert(o.time).inserted else { return nil }
-            return MetarObservationRecord(loc: key, stationID: stationID ?? "NWS", time: o.time, temperatureC: t,
+            return MetarObservationRecord(loc: key, stationID: o.stationID ?? stationID ?? METARClient.unknownNWSStationID, time: o.time, temperatureC: t,
                                           windKmh: o.windKmh, wet: o.precipitating, precipMM: o.precipLastHourMM)
         }
         guard !rows.isEmpty else { return }
@@ -314,6 +314,15 @@ public actor BenchmarkStore {
         loadMetadata()
         if let until = meta[key]?.noUSStationSeedUntil, now < until { return true }
         return false
+    }
+
+    /// A US place turned out to have no official station (`ForecastVerifier.forgetStation`). The station
+    /// that stood in for one goes, so the siting rule fails and nothing is corrected against it.
+    public func forgetStation(key: String) {
+        loadMetadata()
+        guard meta[key]?.station != nil else { return }
+        meta[key]?.station = nil
+        saveMeta()
     }
 
     public func noteUSStationSeedFailure(key: String, until: Date) {
@@ -1036,7 +1045,8 @@ public actor BenchmarkStore {
             let err = pair.learningForecastC - pair.observedC
             guard err.isFinite else { continue }
             let target = CorrectionTarget(bucket: LeadBucket(leadHours: pair.valid.timeIntervalSince(pair.issued) / 3600))
-            out[target, default: []].append(HeldOutError(day: day, error: err))
+            out[target, default: []].append(HeldOutError(day: day, error: err,
+                                                         localHour: BiasCorrection.localHour(pair.valid, timeZone: tz)))
         }
         return out
     }
@@ -1150,10 +1160,30 @@ public actor BenchmarkStore {
             var entry = before
             let errors = gradingSamples(target: target, rows: rows, gradingErrors: gradingErrors)
             let shrink = BiasCorrection.fastShrink
+            // The held-out check grades what an hour is shown with, its time-of-day offset included.
+            let blockRows = target.isHourly ? training.filter {
+                $0.loc == key && $0.target == target && $0.hourBlock != nil && $0.localDay < localDay
+            } : []
             let (eval, log) = BiasCorrection.evaluateAutoOff(entry: entry, rows: rows, pairErrors: errors,
                                                             asOf: gradedAsOf, dayKey: dayKey,
-                                                            halfLifeDays: halfLife, shrinkPrior: shrink)
+                                                            halfLifeDays: halfLife, shrinkPrior: shrink,
+                                                            blockRows: blockRows)
             entry = eval
+            // No steady bias to remove where the daily-mean error swings too much from day to day.
+            // Judged on the rounded figure that is saved, so the saved entry and this refresh always agree.
+            let spread = target.isHourly
+                ? BiasCorrection.roundedHeldOutMAE(BiasCorrection.dailyErrorSpread(rows: rows)) : nil
+            entry.spreadC = spread
+            let steady = !entry.isUnsteady
+            if steady != !before.isUnsteady {
+                var line = CorrectionLogEntry(state: steady ? "on" : "off",
+                                              reason: steady ? "daily error steady again" : "daily error varies too much",
+                                              n: rows.count, date: gradedAsOf)
+                line.loc = key; line.target = target
+                file.appendLog(line)
+                BiasCorrection.accuracyLog("correction \(steady ? "steady" : "unsteady") \(key)/\(target.rawValue) spread=\(spread ?? .nan)")
+                changed = true
+            }
             if let log {
                 var l = log; l.loc = key; l.target = target
                 file.appendLog(l)
@@ -1162,7 +1192,7 @@ public actor BenchmarkStore {
             let gated = BiasCorrection.gate(rows: rows, target: target, sitingOK: sitingOK,
                                             switchOn: switchOn, measurementOn: measurementOn)
             let on = BiasCorrection.heldOutPhase(of: entry) == .on
-            let forceZero = !switchOn || !measurementOn || !sitingOK || !gated || !on
+            let forceZero = !switchOn || !measurementOn || !sitingOK || !gated || !on || !steady
             let (est, n) = BiasCorrection.estimate(rows: rows, asOf: localDay, halfLifeDays: halfLife,
                                                    shrinkPrior: shrink)
             // Applied correction = −bias (warm forecasts get a negative offset).
@@ -1186,6 +1216,7 @@ public actor BenchmarkStore {
                 || before.heldOutDays != entry.heldOutDays
                 || before.heldOutRawMAEC != entry.heldOutRawMAEC
                 || before.heldOutCorrMAEC != entry.heldOutCorrMAEC
+                || before.spreadC != entry.spreadC
                 || before.todAppliedC != tod {
                 changed = true
             }
@@ -1235,7 +1266,8 @@ public actor BenchmarkStore {
                 hourly: hourly,
                 dailyIssues: dailyIssues.filter { $0.loc == key },
                 dailyObs: dailyObs.filter { $0.loc == key },
-                station: meta[key]?.station
+                station: meta[key]?.station,
+                training: training.filter { $0.loc == key && $0.target.isDaily }
             )
             summary.pairedHourly = BenchmarkScorer.pairedHourly(hourly, loc: key)
             summaries[key] = summary

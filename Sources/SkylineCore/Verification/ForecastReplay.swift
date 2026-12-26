@@ -99,8 +99,8 @@ public enum ForecastReplay {
     public struct Options: Sendable, Equatable {
         public var scoreFrom: Date?
         public var scoreUntil: Date?
-        /// `nil` picks 12 or 40 from the trailing window. A number forces that day-prior.
-        /// The shipped default is 12, the training-search winner.
+        /// `nil` picks `BiasCorrection.fastShrink` or 40 from the trailing window. A number forces that
+        /// day-prior. The default is the one the app uses, `BiasCorrection.fastShrink`.
         public var shrinkPrior: Double?
         /// Suppress the rain-amount lift at a lead where fewer than this share of the city's past
         /// candidate hours measured rain. `0` always lifts. Below `0` never lifts. The default is the
@@ -108,18 +108,22 @@ public enum ForecastReplay {
         public var rainMinMeasuredRate: Double
         public var weightHalfLife: Double
         public var weightStep: Double
+        /// How the new policy's bias correction is switched on and off. The default is the live rule.
+        public var biasGate: BiasGate
 
         public init(scoreFrom: Date? = nil, scoreUntil: Date? = nil,
                     shrinkPrior: Double? = BiasCorrection.fastShrink,
                     rainMinMeasuredRate: Double = RainAmountAgreement.minMeasuredRate,
                     weightHalfLife: Double = AdaptiveWeighting.weightHalfLifeDays,
-                    weightStep: Double = AdaptiveWeighting.maxDailyMultiplierDelta) {
+                    weightStep: Double = AdaptiveWeighting.maxDailyMultiplierDelta,
+                    biasGate: BiasGate = .live) {
             self.scoreFrom = scoreFrom
             self.scoreUntil = scoreUntil
             self.shrinkPrior = shrinkPrior
             self.rainMinMeasuredRate = rainMinMeasuredRate
             self.weightHalfLife = weightHalfLife
             self.weightStep = weightStep
+            self.biasGate = biasGate
         }
 
         func scores(_ valid: Date) -> Bool {
@@ -127,6 +131,34 @@ public enum ForecastReplay {
             if let scoreUntil, valid >= scoreUntil { return false }
             return true
         }
+    }
+
+    /// What, besides the day and pair counts, decides whether the new policy applies a bias offset.
+    /// The old policy has none of it.
+    public struct BiasGate: Sendable, Equatable {
+        /// The held-out on/off rule of the live refresh (`BiasCorrection.heldOutGain` / `heldOutOn`):
+        /// an offset applies only while it would have cut the error on the last graded days. Worked out
+        /// once per city, lead and local day, from the pairs valid before that day, as the live one is.
+        public var heldOut: Bool
+        /// Grade that rule on the offset an hour is shown with, its time-of-day part included. False grades
+        /// the lead offset alone, which is what the live rule did before the two were brought together.
+        public var heldOutGradesTimeOfDay: Bool
+        /// Leave the correction off where the day-to-day spread of the daily-mean error is above this
+        /// (`BiasCorrection.dailyErrorSpread`). Nil never does.
+        public var maxDailyErrorSpreadC: Double?
+
+        public init(heldOut: Bool, heldOutGradesTimeOfDay: Bool, maxDailyErrorSpreadC: Double?) {
+            self.heldOut = heldOut
+            self.heldOutGradesTimeOfDay = heldOutGradesTimeOfDay
+            self.maxDailyErrorSpreadC = maxDailyErrorSpreadC
+        }
+
+        /// As the app does it.
+        public static let live = BiasGate(heldOut: true, heldOutGradesTimeOfDay: true,
+                                          maxDailyErrorSpreadC: BiasCorrection.maxDailyErrorSpreadC)
+        /// Day and pair counts only. What this replay did before it knew the two rules.
+        public static let countsOnly = BiasGate(heldOut: false, heldOutGradesTimeOfDay: false,
+                                                maxDailyErrorSpreadC: nil)
     }
 
     public static let newYorkKey = "40.7128,-74.0060"
@@ -193,7 +225,7 @@ public enum ForecastReplay {
 
     private static func tuneGrid(cutoff: Date) -> [(String, Options)] {
         var grid: [(String, Options)] = []
-        let shrinks: [(String, Double?)] = [("adapt", nil), ("s12", 12), ("s40", 40)]
+        let shrinks: [(String, Double?)] = [("adapt", nil), ("s6", 6), ("s12", 12), ("s40", 40)]
         // rainMinMeasuredRate < 0 never lifts. 0 always lifts. The gate suppresses a lead that rarely measures.
         let rains: [(String, Double)] = [("off", -1), ("gate", RainAmountAgreement.minMeasuredRate), ("lift", 0)]
         for shrink in shrinks {
@@ -290,7 +322,10 @@ private struct PolicyMemory {
     var applied: [CorrectionTarget: Double] = [:]
     var appliedDay: [CorrectionTarget: Int] = [:]
     var blockApplied: [CorrectionTarget: [Int: Double]] = [:]
-    var recent: [CorrectionTarget: [(day: Int, error: Double)]] = [:]
+    var recent: [CorrectionTarget: [(day: Int, error: Double, localHour: Double)]] = [:]
+    /// Whether the held-out rule has the target's correction on, and the local day that was worked out for.
+    var heldOutOn: [CorrectionTarget: Bool] = [:]
+    var heldOutDay: [CorrectionTarget: Int] = [:]
     var shrinkDay: [CorrectionTarget: (day: Int, prior: Double)] = [:]
     var weights = BlendWeights()
     var pop: [LeadBucket: [VerificationSource: Double]] = [:]
@@ -550,14 +585,15 @@ private final class Engine {
         let day = localDayKey(rec.r.valid, zone: book.zone)
         let target = CorrectionTarget(bucket: LeadBucket(leadHours: lead))
         let block = BiasCorrection.localHourBlock(rec.r.valid, timeZone: book.zone)
+        let hour = BiasCorrection.localHour(rec.r.valid, timeZone: book.zone)
         if let raw = pendingOld[index] {
             var memory = book.memory["old"] ?? PolicyMemory()
-            addBias(&memory, target: target, day: day, block: block, error: raw - observed)
+            addBias(&memory, target: target, day: day, block: block, localHour: hour, error: raw - observed)
             book.memory["old"] = memory
         }
         if let raw = pendingNew[index] {
             var memory = book.memory["new"] ?? PolicyMemory()
-            addBias(&memory, target: target, day: day, block: block, error: raw - observed)
+            addBias(&memory, target: target, day: day, block: block, localHour: hour, error: raw - observed)
             book.memory["new"] = memory
         }
         book.dirty = true
@@ -698,18 +734,20 @@ private final class Engine {
                                     issued: rec.r.issued, issuedDay: issuedDay)
             let (estimate, _) = BiasCorrection.estimate(rows: rows, asOf: rec.r.issued,
                                                        halfLifeDays: policy.biasHalfLife, shrinkPrior: shrink)
-            let targetC = gated ? -estimate : 0
+            let active = gated && allowed(policy, memory: &memory, target: target, rows: rows,
+                                          issuedDay: issuedDay, shrink: shrink)
+            let targetC = active ? -estimate : 0
             let same = memory.appliedDay[target] == issuedDay
             let recent = recentBias(memory.lead[target] ?? [:], issuedDay: issuedDay)
             let minPairs = target.isHourly ? BiasCorrection.signGuardMinPairs : BiasCorrection.signGuardMinDaily
             let applied = BiasCorrection.rateLimited(
                 previous: memory.applied[target] ?? 0, targetC: targetC,
-                sameLocalDay: same && gated, forceZero: !gated,
+                sameLocalDay: same && active, forceZero: !active,
                 recentBiasC: policy.signGuard ? recent.bias : nil,
                 recentPairs: policy.signGuard ? recent.pairs : 0,
                 guardMinPairs: minPairs)
             memory.applied[target] = applied
-            if policy.tod, gated, target.isHourly {
+            if policy.tod, active, target.isHourly {
                 tod[target] = blockOffsets(policy: policy, memory: &memory, target: target,
                                            lead: applied, issued: rec.r.issued, issuedDay: issuedDay,
                                            sameDay: same, shrink: shrink)
@@ -719,6 +757,40 @@ private final class Engine {
         book.memory[policy.name] = memory
         return BiasCorrection.displayedHourlyOffset(leadHours: rec.r.leadHours, valid: rec.r.valid,
                                                     timeZone: book.zone, offsets: memory.applied, tod: tod)
+    }
+
+    /// The new policy's held-out and spread rules (`ForecastReplay.BiasGate`), each worked out once per
+    /// local day from the days before it, as the live refresh does. The old policy applies whenever the
+    /// day and pair counts are met.
+    func allowed(_ policy: ReplayPolicy, memory: inout PolicyMemory, target: CorrectionTarget,
+                 rows: [TrainingRow], issuedDay: Int, shrink: Double) -> Bool {
+        guard policy.name == "new", target.isHourly else { return true }
+        let gate = options.biasGate
+        guard gate.heldOut || gate.maxDailyErrorSpreadC != nil else { return true }
+        let today = Date(timeIntervalSince1970: Double(issuedDay))
+        let earlier = rows.filter { $0.localDay < today }
+        if let limit = gate.maxDailyErrorSpreadC, let spread = BiasCorrection.dailyErrorSpread(rows: earlier),
+           spread > limit {
+            return false
+        }
+        guard gate.heldOut else { return true }
+        if memory.heldOutDay[target] == issuedDay { return memory.heldOutOn[target] ?? false }
+        let errors = (memory.recent[target] ?? []).map {
+            HeldOutError(day: Date(timeIntervalSince1970: Double($0.day)), error: $0.error, localHour: $0.localHour)
+        }
+        var blockRows: [TrainingRow] = []
+        if gate.heldOutGradesTimeOfDay, policy.tod {
+            for (block, cells) in memory.block[target] ?? [:] {
+                blockRows += trainingRows(cells, target: target, block: block, loc: "replay")
+            }
+        }
+        let gain = BiasCorrection.heldOutGain(rows: earlier, pairErrors: errors, asOfDay: today,
+                                              halfLifeDays: policy.biasHalfLife, shrinkPrior: shrink,
+                                              blockRows: blockRows)
+        let on = BiasCorrection.heldOutOn(wasOn: memory.heldOutOn[target] ?? false, days: gain.days, gainC: gain.gain)
+        memory.heldOutOn[target] = on
+        memory.heldOutDay[target] = issuedDay
+        return on
     }
 
     func blockOffsets(policy: ReplayPolicy, memory: inout PolicyMemory, target: CorrectionTarget,
@@ -764,13 +836,14 @@ private final class Engine {
         return (sum / Double(pairs), pairs)
     }
 
-    func addBias(_ memory: inout PolicyMemory, target: CorrectionTarget, day: Int, block: Int, error: Double) {
+    func addBias(_ memory: inout PolicyMemory, target: CorrectionTarget, day: Int, block: Int,
+                 localHour: Double, error: Double) {
         var lead = memory.lead[target]?[day] ?? BiasCell()
         lead.sumE += error
         lead.n += 1
         memory.lead[target, default: [:]][day] = lead
         var recent = memory.recent[target] ?? []
-        recent.append((day, error))
+        recent.append((day, error, localHour))
         if recent.count > 500 {
             let cutoff = day - 16 * 86_400
             recent.removeAll { $0.day < cutoff }
