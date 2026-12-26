@@ -123,18 +123,22 @@ struct MRMSTests {
         let decodeMs = Date().timeIntervalSince(started) * 1000
         #expect(field.spec == PrecipGridSpec.production)
         #expect(field.runCount > 100_000)
-        #expect(field.runCount <= MRMSDecoder.maxRuns)
         #expect(field.heldBytes < 20_000_000)
         var maxTenths: Int16 = -32_768
         var maxRow = 0
         var maxCol = 0
+        let width = field.spec.width
+        var cells = [Int16](repeating: Int16.min, count: width)
         for row in 0..<field.spec.height {
-            let start = Int(field.rowStart[row])
-            let end = Int(field.rowStart[row + 1])
-            for run in start..<end where field.runTenths[run] > maxTenths {
-                maxTenths = field.runTenths[run]
+            for col in 0..<width { cells[col] = Int16.min }
+            let any = cells.withUnsafeMutableBufferPointer { buffer in
+                field.copyRow(row, from: 0, through: width - 1, floor: Int16.min, into: buffer.baseAddress!)
+            }
+            guard any else { continue }
+            for col in 0..<width where cells[col] > maxTenths {
+                maxTenths = cells[col]
                 maxRow = row
-                maxCol = Int(field.runStart[run])
+                maxCol = col
             }
         }
         let dbz = Double(maxTenths) / 10
@@ -166,14 +170,18 @@ struct MRMSTests {
         Date(timeIntervalSince1970: DateComponents.utc(2026, 12, 16, hour, minute, 0))
     }
 
-    /// 4×2 grid. Row 0 is filter None, row 1 is filter Sub (bpp = 2).
-    private func synthetic() -> [UInt8] {
-        let samples: [[UInt16]] = [
-            [0, 10105, 9000, 10015],
-            [10000, 10020, 0, 10091],
-        ]
-        let filters: [UInt8] = [0, 1]
-        var previous = [UInt8](repeating: 0, count: 8)
+    /// The 4×2 grid most tests here read. Row 0 is filter None, row 1 is filter Sub (bpp = 2).
+    static let smallSamples: [[UInt16]] = [
+        [0, 10105, 9000, 10015],
+        [10000, 10020, 0, 10091],
+    ]
+
+    /// A whole file for a grid of 16-bit samples, a row after a row: sample − 9990 is tenths of a dBZ, 0 is outside
+    /// the domain. The rows take the PNG filters None, Sub and Up in turn. The grid's first cell is 40.005° N,
+    /// 74.005° W, and a cell is 0.01°.
+    func synthetic(_ samples: [[UInt16]] = MRMSTests.smallSamples) -> [UInt8] {
+        let width = samples.first?.count ?? 0
+        var previous = [UInt8](repeating: 0, count: width * 2)
         var filtered: [[UInt8]] = []
         for (row, values) in samples.enumerated() {
             var raw: [UInt8] = []
@@ -181,20 +189,21 @@ struct MRMSTests {
                 raw.append(UInt8(sample >> 8))
                 raw.append(UInt8(sample & 0xff))
             }
-            var scan = [filters[row]]
+            let filter = UInt8(row % 3)
+            var scan = [filter]
             for i in 0..<raw.count {
                 let left: UInt8 = i >= 2 ? raw[i - 2] : 0
-                let up = previous[i]
-                let value: UInt8
-                if filters[row] == 1 { value = raw[i] &- left }
-                else { value = raw[i] &- up }
-                scan.append(value)
+                switch filter {
+                case 1: scan.append(raw[i] &- left)
+                case 2: scan.append(raw[i] &- previous[i])
+                default: scan.append(raw[i])
+                }
             }
             filtered.append(scan)
             previous = raw
         }
-        let png = png(width: 4, height: 2, rows: filtered)
-        return grib(width: 4, height: 2, lat0: 40_005_000, lon0: -74_005_000 + 360_000_000, delta: 10_000, png: png)
+        let png = png(width: width, height: samples.count, rows: filtered)
+        return grib(width: width, height: samples.count, lat0: 40_005_000, lon0: -74_005_000 + 360_000_000, delta: 10_000, png: png)
     }
 
     private func png(width: Int, height: Int, rows: [[UInt8]]) -> [UInt8] {
@@ -219,15 +228,22 @@ struct MRMSTests {
         return out
     }
 
+    /// A zlib stream of stored blocks, 65,535 bytes at most in each.
     private func zlibStore(_ data: [UInt8]) -> [UInt8] {
-        var out: [UInt8] = [0x78, 0x01, 0x01]
-        let n = UInt16(data.count)
-        out.append(UInt8(n & 0xff))
-        out.append(UInt8(n >> 8))
-        let nlen = ~n
-        out.append(UInt8(nlen & 0xff))
-        out.append(UInt8(nlen >> 8))
-        out.append(contentsOf: data)
+        var out: [UInt8] = [0x78, 0x01]
+        var start = 0
+        repeat {
+            let end = min(start + 65_535, data.count)
+            out.append(end == data.count ? 0x01 : 0x00)
+            let n = UInt16(end - start)
+            out.append(UInt8(n & 0xff))
+            out.append(UInt8(n >> 8))
+            let nlen = ~n
+            out.append(UInt8(nlen & 0xff))
+            out.append(UInt8(nlen >> 8))
+            out.append(contentsOf: data[start..<end])
+            start = end
+        } while start < data.count
         let sum = adler32(data)
         out.append(UInt8((sum >> 24) & 0xff))
         out.append(UInt8((sum >> 16) & 0xff))

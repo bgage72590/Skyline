@@ -9,7 +9,8 @@ import Glibc
 ///
 /// This is not the PrecipFlag product. PrecipFlag stays category 6, 8-bit, reference −3.
 /// This product is category 10, a 16-bit PNG, reference −9990. `PrecipFlagDecoder` is not
-/// loosened to accept it. The 7000×3500 bitmap is never stored: echoes are runs of tenths of a dBZ.
+/// loosened to accept it. The 7000×3500 bitmap is never stored: only the echo that can be drawn is, each
+/// row in whichever of three packings is smallest (`MRMSField`).
 public enum MRMSCatalog {
     /// Already on `HTTPClient.KnownHosts`, so the fetch uses that client. No new host list.
     public static let host = "noaa-mrms-pds.s3.amazonaws.com"
@@ -68,23 +69,72 @@ public enum MRMSCatalog {
     }
 }
 
-/// One CONUS composite. Echo runs only; missing cells (no echo, outside the domain) are the gaps.
+/// One CONUS composite. Only echo is stored; missing cells (no echo, outside the domain, or too weak to draw) are
+/// the gaps.
+///
+/// A row is a list of segments, left to right, and is stored the smallest of three ways:
+/// - runs: a segment is one value repeated. 6 bytes a run. Smallest for a few flat patches.
+/// - narrow: a segment is a stretch of touching echo cells, one byte a cell (the value in half-dBZ steps, which is
+///   what the product sends). 4 bytes a stretch and 1 a cell.
+/// - wide: the same with two bytes a cell, for a row that holds a value off the half-dBZ step.
+///
+/// Textured rain is close to one run per cell, so runs alone cost 6 bytes a cell there. A busy volume measured
+/// 21 MB as runs and 4.3 MB packed this way; a quiet one 4.8 MB and 1.1 MB.
 public struct MRMSField: Sendable {
+    enum Packing {
+        static let runs: UInt8 = 0
+        static let wide: UInt8 = 1
+        static let narrow: UInt8 = 2
+        /// A narrow cell is its value in tenths of a dBZ divided by this.
+        static let narrowStep: Int16 = 5
+    }
+
     public let valid: Date
     public let spec: PrecipGridSpec
+    /// Stretches of one repeated value that the decoder kept, however the rows are packed.
+    public let runCount: Int
+    /// Bytes kept for the field: what its arrays have allocated, which is what the process pays for, not just what
+    /// they use. The gzip, the GRIB, and the inflated PNG are not retained.
+    public let heldBytes: Int
+    /// `rowStart[row]` is the row's first segment. `rowStart[height]` is the segment count.
     let rowStart: [UInt32]
-    let runStart: [UInt16]
-    let runEnd: [UInt16]
-    let runTenths: [Int16]
+    /// Where the row's values begin: in `wide` for runs and wide rows, in `narrow` for narrow rows.
+    let rowValue: [UInt32]
+    /// `Packing` of each row.
+    let rowPacking: [UInt8]
+    let segStart: [UInt16]
+    let segEnd: [UInt16]
+    let wide: [Int16]
+    let narrow: [UInt8]
 
-    public var runCount: Int { runTenths.count }
+    init(valid: Date, spec: PrecipGridSpec, runCount: Int, rowStart: [UInt32], rowValue: [UInt32], rowPacking: [UInt8],
+         segStart: [UInt16], segEnd: [UInt16], wide: [Int16], narrow: [UInt8]) {
+        self.valid = valid
+        self.spec = spec
+        self.runCount = runCount
+        self.rowStart = rowStart
+        self.rowValue = rowValue
+        self.rowPacking = rowPacking
+        self.segStart = segStart
+        self.segEnd = segEnd
+        self.wide = wide
+        self.narrow = narrow
+        heldBytes = rowStart.capacity * MemoryLayout<UInt32>.stride
+            + rowValue.capacity * MemoryLayout<UInt32>.stride
+            + rowPacking.capacity * MemoryLayout<UInt8>.stride
+            + segStart.capacity * MemoryLayout<UInt16>.stride
+            + segEnd.capacity * MemoryLayout<UInt16>.stride
+            + wide.capacity * MemoryLayout<Int16>.stride
+            + narrow.capacity * MemoryLayout<UInt8>.stride
+    }
 
-    /// Bytes kept for the field. The gzip, the GRIB, and the inflated PNG are not retained.
-    public var heldBytes: Int {
-        rowStart.count * MemoryLayout<UInt32>.stride
-            + runStart.count * MemoryLayout<UInt16>.stride
-            + runEnd.count * MemoryLayout<UInt16>.stride
-            + runTenths.count * MemoryLayout<Int16>.stride
+    /// Every row as runs, exactly as given: nothing is dropped and nothing is packed. The decoder doesn't build its
+    /// fields this way. It is what a field was before rows were packed, kept to check the packed one against.
+    init(valid: Date, spec: PrecipGridSpec, rowStart: [UInt32], runStart: [UInt16], runEnd: [UInt16], runTenths: [Int16]) {
+        let rows = max(rowStart.count - 1, 0)
+        self.init(valid: valid, spec: spec, runCount: runTenths.count, rowStart: rowStart,
+                  rowValue: Array(rowStart.prefix(rows)), rowPacking: [UInt8](repeating: Packing.runs, count: rows),
+                  segStart: runStart, segEnd: runEnd, wide: runTenths, narrow: [])
     }
 
     /// Nearest 0.01° cell, in dBZ. Nil outside the grid and where the product has no echo.
@@ -106,38 +156,136 @@ public struct MRMSField: Sendable {
 
     func tenths(row: Int, col: Int) -> Int16? {
         guard row >= 0, row < spec.height, col >= 0, col < spec.width else { return nil }
-        var lo = Int(rowStart[row])
+        let first = Int(rowStart[row])
+        var lo = first
         let end = Int(rowStart[row + 1])
         var hi = end
         while lo < hi {
             let mid = (lo + hi) / 2
-            if Int(runEnd[mid]) <= col { lo = mid + 1 } else { hi = mid }
+            if Int(segEnd[mid]) <= col { lo = mid + 1 } else { hi = mid }
         }
-        guard lo < end, Int(runStart[lo]) <= col else { return nil }
-        return runTenths[lo]
+        guard lo < end, Int(segStart[lo]) <= col else { return nil }
+        let packing = rowPacking[row]
+        if packing == Packing.runs { return wide[Int(rowValue[row]) + lo - first] }
+        // A stretch's cells follow those of the stretches before it. A lookup is rare (nine for a pin), so they
+        // are counted here instead of being stored for every stretch.
+        var cell = Int(rowValue[row]) + col - Int(segStart[lo])
+        for seg in first..<lo { cell += Int(segEnd[seg]) - Int(segStart[seg]) }
+        return packing == Packing.narrow ? Int16(narrow[cell]) * Packing.narrowStep : wide[cell]
+    }
+
+    /// Writes the echo of `row` between columns `c0` and `c1`, both included, into `out`, whose first cell is column
+    /// `c0`. A cell with no echo, or with less than `floor`, is left as it was. Returns whether any cell was written.
+    ///
+    /// The painter's inner loop. A packed row is a copy per stretch, which is less work than a run per cell.
+    @inline(__always)
+    func copyRow(_ row: Int, from c0: Int, through c1: Int, floor: Int16, into out: UnsafeMutablePointer<Int16>) -> Bool {
+        let first = Int(rowStart[row]), end = Int(rowStart[row + 1])
+        guard first < end else { return false }
+        let limit = c1 + 1
+        var any = false
+        let packing = rowPacking[row]
+        if packing == Packing.runs {
+            let value = Int(rowValue[row]) - first
+            for seg in first..<end {
+                let tenths = wide[value + seg]
+                guard tenths >= floor else { continue }
+                let s = max(Int(segStart[seg]), c0), e = min(Int(segEnd[seg]), limit)
+                if s < e {
+                    any = true
+                    for c in s..<e { out[c - c0] = tenths }
+                }
+            }
+            return any
+        }
+        var cell = Int(rowValue[row])
+        if packing == Packing.narrow {
+            narrow.withUnsafeBufferPointer { values in
+                for seg in first..<end {
+                    let start = Int(segStart[seg]), stop = Int(segEnd[seg])
+                    if start >= limit { break }
+                    let s = max(start, c0), e = min(stop, limit)
+                    if s < e {
+                        var i = cell + s - start
+                        for c in s..<e {
+                            let tenths = Int16(values[i]) * Packing.narrowStep
+                            if tenths >= floor { out[c - c0] = tenths; any = true }
+                            i += 1
+                        }
+                    }
+                    cell += stop - start
+                }
+            }
+            return any
+        }
+        wide.withUnsafeBufferPointer { values in
+            for seg in first..<end {
+                let start = Int(segStart[seg]), stop = Int(segEnd[seg])
+                if start >= limit { break }
+                let s = max(start, c0), e = min(stop, limit)
+                if s < e {
+                    var i = cell + s - start
+                    for c in s..<e {
+                        let tenths = values[i]
+                        if tenths >= floor { out[c - c0] = tenths; any = true }
+                        i += 1
+                    }
+                }
+                cell += stop - start
+            }
+        }
+        return any
     }
 }
 
 public enum MRMSDecoder {
-    /// A real CONUS volume is about 1.5–1.8 million echo runs. Above this, keep the IEM composite.
-    public static let maxRuns = 2_500_000
-    /// Sample 0 and anything below the N0B legend (−32 dBZ) is no echo.
-    static let missingBelowTenths = -320
+    /// What 2.5 million runs cost before rows were packed, and still the most a field may hold. A busy CONUS volume
+    /// packs to 4–5 MB. Above this the file isn't a picture of weather: keep the IEM composite.
+    public static let maxFieldBytes = 15_000_000
+    /// The weakest echo kept, in tenths of a dBZ: the painter's floor (`RadarPalette.echoFloorDBZ`), read the way
+    /// `MRMSRenderer` reads it. The painter draws nothing under it, so nothing under it is stored. Never under the
+    /// N0B legend (−32 dBZ), which was the floor while weaker echo was still kept.
+    static let floorTenths = max(Int16(-320), Int16(RadarPalette.echoFloorDBZ * 10))
     static let maxTenths = 960
 
+    /// How reading a file ended.
+    public enum Reading: Sendable {
+        case field(MRMSField)
+        /// A well-formed composite with more echo than `maxFieldBytes` holds. The file doesn't change, so reading it
+        /// again ends the same way: its frame keeps the IEM composite for good.
+        case tooBig
+        /// Not this product, cut short, or damaged.
+        case unreadable
+    }
+
     public static func decode(_ data: Data) -> MRMSField? {
+        if case .field(let field) = read(data) { return field }
+        return nil
+    }
+
+    /// `decode`, telling a file that is too big from one that can't be read.
+    public static func read(_ data: Data) -> Reading {
         let bytes = [UInt8](data)
         let grib: [UInt8]
         if bytes.count >= 2, bytes[0] == 0x1f, bytes[1] == 0x8b {
-            guard let inflated = MRMSZlib.inflate(bytes, limit: 8 << 20) else { return nil }
+            guard let inflated = MRMSZlib.inflate(bytes, limit: 8 << 20) else { return .unreadable }
             grib = inflated
         } else {
             grib = bytes
         }
-        return decodeGRIB(grib)
+        return readGRIB(grib, maxBytes: maxFieldBytes)
     }
 
-    static func decodeGRIB(_ data: [UInt8]) -> MRMSField? {
+    static func readGRIB(_ data: [UInt8], maxBytes: Int) -> Reading {
+        guard let message = message(data) else { return .unreadable }
+        let packed = MRMSPNG.decode(message.png, spec: message.spec, maxBytes: maxBytes)
+        if packed.tooBig { return .tooBig }
+        guard let rows = packed.rows else { return .unreadable }
+        return .field(rows.field(valid: message.valid, spec: message.spec))
+    }
+
+    /// The GRIB2 message taken apart, once every section has been checked.
+    private static func message(_ data: [UInt8]) -> (valid: Date, spec: PrecipGridSpec, png: [UInt8])? {
         guard data.count >= 16, data[0] == 0x47, data[1] == 0x52, data[2] == 0x49, data[3] == 0x42,
               data[6] == 209, data[7] == 2 else { return nil }
         guard readU64(data, 8) == UInt64(data.count) else { return nil }
@@ -156,17 +304,15 @@ public enum MRMSDecoder {
               let s6 = sections[6], let s7 = sections[7] else { return nil }
         guard let valid = identification(s1), let spec = grid(s3), product(s4), packing(s5, spec: spec),
               s6.count == 6, s6[s6.startIndex + 5] == 255, s7.count >= 5 else { return nil }
-        let png = Array(s7.dropFirst(5))
-        guard let runs = MRMSPNG.decode(png, spec: spec, maxRuns: maxRuns) else { return nil }
-        return MRMSField(valid: valid, spec: spec, rowStart: runs.rowStart, runStart: runs.runStart,
-                         runEnd: runs.runEnd, runTenths: runs.runTenths)
+        return (valid, spec, Array(s7.dropFirst(5)))
     }
 
-    /// Tenths of a dBZ from a 16-bit sample. `nil` is no echo (not stored).
+    /// Tenths of a dBZ from a 16-bit sample. `nil` is not stored: outside the domain (sample 0), no echo, or echo
+    /// under `floorTenths`, which reads as no echo everywhere a field is read.
     static func tenths(sample: UInt16) -> Int16? {
         if sample == 0 { return nil }
         let value = Int(sample) - 9990
-        guard value >= missingBelowTenths, value <= maxTenths else { return nil }
+        guard value >= Int(floorTenths), value <= maxTenths else { return nil }
         return Int16(value)
     }
 
@@ -222,23 +368,47 @@ public enum MRMSDecoder {
 
 /// 16-bit grayscale PNG. Bytes per pixel is 2: a "Sub" filter looks two bytes back, not one.
 enum MRMSPNG {
-    struct Runs {
+    /// The rows of one image, packed. The arrays grew as rows came in, so they hold room that was never used.
+    struct Rows {
+        var runCount: Int
         var rowStart: [UInt32]
-        var runStart: [UInt16]
-        var runEnd: [UInt16]
-        var runTenths: [Int16]
+        var rowValue: [UInt32]
+        var rowPacking: [UInt8]
+        var segStart: [UInt16]
+        var segEnd: [UInt16]
+        var wide: [Int16]
+        var narrow: [UInt8]
+
+        /// The field, with each array copied to its own size. An array that grew by appending can have allocated
+        /// twice what it uses, and a field is kept for as long as its loop is.
+        func field(valid: Date, spec: PrecipGridSpec) -> MRMSField {
+            MRMSField(valid: valid, spec: spec, runCount: runCount, rowStart: exactSized(rowStart),
+                      rowValue: exactSized(rowValue), rowPacking: exactSized(rowPacking), segStart: exactSized(segStart),
+                      segEnd: exactSized(segEnd), wide: exactSized(wide), narrow: exactSized(narrow))
+        }
     }
 
-    static func decode(_ png: [UInt8], spec: PrecipGridSpec, maxRuns: Int) -> Runs? {
-        guard let idat = chunks(png, spec: spec) else { return nil }
+    /// The same elements in an array with no spare room.
+    static func exactSized<Element>(_ array: [Element]) -> [Element] {
+        guard array.capacity > array.count else { return array }
+        return [Element](unsafeUninitializedCapacity: array.count) { buffer, count in
+            _ = buffer.initialize(from: array)
+            count = array.count
+        }
+    }
+
+    /// The image's rows. `tooBig`: there are none because they came to more than `maxBytes`, and reading stopped there.
+    static func decode(_ png: [UInt8], spec: PrecipGridSpec, maxBytes: Int) -> (rows: Rows?, tooBig: Bool) {
+        guard let idat = chunks(png, spec: spec) else { return (nil, false) }
         let rowBytes = 1 + spec.width * 2
         let expected = spec.height * rowBytes
-        var pump = RowPump(spec: spec, maxRuns: maxRuns)
+        var pump = RowPump(spec: spec, maxBytes: maxBytes)
         let ok = MRMSZlib.inflate(idat, limit: expected) { chunk in
             pump.feed(chunk)
         }
-        guard ok, pump.finish(expectedBytes: expected) else { return nil }
-        return pump.runs
+        if pump.builder.isTooBig { return (nil, true) }
+        guard ok, pump.finish(expectedBytes: expected) else { return (nil, false) }
+        return (pump.builder.result, false)
     }
 
     /// IHDR must be 16-bit grayscale, and the dimensions must match section 3. IDAT CRC is checked.
@@ -281,15 +451,15 @@ enum MRMSPNG {
         var current: [UInt8]
         var rows = 0
         var consumed = 0
-        var builder: RunBuilder
+        var builder: RowBuilder
         var failed = false
 
-        init(spec: PrecipGridSpec, maxRuns: Int) {
+        init(spec: PrecipGridSpec, maxBytes: Int) {
             self.spec = spec
             rowBytes = 1 + spec.width * 2
             previous = [UInt8](repeating: 0, count: spec.width * 2)
             current = [UInt8](repeating: 0, count: spec.width * 2)
-            builder = RunBuilder(width: spec.width, height: spec.height, cap: maxRuns)
+            builder = RowBuilder(width: spec.width, height: spec.height, maxBytes: maxBytes)
         }
 
         mutating func feed(_ chunk: UnsafeBufferPointer<UInt8>) -> Bool {
@@ -311,10 +481,6 @@ enum MRMSPNG {
 
         mutating func finish(expectedBytes: Int) -> Bool {
             !failed && rows == spec.height && partial.isEmpty && consumed == expectedBytes && builder.finished
-        }
-
-        var runs: Runs {
-            Runs(rowStart: builder.rowStart, runStart: builder.runStart, runEnd: builder.runEnd, runTenths: builder.runTenths)
         }
 
         private mutating func commit() -> Bool {
@@ -346,29 +512,53 @@ enum MRMSPNG {
         }
     }
 
-    private struct RunBuilder {
+    /// Packs the image a row at a time. `add` takes a row's samples, finds its runs, and stores the row whichever
+    /// way is smallest.
+    struct RowBuilder {
         let width: Int
         let height: Int
-        let cap: Int
-        var rowStart: [UInt32]
-        var runStart: [UInt16] = []
-        var runEnd: [UInt16] = []
-        var runTenths: [Int16] = []
-        var rows = 0
-        var failed = false
+        /// The most the packed rows may come to. A row past it fails the image.
+        let maxBytes: Int
+        private(set) var bytes = 0
+        private var runCount = 0
+        private var rowStart: [UInt32]
+        private var rowValue: [UInt32] = []
+        private var rowPacking: [UInt8] = []
+        private var segStart: [UInt16] = []
+        private var segEnd: [UInt16] = []
+        private var wide: [Int16] = []
+        private var narrow: [UInt8] = []
+        /// The runs of the row in hand. A row has at most `width` of them, so these stop growing.
+        private var starts: [UInt16] = []
+        private var ends: [UInt16] = []
+        private var values: [Int16] = []
+        private var rows = 0
+        private var failed = false
+        /// The rows came to more than `maxBytes`. The image is well formed as far as it was read.
+        private(set) var isTooBig = false
 
-        init(width: Int, height: Int, cap: Int) {
+        init(width: Int, height: Int, maxBytes: Int) {
             self.width = width
             self.height = height
-            self.cap = cap
+            self.maxBytes = maxBytes
             rowStart = [0]
             rowStart.reserveCapacity(height + 1)
+            rowValue.reserveCapacity(height)
+            rowPacking.reserveCapacity(height)
         }
 
         var finished: Bool { !failed && rows == height }
 
+        var result: Rows {
+            Rows(runCount: runCount, rowStart: rowStart, rowValue: rowValue, rowPacking: rowPacking,
+                 segStart: segStart, segEnd: segEnd, wide: wide, narrow: narrow)
+        }
+
         mutating func add(_ samples: [UInt16]) -> Bool {
-            guard samples.count == width, rows < height else { return false }
+            guard !failed, samples.count == width, rows < height else { return false }
+            starts.removeAll(keepingCapacity: true)
+            ends.removeAll(keepingCapacity: true)
+            values.removeAll(keepingCapacity: true)
             var open: Int16?
             var start = 0
             for col in 0..<width {
@@ -379,20 +569,67 @@ enum MRMSPNG {
                 if let open { close(start: start, end: col, tenths: open) }
                 open = value
                 start = col
-                if runTenths.count > cap { failed = true; return false }
             }
             if let open { close(start: start, end: width, tenths: open) }
-            if runTenths.count > cap { failed = true; return false }
-            rowStart.append(UInt32(runTenths.count))
+            store()
+            rowStart.append(UInt32(segStart.count))
             rows += 1
+            if bytes > maxBytes {
+                failed = true
+                isTooBig = true
+            }
             return !failed
         }
 
         private mutating func close(start: Int, end: Int, tenths: Int16) {
             guard end > start else { return }
-            runStart.append(UInt16(start))
-            runEnd.append(UInt16(end))
-            runTenths.append(tenths)
+            starts.append(UInt16(start))
+            ends.append(UInt16(end))
+            values.append(tenths)
+        }
+
+        /// Appends the row in hand, packed the smallest way. Runs win a tie: they are the least work to read.
+        private mutating func store() {
+            let runs = values.count
+            runCount += runs
+            var stretches = 0, cells = 0
+            var onStep = true
+            for i in 0..<runs {
+                if i == 0 || starts[i] != ends[i - 1] { stretches += 1 }
+                cells += Int(ends[i]) - Int(starts[i])
+                let value = values[i]
+                if value < 0 || value % MRMSField.Packing.narrowStep != 0 || value / MRMSField.Packing.narrowStep > 255 { onStep = false }
+            }
+            let asRuns = runs * 6
+            let asWide = stretches * 4 + cells * 2
+            let asNarrow = onStep ? stretches * 4 + cells : Int.max
+            if asRuns <= asWide, asRuns <= asNarrow {
+                rowPacking.append(MRMSField.Packing.runs)
+                rowValue.append(UInt32(wide.count))
+                segStart.append(contentsOf: starts)
+                segEnd.append(contentsOf: ends)
+                wide.append(contentsOf: values)
+                bytes += asRuns
+                return
+            }
+            let isNarrow = asNarrow <= asWide
+            rowPacking.append(isNarrow ? MRMSField.Packing.narrow : MRMSField.Packing.wide)
+            rowValue.append(UInt32(isNarrow ? narrow.count : wide.count))
+            for i in 0..<runs {
+                if i == 0 || starts[i] != ends[i - 1] {
+                    segStart.append(starts[i])
+                    segEnd.append(ends[i])
+                } else {
+                    segEnd[segEnd.count - 1] = ends[i]
+                }
+                let length = Int(ends[i]) - Int(starts[i])
+                if isNarrow {
+                    narrow.append(contentsOf: repeatElement(UInt8(values[i] / MRMSField.Packing.narrowStep), count: length))
+                } else {
+                    wide.append(contentsOf: repeatElement(values[i], count: length))
+                }
+            }
+            bytes += isNarrow ? asNarrow : asWide
         }
     }
 

@@ -7,6 +7,10 @@ BIN="$APP/Contents/MacOS/Skyline"
 BUNDLE_ID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Contents/Info.plist" 2>/dev/null || echo "com.briangage.Skyline")"
 SECS="${1:-20}"
 fail=0
+# Shortcuts metadata: without Contents/Resources/Metadata.appintents, Shortcuts and Spotlight don't list
+# Skyline's actions (Get Weather, Will It Rain, Show Radar).
+META="$APP/Contents/Resources/Metadata.appintents"
+if [[ -d "$META" && -n "$(ls -A "$META" 2>/dev/null)" ]]; then echo "PASS app-intents-metadata"; else echo "FAIL app-intents-metadata ($META missing or empty)"; fail=1; fi
 # Quit only this app's executable. A name match would also hit the share copy.
 quit_installed() {
   osascript -e "tell application id \"$BUNDLE_ID\" to quit" >/dev/null 2>&1 || true

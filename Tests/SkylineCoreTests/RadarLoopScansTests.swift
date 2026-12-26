@@ -112,7 +112,7 @@ struct RadarLoopScansTests {
     @Test func aNewListTakesOverTheScansInMemory() async {
         let cache = RadarScanCache()
         let files = (0..<14).map { SlowFile("OKX/\($0)", minute: $0 * 5, finished: true) }
-        cache.holdLoop(Set(files.map(\.name)))
+        cache.holdLoop(files.map(\.name))
         var old: [RadarScan?] = []
         for file in files.dropLast() { old.append(await cache.scan(file.file)) }
         // A new scan came: the same loop, one frame later.

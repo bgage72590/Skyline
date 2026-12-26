@@ -25,10 +25,16 @@ enum MRMSFrameLoader {
         var found: [Int: RadarScanFile] = [:]
         for frame in national {
             guard let volume = matched[frames[frame].time] else { continue }
-            found[frame] = RadarScanFile(name: volume.key) {
-                guard let data = await fetch(volume), data.count <= 8 << 20,
-                      let field = MRMSDecoder.decode(data) else { return nil }
-                return RadarScan(file: volume.key, grid: .field(field))
+            found[frame] = RadarScanFile.reading(volume.key) {
+                // No download: worth another try. A file that is all there and too big to hold never changes, so
+                // it is refused for good and its frame keeps the IEM tiles, instead of being decoded every minute.
+                guard let data = await fetch(volume) else { return .failed }
+                guard data.count <= 8 << 20 else { return .refused }
+                switch MRMSDecoder.read(data) {
+                case .field(let field): return .scan(RadarScan(file: volume.key, grid: .field(field)))
+                case .tooBig: return .refused
+                case .unreadable: return .failed
+                }
             }
         }
         return found

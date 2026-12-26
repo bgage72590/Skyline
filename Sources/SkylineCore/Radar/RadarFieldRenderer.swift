@@ -515,7 +515,7 @@ public enum MRMSRenderer {
         let smooth = r.smooth
         let palette = r.mapStyle
         let none = Int16.min
-        let floorTenths = Int16(RadarPalette.echoFloorDBZ * 10)
+        let floorTenths = MRMSDecoder.floorTenths
         guard c0 <= c1 else {
             return RadarImage(width: width, height: height, pixels: [UInt8](repeating: 0, count: width * height * 4),
                               mapX: r.mapX, mapY: r.mapY, mapWidth: r.mapWidth, mapHeight: r.mapHeight, hasEcho: false)
@@ -532,16 +532,11 @@ public enum MRMSRenderer {
             let windowH = r1 - r0 + 1
             var cells = [Int16](repeating: none, count: windowW * windowH)
             var anyCell = false
-            for row in r0...r1 {
-                let base = (row - r0) * windowW
-                for run in Int(field.rowStart[row])..<Int(field.rowStart[row + 1]) {
-                    let tenths = field.runTenths[run]
-                    guard tenths >= floorTenths else { continue }
-                    let s = max(Int(field.runStart[run]), c0), e = min(Int(field.runEnd[run]), c1 + 1)
-                    if s < e {
-                        anyCell = true
-                        for c in s..<e { cells[base + c - c0] = tenths }
-                    }
+            cells.withUnsafeMutableBufferPointer { window in
+                guard let first = window.baseAddress else { return }
+                for row in r0...r1 where field.copyRow(row, from: c0, through: c1, floor: floorTenths,
+                                                        into: first + (row - r0) * windowW) {
+                    anyCell = true
                 }
             }
             guard anyCell else { return false }
