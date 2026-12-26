@@ -123,8 +123,16 @@ struct MRMSFieldMemoryTests {
         for col in 0..<20 { flat[col] = 10090 }  // 10.0 dBZ
         for col in 30..<50 { flat[col] = 10195 } // 20.5 dBZ
         // No two neighbours alike. On the half-dBZ step, and one tenth off it.
-        let onStep: [UInt16] = (0..<width).map { UInt16(9990 + (($0 * 37) % 120) * 5) }
-        let offStep: [UInt16] = (0..<width).map { UInt16(9990 + (($0 * 37) % 120) * 5 + 1) }
+        var onStep: [UInt16] = []
+        for col in 0..<width {
+            let step = (col * 37) % 120
+            onStep.append(UInt16(9990 + step * 5))
+        }
+        var offStep: [UInt16] = []
+        for col in 0..<width {
+            let step = (col * 37) % 120
+            offStep.append(UInt16(9990 + step * 5 + 1))
+        }
         var pair = [UInt16](repeating: 0, count: width)
         pair[9] = 10090; pair[10] = 10090
         var single = [UInt16](repeating: 0, count: width)
@@ -157,7 +165,11 @@ struct MRMSFieldMemoryTests {
 
     @Test func aFieldPastItsLimitIsTooBigAndADamagedOneIsUnreadable() throws {
         let width = 64
-        let busy: [UInt16] = (0..<width).map { UInt16(9990 + (($0 * 37) % 120) * 5) } // 68 bytes a row
+        var busy: [UInt16] = [] // 68 bytes a row
+        for col in 0..<width {
+            let step = (col * 37) % 120
+            busy.append(UInt16(9990 + step * 5))
+        }
         var builder = MRMSPNG.RowBuilder(width: width, height: 4, maxBytes: 100)
         let firstAdd = builder.add(busy)
         #expect(firstAdd)
