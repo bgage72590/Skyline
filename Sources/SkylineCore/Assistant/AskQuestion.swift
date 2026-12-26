@@ -72,6 +72,10 @@ struct AskQuestion: Sendable {
     /// Days after today for each day the question names, in order: "Friday or Saturday".
     private(set) var days: [Int]
     private(set) var voice: ForecastVoice
+    /// The weather system the conversation is about, for "where is it heading?".
+    var stormContext: String? = nil
+    var followsStorm = false
+    var inheritedStormQuestion: String? = nil
 
     init(_ question: String, _ snapshot: ForecastGroundingSnapshot) {
         original = question
@@ -317,6 +321,24 @@ struct AskQuestion: Sendable {
 
     /// "What about Thursday?" keeps the last question's topic. "And the wind?" keeps its time.
     func following(_ last: AskQuestion?) -> AskQuestion {
+        var result = followingPrevious(last)
+        guard let last else { return result }
+        if let own = ForecastReplies.namedStorm(in: original) {
+            result.stormContext = own
+        } else if let previous = last.stormContext ?? ForecastReplies.namedStorm(in: last.original),
+                  ForecastReplies.refersBackToStorm(original) {
+            result.stormContext = previous
+            result.followsStorm = true
+            if topicWords.isEmpty, period != nil,
+               has(#"^ (?:(?:ok|okay|so|and|or|then|but) )*(?:what|how) about\b|^ (?:and|or|then)\b"#),
+               ForecastReplies(last).unavailableStormDetail() != nil {
+                result.inheritedStormQuestion = last.inheritedStormQuestion ?? last.original
+            }
+        }
+        return result
+    }
+
+    private func followingPrevious(_ last: AskQuestion?) -> AskQuestion {
         guard let last else { return self }
         if isPressing(last) {
             var out = last

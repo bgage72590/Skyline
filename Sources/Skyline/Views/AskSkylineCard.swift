@@ -175,7 +175,9 @@ struct AskSkylineCard: View {
     }
 
     private func ask(_ text: String) {
-        model.submit(question: text, report: report, units: units, accuracy: store.accuracy[report.location.id])
+        model.submit(question: text, report: report, units: units, accuracy: store.accuracy[report.location.id],
+                     others: AskSkylineModel.otherCities(store, besides: report.location),
+                     verifier: store.service.verifier)
         isFieldFocused = true
     }
 }
@@ -217,17 +219,46 @@ final class AskSkylineModel {
         thread.clear()
     }
 
-    func submit(question: String, report: WeatherReport, units: DisplayUnits, accuracy: AccuracyReport?) {
+    /// The other saved cities and the forecasts the app already holds for them, for a question across cities.
+    /// Nothing is fetched. A city with no forecast yet is left out.
+    static func otherCities(_ store: WeatherStore, besides here: WeatherLocation) -> [ForecastGroundingSnapshot.City] {
+        store.allLocations.compactMap { city in
+            guard city.id != here.id, city.name.caseInsensitiveCompare(here.name) != .orderedSame,
+                  let report = store.reports[city.id] else { return nil }
+            return ForecastGroundingSnapshot.City(name: city.name, report: report)
+        }
+    }
+
+    /// What this city's station measured over the last two days, from what is already on this Mac: the readings
+    /// behind the "now" temperature and the ones saved for checking forecasts. No request is made.
+    private static func observed(at location: WeatherLocation, verifier: ForecastVerifier?, now: Date) async -> ObservedWeather? {
+        let key = VerificationKey.key(for: location)
+        let since = now.addingTimeInterval(-ObservedWeather.lookBack)
+        let official = await OfficialObservationFeed.shared.snapshot(key)
+        let stored = await verifier?.storedObservations(key, since: since) ?? []
+        let station = await verifier?.officialStationIfKnown(for: key, cityElevationM: nil)
+        return ObservedWeather.merged(official: official, stored: stored, station: station, since: since)
+    }
+
+    func submit(question: String, report: WeatherReport, units: DisplayUnits, accuracy: AccuracyReport?,
+                others: [ForecastGroundingSnapshot.City] = [], verifier: ForecastVerifier? = nil) {
         let placeID = report.location.id
         let earlier = thread.placeID == placeID ? thread.earlier : []
         guard let exchangeID = thread.ask(question, about: placeID) else { return }
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
         draft = ""
         task?.cancel()
-        let snapshot = ForecastGroundingSnapshot(report: report, units: units, now: Date(), accuracy: accuracy)
+        let now = Date()
+        let location = report.location
         let preference = ForecastAssistantPreferenceStore.read(.standard)
         let providers = AskSkylineAvailabilityReader.providers()
         task = Task { @MainActor in
+            var snapshot = ForecastGroundingSnapshot(report: report, units: units, now: now, accuracy: accuracy, others: others)
+            // The saved readings are read only for a question that could be about the weather so far.
+            if ObservedWeather.mayBeAsked(trimmed) || earlier.last.map(ObservedWeather.mayBeAsked) == true {
+                snapshot.observed = await Self.observed(at: location, verifier: verifier, now: now)
+                guard !Task.isCancelled else { return }
+            }
             let outcome = await ForecastAssistantSession.ask(
                 question: trimmed,
                 earlier: earlier,

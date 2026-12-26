@@ -207,7 +207,7 @@ public enum RefreshPlanner {
 
     /// The alerts-only pass. A full refresh comes every "Refresh every" minutes, 10 to 60, and a warning issued just
     /// after one used to wait for the next. This pass asks NWS for the warnings alone, one small request per city
-    /// that notifies. The forecast, air quality and radar are not asked for.
+    /// that notifies or is on screen (`displayDue`). The forecast, air quality and radar are not asked for.
     public enum AlertPoll {
         /// Seconds between passes.
         public static let interval: TimeInterval = 3 * 60
@@ -244,6 +244,54 @@ public enum RefreshPlanner {
                 let last = [checkedAt(report), lastAsked[city.id]].compactMap { $0 }.max()
                 return last.map { now.timeIntervalSince($0) >= recent } ?? true
             }
+        }
+
+        // MARK: What is on screen (audit item 3)
+
+        /// Seconds between checks of a saved city that is neither notifying, in the menu bar, nor on screen, while
+        /// the main window is showing. Every third pass, so a sidebar badge is at most about ten minutes behind.
+        public static let slowRecent: TimeInterval = 8.5 * 60
+        /// The most slow-paced cities one pass asks about. Sixteen saved cities take three passes, not one burst.
+        public static let slowBatch = 6
+
+        /// The cities a pass asks about, whether or not macOS lets Skyline notify.
+        ///
+        /// `due` asks for the cities that send notifications, and for none when "Weather warnings" is off or
+        /// macOS has refused. But the widget, the dropdown and the page show warnings too, and they used to wait
+        /// for the next full refresh: 10 to 60 minutes, or up to two hours with the window closed and the
+        /// notification switches off. So the menu-bar city and the city being looked at are always asked about
+        /// at the pass's own pace, and the rest of the list every third pass while the window is showing.
+        ///
+        /// This only decides what is fetched. Whether a notification is posted is still `isOn` and the city's own
+        /// setting, checked where it is posted.
+        /// - Parameters:
+        ///   - menuBarID: the city the menu bar and the widget show.
+        ///   - viewedID: the city open in the main window. Nil when the window isn't showing.
+        ///   - windowVisible: whether the main window, with its sidebar badges, is showing.
+        /// - Returns: the fast-paced cities in list order, then the slow-paced ones, longest unasked first.
+        public static func displayDue(now: Date, cities: [WeatherLocation], notifyIDs: Set<String>,
+                                      prefs: NotificationPrefs, authorized: Bool,
+                                      menuBarID: String?, viewedID: String?, windowVisible: Bool,
+                                      reports: [String: WeatherReport], lastAsked: [String: Date] = [:],
+                                      loading: Set<String> = []) -> [WeatherLocation] {
+            let notifying = isOn(prefs: prefs, authorized: authorized) ? notifyIDs : []
+            var seen = Set<String>()
+            var fast: [WeatherLocation] = []
+            var slow: [(city: WeatherLocation, last: Date?)] = []
+            for city in cities {
+                guard city.isLikelyInNWSCoverage, !loading.contains(city.id), let report = reports[city.id],
+                      seen.insert(city.id).inserted else { continue }
+                let last = [checkedAt(report), lastAsked[city.id]].compactMap { $0 }.max()
+                let age = last.map { now.timeIntervalSince($0) }
+                if notifying.contains(city.id) || city.id == menuBarID || (viewedID != nil && city.id == viewedID) {
+                    if age.map({ $0 >= recent }) ?? true { fast.append(city) }
+                } else if windowVisible, age.map({ $0 >= slowRecent }) ?? true {
+                    slow.append((city, last))
+                }
+            }
+            // Never asked sorts first. Equal times keep list order (the sort is stable).
+            let rest = slow.sorted { ($0.last ?? .distantPast) < ($1.last ?? .distantPast) }.prefix(slowBatch).map(\.city)
+            return fast + rest
         }
 
         /// The report with the warnings a pass fetched in place of its own. The forecast and the time it was made

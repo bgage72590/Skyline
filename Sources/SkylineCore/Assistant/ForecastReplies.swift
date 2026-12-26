@@ -16,6 +16,9 @@ struct ForecastReplies {
         var isChecked = false
         /// The hours a yes is about, when it's not the whole time asked about: "7 to 9 AM looks good".
         var window: AskPeriod?
+        /// Not about this city's forecast: what its station already measured, or another saved city. Nothing from this
+        /// forecast (the wind, where the rain forecast ends) is added to it.
+        var isFinal = false
     }
 
     enum Verdict {
@@ -40,10 +43,16 @@ struct ForecastReplies {
     /// Nil when nothing here covers the question.
     func answer() -> Reply? {
         if let reply = danger() { return reply }
+        // Keep urgent and safety advice first; otherwise say plainly what a point forecast cannot tell.
+        if let reply = unavailableStormDetail(), safety() == nil { return reply }
         if let reply = settledByWords(), safety() == nil { return reply }
         guard !v.report.hourly.isEmpty, !v.report.daily.isEmpty else { return nil }
         if let converted = inOtherUnits() { return converted }
         guard var reply = safety() ?? explain() ?? (isDefinition ? nil : askedParts() ?? topic()), !reply.text.isEmpty else { return nil }
+        if reply.isFinal {
+            if q.isChoice { reply.yes = nil }
+            return checked(reply)
+        }
         if let covered = pastTheRain(reply) { return covered }
         // "Between now and New Year's" can run past what the forecast covers.
         if q.reading.isDeadline, let day = q.reading.dayOffset, let last = v.lastDay, day > v.offset(last), !reply.text.contains(horizon) {
@@ -82,6 +91,10 @@ struct ForecastReplies {
 
     /// The first rule that covers the question.
     private func topic() -> Reply? {
+        // What the forecast for this city can't say and Skyline knows anyway: another saved city's forecast, and what
+        // this city's station has already measured. Both are nil without that data, and the danger check and the
+        // safety rules have already run.
+        if let known = acrossCities() ?? observed() { return known }
         // "Who won the game last night?" isn't about the game's weather.
         if q.reading.isHistory { return limits() }
         let topics: [() -> Reply?] = [accuracy, limits, alerts, twoTimes, hourly, afterRain, beforeHeat, sunStrength, dryAir, grossness, sweating, airQuality, moon, household, countedDays, shoes, travel, activity, clothing, rankedDay, compare,

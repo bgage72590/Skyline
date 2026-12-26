@@ -399,7 +399,8 @@ final class WeatherStore {
         guard let report = menuBarReport else { return nil }
         return MenuBarLabel.Spec(symbol: report.current.condition.symbolName(isDay: report.current.isDay),
                                  text: units.temperatureString(report.current.temperature, withUnit: true),
-                                 dimmed: isStale(report))
+                                 dimmed: isStale(report),
+                                 warning: MenuBarSpokenLabel.showsWarningMark(report: report))
     }
 
     /// Re-renders `menuBarImage` when its spec changes. Observation's onChange fires once (before the
@@ -416,10 +417,12 @@ final class WeatherStore {
         publishWidget()
     }
 
-    /// Widget snapshot for the menu-bar city (T22). Cheap when nothing changed.
+    /// Widget snapshot for the menu-bar city (T22), and one per city for a widget given a city of its own.
+    /// Cheap when nothing changed.
     func publishWidget() {
         guard let location = menuBarLocation, let report = reports[location.id] else { return }
         widgetPublisher.publish(report, name: location.isCurrentLocation ? "My Location" : location.name, units: units)
+        widgetPublisher.publishCities(allLocations, reports: reports, menuBarID: location.id, units: units)
         if widgetError != widgetPublisher.lastError { widgetError = widgetPublisher.lastError }
     }
 
@@ -728,7 +731,7 @@ final class WeatherStore {
             var r = report
             r.alerts = report.activeAlerts(at: now)
             reports[id] = r
-            if id == menuBarLocation?.id { publishWidget() }
+            if id == menuBarLocation?.id || WidgetPublisher.offersCityWidget { publishWidget() }
         }
     }
 
@@ -1653,12 +1656,13 @@ extension WeatherStore {
         }
     }
 
-    /// Lightweight alerts-only polling pass between full refreshes (`RefreshPlanner.AlertPoll`):
-    /// one NWS alerts request per notifying city every 3 minutes while "Weather warnings" is on.
+    /// Lightweight alerts-only polling pass between full refreshes (`RefreshPlanner.AlertPoll`): one NWS alerts
+    /// request every 3 minutes for the menu-bar city, the city on screen and each notifying city, and every third
+    /// pass for the rest of the list while the window shows. It runs whatever macOS says about notifications,
+    /// because the widget, the dropdown and the page show warnings too. Posting is gated where it happens.
     func startAlertPoll() {
         alertPollTask?.cancel()
         alertPollTask = nil
-        guard RefreshPlanner.AlertPoll.isOn(prefs: notificationPrefs, authorized: notifier.authorized == true) else { return }
         alertPollTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(RefreshPlanner.AlertPoll.interval), tolerance: .seconds(15))
@@ -1671,9 +1675,11 @@ extension WeatherStore {
     func pollAlerts() async {
         let now = Date()
         let notifyIDs = Set(allLocations.filter(notifies).map(\.id))
-        let due = RefreshPlanner.AlertPoll.due(
+        let due = RefreshPlanner.AlertPoll.displayDue(
             now: now, cities: allLocations, notifyIDs: notifyIDs,
             prefs: notificationPrefs, authorized: notifier.authorized == true,
+            menuBarID: menuBarLocation?.id, viewedID: isMainWindowVisible ? selectedLocation?.id : nil,
+            windowVisible: isMainWindowVisible,
             reports: reports, lastAsked: alertLastAsked, loading: loadingIDs
         )
         guard !due.isEmpty else { return }
@@ -1685,6 +1691,10 @@ extension WeatherStore {
             let merged = RefreshPlanner.AlertPoll.merged(current, alerts: result.alerts, check: result.check, now: Date())
             if merged != current {
                 reports[city.id] = merged
+                // What a full load does after storing a report: the widget shows the warning now, and the
+                // housekeeping wake-up is set for this warning's end.
+                publishWidget()
+                scheduleHousekeeping()
             }
             considerAlertPollNotifications(merged, for: city)
         }
