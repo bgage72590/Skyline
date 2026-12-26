@@ -701,7 +701,13 @@ final class AccuracyPR2Tests: XCTestCase {
             XCTAssertEqual(a.precipitation, g.precipitation)
             XCTAssertEqual(a.precipitationProbability, g.precipitationProbability)
             XCTAssertEqual(a.windSpeed, g.windSpeed)
-            XCTAssertEqual(a.humidity, g.humidity)
+            // Audit item 14: an hour the correction warmed gets the humidity for its new temperature.
+            if let gh = g.humidity, let ah = a.humidity {
+                XCTAssertGreaterThanOrEqual(ah, 0); XCTAssertLessThanOrEqual(ah, 100)
+                if a.temperature > g.temperature + 1e-9, (a.dewPoint ?? -.infinity) < a.temperature - 1e-9 {
+                    XCTAssertLessThan(ah, gh + 1e-9, "warmer air at the same dew point is less humid")
+                }
+            }
             XCTAssertEqual(a.pressure, g.pressure)
         }
         for i in deltas.indices.dropFirst() {
@@ -736,7 +742,13 @@ final class AccuracyPR2Tests: XCTestCase {
         XCTAssertEqual(report.current.apparentTemperature, gC.apparentTemperature + 1.0, accuracy: 1e-9)
         if let dp = report.current.dewPoint { XCTAssertLessThanOrEqual(dp, report.current.temperature + 1e-9) }
         XCTAssertEqual(report.current.windSpeed, gC.windSpeed)
-        XCTAssertEqual(report.current.humidity, gC.humidity)
+        // Audit item 14: the headline's humidity agrees with the headline's temperature and dew point.
+        if let h = report.current.humidity { XCTAssertGreaterThanOrEqual(h, 0); XCTAssertLessThanOrEqual(h, 100) }
+        if let gh = gC.humidity, let h = report.current.humidity,
+           report.current.temperature > gC.temperature + 1e-9,
+           (report.current.dewPoint ?? -.infinity) < report.current.temperature - 1e-9 {
+            XCTAssertLessThan(h, gh + 1e-9)
+        }
 
         // Widget + menu bar are built from the same corrected report.
         let snap = WidgetSnapshot(report: report, locationName: "New York", units: .metric, now: t0)

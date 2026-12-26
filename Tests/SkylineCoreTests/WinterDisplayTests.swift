@@ -624,7 +624,9 @@ final class WinterDisplayTests: XCTestCase {
         let menu = try String(contentsOf: root.appendingPathComponent("Sources/Skyline/Views/MenuBarViews.swift"), encoding: .utf8)
         let widget = try String(contentsOf: root.appendingPathComponent("Sources/SkylineWidget/WidgetViews.swift"), encoding: .utf8)
         let publisher = try String(contentsOf: root.appendingPathComponent("Sources/Skyline/Integration/WidgetPublisher.swift"), encoding: .utf8)
-        let service = try String(contentsOf: root.appendingPathComponent("Sources/SkylineCore/Services/WeatherService.swift"), encoding: .utf8)
+        // The order is the report assembly's, in whichever service file holds it. The task is the service's.
+        let service = try ServiceSource.file(declaring: "func buildReport(").text
+        let wholeService = try ServiceSource.weatherServiceText()
         let provider = try String(contentsOf: root.appendingPathComponent("Sources/SkylineCore/Winter/WinterGridProvider.swift"), encoding: .utf8)
         let start = try XCTUnwrap(menu.range(of: "struct MenuBarLabel"))
         let end = try XCTUnwrap(menu.range(of: "struct MenuBarContentView"))
@@ -644,7 +646,7 @@ final class WinterDisplayTests: XCTestCase {
                           service.range(of: "applyQA")?.lowerBound ?? service.startIndex)
         XCTAssertLessThan(service.range(of: "ForecastSampler.records")?.lowerBound ?? service.endIndex,
                           service.range(of: "applyQA")?.lowerBound ?? service.startIndex)
-        XCTAssertTrue(service.contains("winterDisplayTask"))
+        XCTAssertTrue(wholeService.contains("winterDisplayTask"))
         XCTAssertTrue(provider.contains("observationTimeout"))
         XCTAssertTrue(provider.contains("inFlight"))
         XCTAssertEqual(WinterConstants.overlayMaxAge, 10800)

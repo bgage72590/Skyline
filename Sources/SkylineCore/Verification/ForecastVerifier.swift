@@ -77,6 +77,21 @@ public actor ForecastVerifier {
         /// Nil until the station's distance is known; the weights then learn as they did before the rule.
         /// False as well once the place is found to have no official station (`forgetStation`).
         var sitingOK: Bool?
+        /// The station the display anchor last used for this city, with its siting verdict, so the first
+        /// forecast after a launch can be anchored before the history is read (`officialStationIfKnown`).
+        var anchor: AnchorStation?
+        /// The truth station this Mac last looked for on its station list (`freshStationID`): one look per
+        /// change of the city's truth station.
+        var truthRepick: String?
+    }
+
+    /// What `officialStationIfKnown` last answered for a city, kept with the small state.
+    struct AnchorStation: Codable, Hashable, Sendable {
+        var id: String
+        var name: String?
+        /// True for a METAR station abroad, false for an NWS station.
+        var metar: Bool
+        var sitingOK: Bool
     }
 
     /// One change of a city's truth station, as this Mac noticed it.
@@ -173,8 +188,25 @@ public actor ForecastVerifier {
     private var popPairGeneration: [String: Int] = [:]
     private var popRefreshGeneration: [String: Int] = [:]
 
+    /// The learned wind scale (`wind-correction.json`). Display only, not synced.
+    private var windFile = WindCorrectionFile()
+    /// City-local day of the last wind refresh, and the pair generation it consumed.
+    private var cachedWindDay: [String: String] = [:]
+    private var windRefreshGeneration: [String: Int] = [:]
+
     /// Winter scorecard. Not forwarded through this actor, so a latched store cannot stall weights (A5).
     public nonisolated let winter: WinterCollector
+
+    /// What a reset clears outside this actor (`onReset`).
+    private nonisolated let resetHooks = AccuracyResetHooks()
+
+    /// Registers something else a reset has to clear: the display-only stores the weather service owns (the
+    /// station readings, the anchor's learned decay, the shadow logs). It runs on "Reset Accuracy Data" here
+    /// and when a reset arrives from another Mac, so both clear the same things.
+    /// - Parameter id: one hook per id. Registering the same id again replaces it.
+    public nonisolated func onReset(id: String, _ hook: @escaping @Sendable () async -> Void) {
+        resetHooks.set(id, hook)
+    }
 
     public init(directory: URL = ForecastVerifier.defaultDirectory(), client: HTTPClient = URLSessionHTTPClient(),
                 config: AdaptiveWeighting.Config = AdaptiveWeighting.Config(),
@@ -336,6 +368,33 @@ public actor ForecastVerifier {
     /// True once the history is in memory.
     public var isLoaded: Bool { historyLoaded }
 
+    /// Waits until the history is in memory.
+    /// - Returns: true when it was not there yet, so forecasts built meanwhile went without it.
+    @discardableResult
+    public func waitForHistory() async -> Bool {
+        if historyLoaded { return false }
+        await loadHistory()
+        return true
+    }
+
+    /// The station the display anchor last used for `key`, from the small state alone. Nil until that has
+    /// been read (`prepare`), and for a city that never had one.
+    func savedAnchorStation(for key: String) -> OfficialStation? {
+        guard stateLoaded, let saved = meta[key]?.anchor, !saved.id.isEmpty else { return nil }
+        return OfficialStation(id: saved.id, name: saved.name, feed: saved.metar ? .metarReport : .nwsStation,
+                               sitingOK: saved.sitingOK)
+    }
+
+    /// Keeps what `officialStationIfKnown` answered, for the next launch. Written only when it changes.
+    func noteAnchorStation(_ station: OfficialStation?, key: String) {
+        let saved = station.map {
+            AnchorStation(id: $0.id, name: $0.name, metar: $0.feed == .metarReport, sitingOK: $0.sitingOK)
+        }
+        guard meta[key]?.anchor != saved else { return }
+        meta[key, default: Meta()].anchor = saved
+        saveMeta()
+    }
+
     /// US keys use the NWS obs station already on this verifier. Others use the benchmark pick.
     /// A verifier that has not loaded returns nil and reads no files (A4).
     public func winterStationIfLoaded(for key: String) async -> WinterStationRef? {
@@ -371,7 +430,30 @@ public actor ForecastVerifier {
     /// too. Learning starts over (neutral weights until 3 days are collected again).
     /// Accuracy PR 2 (B15): also clears benchmark/, corrections, training, metar-verified, and caches.
     public func reset() async {
-        pending = PendingHistory(); verified = VerifiedHistory(); meta = [:]; cachedScores = [:]; cachedWeights = [:]
+        pending = PendingHistory(); verified = VerifiedHistory(); meta = [:]
+        clearLearned()
+        // A read still under way finds the history marked as loaded, and what it read is dropped.
+        stateLoaded = true
+        historyLoaded = true
+        historyReading = nil
+        for name in ["pending.jsonl", "verified.jsonl", "meta.json", "verified-shards"] {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+        }
+        await clearOutsideStores()
+        await winter.reset()
+        // The reset travels to the other Macs through accuracy.json as the next generation (H3).
+        accuracyReset = AccuracyReset(generation: (accuracyReset?.generation ?? 0) + 1, at: now())
+        resetNeedsPush = true
+        unsyncedPairs = 0
+        saveResetAt()
+    }
+
+    /// Everything worked out from the checked pairs, in memory and in this actor's own small files: scores,
+    /// weights, bias offsets, METAR inputs, rain and wind learning, the RRFS backfill. The one list for
+    /// `reset()` and for a reset that arrives from another Mac (`absorb`), so the two clear the same things.
+    /// The pairs themselves, the saved forecasts and `meta` are the caller's: a synced reset keeps the newer ones.
+    private func clearLearned() {
+        cachedScores = [:]; cachedWeights = [:]
         truthTimelines = [:]
         cachedWeightsMerged = [:]; cachedAppliedDay = [:]
         appliedTemperature = AppliedTemperatureWeightStore()
@@ -380,21 +462,20 @@ public actor ForecastVerifier {
         metarWeightInputs = VerifiedHistory(); metarWeightEligible = []
         heldOutPools = [:]
         lastNWSObs = [:]
+        // The benchmark store's station goes with the rest of it, so a city may seed one again.
+        seedAttempted = []; seedFetched = []
         clearPopLearning()
-        // A read still under way finds the history marked as loaded, and what it read is dropped.
-        stateLoaded = true
-        historyLoaded = true
-        historyReading = nil
-        for name in ["pending.jsonl", "verified.jsonl", "meta.json", "verified-shards", AppliedTemperatureWeightStore.fileName] {
+        clearWindLearning()
+        for name in [AppliedTemperatureWeightStore.fileName, RRFSBackfillStore.fileName] {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
         }
+    }
+
+    /// The rest of a reset, in the stores that aren't this actor's: the benchmark store (corrections,
+    /// training, METAR pairs) and whatever registered with `onReset`.
+    private func clearOutsideStores() async {
         await benchmark.reset()
-        await winter.reset()
-        // The reset travels to the other Macs through accuracy.json as the next generation (H3).
-        accuracyReset = AccuracyReset(generation: (accuracyReset?.generation ?? 0) + 1, at: now())
-        resetNeedsPush = true
-        unsyncedPairs = 0
-        saveResetAt()
+        for hook in resetHooks.all() { await hook() }
     }
 
     // MARK: Sharing between Macs (builds 31-32)
@@ -472,10 +553,10 @@ public actor ForecastVerifier {
         }
         verified.evictResident()
         if resetWon {
-            cachedScores = [:]; cachedWeights = [:]
-            truthTimelines = [:]
-            heldOutPools = [:]
-            clearPopLearning()
+            clearLearned()
+            // What the display anchor saved goes too. The station itself stays: the forecasts still waiting
+            // are checked against it.
+            for key in meta.keys { meta[key]?.anchor = nil }
             winter.store.generation.bump()
             let files = winter.store
             Task.detached { await files.discardFiles() }
@@ -489,6 +570,8 @@ public actor ForecastVerifier {
             if meta[key]?.firstIssued.map({ earliest < $0 }) ?? true { meta[key, default: Meta()].firstIssued = earliest }
         }
         if changed { saveMeta() }
+        // Last, because it waits on other stores: everything above is done in one turn of this actor.
+        if resetWon { await clearOutsideStores() }
         return changed
     }
 
@@ -1363,6 +1446,13 @@ public actor ForecastVerifier {
         guard let id = meta[key]?.stationID, NWSObservationParser.hasICAOStyleID(id),
               let fetched = meta[key]?.stationFetched,
               now().timeIntervalSince(fetched) < Self.verificationStationMaxAge else { return nil }
+        // The city's pairs are scored against another station: another Mac chose first, or chose the lower
+        // id (`TruthStation`). This Mac then looks at its list again without waiting out the 7 days, and
+        // takes that station when it is one it could pick (`pickStation`), so both Macs check, and anchor
+        // "now", against the same one. One look per such station: when the list doesn't have it, this
+        // Mac's own stays.
+        if historyLoaded, let truth = truthTimeline(key).current, truth != TruthStation.normalized(id),
+           meta[key]?.truthRepick != truth { return nil }
         return id
     }
 
@@ -1377,8 +1467,12 @@ public actor ForecastVerifier {
     /// The official station on a gridpoint list, the city's current truth station when it is one of the
     /// candidates. Throws when the list can't be read, which is not the same as a list with no station.
     private func pickStation(_ data: Data, key: String, near point: Coordinate?) throws -> StationPick {
-        StationPick(station: try NWSObservationParser.verificationStation(data, near: point,
-                                                                         preferring: truthTimeline(key).current))
+        let truth = truthTimeline(key).current
+        let pick = StationPick(station: try NWSObservationParser.verificationStation(data, near: point,
+                                                                                    preferring: truth))
+        // The list was read with this truth station in mind (`freshStationID`).
+        if let truth, meta[key]?.truthRepick != truth { meta[key, default: Meta()].truthRepick = truth }
+        return pick
     }
 
     /// The list was read and has no official station: this place has no truth. The cached station goes, so
@@ -1686,6 +1780,87 @@ public actor ForecastVerifier {
         }
     }
 
+    // MARK: Wind learning (display only)
+
+    /// The wind factors to show for `key`. Nil while the scale is collecting or paused, switched off, or the
+    /// city's station doesn't pass the siting rule. From the small state, so it never waits for the history.
+    public func windCorrectionIfLoaded(_ key: String) -> WindCorrection.Factors? {
+        guard stateLoaded, WindCorrection.isEnabled(), AccuracyMeasurement.isEnabled() else { return nil }
+        guard meta[key]?.sitingOK == true, let entry = windFile.entries[key], entry.phase == .on,
+              !entry.factors.isIdentity else { return nil }
+        return entry.factors
+    }
+
+    /// True when a wind refresh would do new work: not yet refreshed today, or new pairs since the last one.
+    public func windCorrectionNeedsRefresh(_ key: String) -> Bool {
+        guard historyLoaded, WindCorrection.isEnabled() else { return false }
+        if cachedWindDay[key] != appliedLocalDay(for: key) { return true }
+        return windRefreshGeneration[key] != (popPairGeneration[key] ?? 0)
+    }
+
+    /// Fits the wind factors from the checked pairs, grades them on held-out days, and moves the applied ones
+    /// at most one step today. Once the history is in memory this doesn't suspend, so two overlapping calls
+    /// take one step.
+    public func refreshWindCorrection(_ key: String, timeZoneIdentifier: String? = nil) async {
+        await loadHistory()
+        if let timeZoneIdentifier { statusTimeZoneIdentifier[key] = timeZoneIdentifier }
+        guard WindCorrection.isEnabled() else { return }
+        let day = appliedLocalDay(for: key)
+        cachedWindDay[key] = day
+        windRefreshGeneration[key] = popPairGeneration[key] ?? 0
+        let previous = windFile.entries[key]
+        // A station that doesn't stand where the city does measures another place's wind.
+        guard meta[key]?.sitingOK == true else {
+            if previous != nil {
+                windFile.entries[key] = nil
+                windFile.save(to: directory)
+            }
+            return
+        }
+        let records = verified.collapsedForScoring(for: key, truth: truthTimeline(key))
+        let assessed = WindCorrection.assess(records: records, timeZone: timeZone(forWeightKey: key), now: now())
+        // A city with no checked wind at all gets no entry.
+        guard previous != nil || assessed.trainHours > 0 else { return }
+        let entry = WindCorrection.entry(key: key, previous: previous, assessed: assessed, day: day)
+        guard entry != previous else { return }
+        if previous?.phase != entry.phase {
+            BiasCorrection.accuracyLog("wind scale \(key): \(WindCorrection.statusLine(switchOn: true, entry: entry))")
+        }
+        windFile.entries[key] = entry
+        windFile.save(to: directory)
+    }
+
+    /// Read-only status line: collecting, on with its held-out error, or off and why.
+    public func windCorrectionStatus(_ key: String) -> String {
+        loadState()
+        return WindCorrection.statusLine(switchOn: WindCorrection.isEnabled(), entry: windFile.entries[key])
+    }
+
+    /// The saved entry, for tests.
+    func windCorrectionEntry(_ key: String) -> WindCorrection.Entry? {
+        loadState()
+        return windFile.entries[key]
+    }
+
+    /// Installs factors without fitting, for tests. Stamps today so a refresh doesn't step them.
+    func testingInstallWindCorrection(key: String, factors: WindCorrection.Factors, phase: WindCorrection.Phase,
+                                      sitingOK: Bool = true) {
+        loadState()
+        meta[key, default: Meta()].sitingOK = sitingOK
+        windFile.entries[key] = WindCorrection.Entry(loc: key, factors: factors, appliedOn: appliedLocalDay(for: key),
+                                                     phase: phase, heldOutDays: WindCorrection.heldOutMinDays,
+                                                     heldOutRawMAE: nil, heldOutCorrectedMAE: nil, trainHours: 0)
+        windFile.save(to: directory)
+    }
+
+    /// Deletes the wind file and zeroes its caches. `reset()` and a winning sync reset.
+    private func clearWindLearning() {
+        windFile = WindCorrectionFile()
+        cachedWindDay = [:]
+        windRefreshGeneration = [:]
+        try? FileManager.default.removeItem(at: directory.appendingPathComponent(WindCorrectionFile.fileName))
+    }
+
     // MARK: Files
 
     private struct SavedHistory: Sendable {
@@ -1751,6 +1926,7 @@ public actor ForecastVerifier {
         let popFile = PopCalibrationFile.load(from: directory)
         popCal = popFile.file
         popCalReadOnly = popFile.readOnly
+        windFile = WindCorrectionFile.load(from: directory)
         if let data = try? Data(contentsOf: directory.appendingPathComponent("meta.json")),
            let m = try? Self.decoder.decode([String: Meta].self, from: data) { meta = m }
         if let data = try? Data(contentsOf: directory.appendingPathComponent("sync-reset.json")) {
@@ -1819,5 +1995,24 @@ public actor ForecastVerifier {
 
     private func saveMeta() {
         if let d = try? Self.encoder.encode(meta) { try? d.write(to: directory.appendingPathComponent("meta.json"), options: .atomic) }
+    }
+}
+
+/// The stores a reset clears outside the verifier, by id (`ForecastVerifier.onReset`).
+final class AccuracyResetHooks: @unchecked Sendable {
+    private let lock = NSLock()
+    private var hooks: [String: @Sendable () async -> Void] = [:]
+
+    func set(_ id: String, _ hook: @escaping @Sendable () async -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        hooks[id] = hook
+    }
+
+    /// In id order, so a reset does the same thing every time.
+    func all() -> [@Sendable () async -> Void] {
+        lock.lock()
+        defer { lock.unlock() }
+        return hooks.sorted { $0.key < $1.key }.map(\.value)
     }
 }

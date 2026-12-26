@@ -409,6 +409,19 @@ struct HeroView: View {
                 Text("H:\(units.temperatureString(today.high, withUnit: true))  L:\(units.temperatureString(today.low, withUnit: true))")
                     .font(.title3.weight(.medium))
             }
+            // "Observed at KNYC, 12 min ago": the station reading "now" was anchored to. Hidden without one.
+            if let badge = report.officialObservation {
+                TimelineView(.periodic(from: .now, by: 30)) { context in
+                    if let caption = badge.caption(at: context.date) {
+                        Text(caption)
+                            .font(.caption)
+                            .opacity(0.75)
+                            .lineLimit(1)
+                            .padding(.top, 4)
+                            .accessibilityLabel(badge.accessibilityText(at: context.date) ?? caption)
+                    }
+                }
+            }
             if let outlook = report.severeOutlooks.min(by: { $0.day < $1.day }) {
                 SevereOutlookChip(outlook: outlook, timeZone: report.timeZone)
                     .padding(.top, 10)

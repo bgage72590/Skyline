@@ -467,49 +467,91 @@ final class AccuracyTrustTests: XCTestCase {
         XCTAssertEqual(onDisk["london"]?.pairedHourly?.n, 24)
     }
 
-    /// Trust PR pinned bias files against 5c2663e. Lock C14 drops the BiasCorrection.swift
-    /// line-diff pin. WeatherService may only gain the rain-chance apply (after the raw series
-    /// is captured, before bias correction). Any other edit of that file still fails.
-    func testT21NoBiasFilesInDiff() throws {
-        let root = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let pin = "5c2663ed177cdf665c3090b4973a1377d5507c99"
-        // actions/checkout is shallow, so the pin is absent until this fetch.
-        if (try? git(["cat-file", "-e", pin], at: root)) == nil {
-            _ = try git(["fetch", "--quiet", "--depth", "1", "origin", pin], at: root)
+    /// The bias gate (T21). It used to diff `WeatherService.swift` against a fixed commit and count the
+    /// changed lines, fetching that commit inside the test. What it protected is an order, so the order is
+    /// what is read now, from the source as it stands and with no git and no network:
+    ///
+    /// * the raw hours and days are copied before anything is calibrated or corrected, and measurement
+    ///   reads those copies;
+    /// * the rain-chance calibration comes after the copy and before the bias correction;
+    /// * the observation anchor comes after the copy, and after the bias correction's own result is
+    ///   copied for the shown-day measurement;
+    /// * the service corrects a bias in one place and nowhere else.
+    ///
+    /// The report is assembled in whichever service file declares `buildReport`, so the test finds it
+    /// instead of naming a file.
+    func testT21ReportPipelineKeepsMeasurementRaw() throws {
+        let body = try ServiceSource.memberFunction("func buildReport(")
+        XCTAssertEqual(ReportPipelineOrder.violations(in: body), [])
+
+        // One call of each step in the whole service, and it is the one in the pipeline.
+        let service = ServiceSource.code(try ServiceSource.weatherServiceText())
+        let pipeline = ServiceSource.code(body)
+        for step in [ReportPipelineOrder.popCalibration, ReportPipelineOrder.biasCorrection, "ObservationAnchor.apply("] {
+            XCTAssertEqual(ServiceSource.count(of: step, in: service), 1, step)
         }
-        let serviceDiff = try git(["diff", "-U0", pin, "--", "Sources/SkylineCore/Services/WeatherService.swift"], at: root)
-        let lines = serviceDiff.split(separator: "\n").map(String.init)
-        let added = lines.filter { $0.hasPrefix("+") && !$0.hasPrefix("+++") }
-        let removed = lines.filter { $0.hasPrefix("-") && !$0.hasPrefix("---") }
-        // Whole-file pin against 5c2663e. Winter stage 1+2 added request C; the Open-Meteo
-        // source fallback added the NWS/MET branch. Review-17 batch A adds `now:` on the blendDaily
-        // call. Batch B moves the issued-clock line above the blend and fills the headline from it.
-        // Batch C gates history.record on correctionsSettled and throttles the corrections kick.
-        // PopCalibration.apply stays. The forecast-blend learner adds the time-of-day offset,
-        // the RRFS history fetch, and RainAmountAgreement after the raw series is captured.
-        // Storm warnings got a back-off of their own, a longer-lived copy, and a record of whether they could be checked.
-        // Review section 4 added the search for a refused model name, the day's rain chance raised to its hours', and
-        // the first look's short wait for request C and the NWS grid, whose overlay is now saved.
-        // The BiasCorrection.apply call itself is unchanged, so that word stays out of the diff.
-        // The first report after launch takes its weights from the small saved files; the history is read behind it.
-        // The alerts-only poll adds alerts(for:) and a ttl parameter on fetchAlerts.
-        // The measurement call is also handed the days as shown (one more argument on its last line).
-        XCTAssertEqual(removed.count, 55, serviceDiff)
-        // Rain blending and calibration: the saved place's lower-48 answer goes to the blend (nowcast gate),
-        // the calibrated curve is applied with its lead term, the icons are decided again on the calibrated
-        // chance (hours, and the days drawn again from them), and the amount lift skips suppressed leads.
-        // Measuring the shown daily high and low: the corrected days are captured for the measurement
-        // task and passed to it. They are read there, never written back.
-        // The display anchor on the official station's reading (and today's observed high and low) comes after
-        // the raw series is captured and after the winter totals, and the nearby-station shadow log is started
-        // beside it. Measurement still takes the raw copies; the winter scorecard reads the hours as they were
-        // before the anchor.
-        XCTAssertEqual(added.count, 662, serviceDiff)
-        XCTAssertTrue(added.contains { $0.contains("PopCalibration.apply") }, serviceDiff)
-        XCTAssertFalse(serviceDiff.contains("BiasCorrection"), serviceDiff)
+        XCTAssertEqual(ServiceSource.count(of: ReportPipelineOrder.popCalibration, in: pipeline), 1)
+        XCTAssertEqual(ServiceSource.count(of: ReportPipelineOrder.biasCorrection, in: pipeline), 1)
+        // The service names the bias correction for that one call and nothing else: no second way in.
+        XCTAssertEqual(ServiceSource.count(of: "BiasCorrection", in: service), 1)
+        // The anchor itself is outside the pipeline function and only ever handed the displayed series.
+        let anchor = ServiceSource.code(try ServiceSource.memberFunction("func anchorToOfficial("))
+        XCTAssertEqual(ServiceSource.count(of: "ObservationAnchor.apply(", in: anchor), 1)
+        for scored in ["rawHourly", "rawDaily", "verifier.record", "runMeasurement", "BiasCorrection", "PopCalibration"] {
+            XCTAssertFalse(anchor.contains(scored), "the anchor reaches \(scored)")
+        }
+    }
+
+    /// The check above is only worth having if it fails when the order is broken. Each case moves or
+    /// duplicates one step in a small stand-in for the pipeline.
+    func testT21OrderCheckCatchesEachViolation() {
+        let steps: [String] = [
+            "let rawHourly = hourly",
+            "let rawDaily = daily",
+            "PopCalibration.apply(hourly: &hourly, curve: curve, issued: issuedNow)",
+            "BiasCorrection.apply(hourly: &hourly, daily: &daily, current: &current)",
+            "let unanchoredHourly = hourly",
+            "let unanchoredDaily = daily",
+            "let anchored = await anchorToOfficial(official, key: key, hourly: &hourly, daily: &daily)",
+            "let measureDaily = measureFresh ? rawDaily : []",
+            "let measureHourly = measureFresh ? rawHourly : []",
+            "let measureShown = measureFresh ? unanchoredDaily : []",
+            "ForecastSampler.records(location: key, issued: issued, openMeteo: om, nwsHourly: nws, blended: rawHourly)",
+        ]
+        func source(_ lines: [String]) -> String { lines.map { "        " + $0 }.joined(separator: "\n") }
+        func moved(_ index: Int, to target: Int) -> [String] {
+            var lines = steps
+            let line = lines.remove(at: index)
+            lines.insert(line, at: target)
+            return lines
+        }
+        XCTAssertEqual(ReportPipelineOrder.violations(in: source(steps)), [], "the stand-in is in order")
+
+        // Calibration before the raw copy: measurement would score calibrated chances.
+        XCTAssertFalse(ReportPipelineOrder.violations(in: source(moved(2, to: 0))).isEmpty)
+        // Bias correction before the calibration.
+        XCTAssertFalse(ReportPipelineOrder.violations(in: source(moved(3, to: 2))).isEmpty)
+        // Bias correction before the raw copy.
+        XCTAssertFalse(ReportPipelineOrder.violations(in: source(moved(3, to: 0))).isEmpty)
+        // The anchor before the raw copy: a station reading would reach the scores.
+        XCTAssertFalse(ReportPipelineOrder.violations(in: source(moved(6, to: 0))).isEmpty)
+        // The anchor before the bias correction's result is copied for the shown-day measurement.
+        XCTAssertFalse(ReportPipelineOrder.violations(in: source(moved(6, to: 4))).isEmpty)
+        // A second bias correction, or none.
+        XCTAssertFalse(ReportPipelineOrder.violations(in: source(steps + [steps[3]])).isEmpty)
+        XCTAssertFalse(ReportPipelineOrder.violations(in: source(steps.filter { !$0.hasPrefix("BiasCorrection") })).isEmpty)
+        // A step that is only named in a comment is not there.
+        var commented = steps
+        commented[2] = "// " + commented[2]
+        XCTAssertFalse(ReportPipelineOrder.violations(in: source(commented)).isEmpty)
+        // Measurement fed from the displayed hours, and a raw copy that can be written to.
+        var shown = steps
+        shown[10] = shown[10].replacingOccurrences(of: "blended: rawHourly", with: "blended: hourly")
+        XCTAssertFalse(ReportPipelineOrder.violations(in: source(shown)).isEmpty)
+        var writable = steps
+        writable[0] = "var rawHourly = hourly"
+        XCTAssertFalse(ReportPipelineOrder.violations(in: source(writable)).isEmpty)
+        XCTAssertFalse(ReportPipelineOrder.violations(in: source(steps + ["ObservationAnchor.apply(hourly: &rawHourly)"])).isEmpty)
     }
 
     // MARK: Helpers
@@ -579,27 +621,6 @@ final class AccuracyTrustTests: XCTestCase {
         }
         return BenchmarkScorer.pairedHourly(pairs, loc: "L")
     }
-
-    private func git(_ args: [String], at root: URL) throws -> String {
-        let proc = Process()
-        proc.currentDirectoryURL = root
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        proc.arguments = args
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        try proc.run()
-        proc.waitUntilExit()
-        let text = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        guard proc.terminationStatus == 0 else {
-            throw GitError(description: "git \(args.joined(separator: " ")) exited \(proc.terminationStatus)")
-        }
-        return text
-    }
-}
-
-private struct GitError: Error, CustomStringConvertible {
-    var description: String
 }
 
 private final class Clock: @unchecked Sendable {

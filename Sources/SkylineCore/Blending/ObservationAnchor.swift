@@ -1,13 +1,49 @@
 import Foundation
 
-/// One temperature the city's official station reported.
+/// One report from the city's official station: the temperature, and whatever else it measured with it.
+///
+/// Only the temperature is required. Every other value is nil when the station didn't report it, quality
+/// control threw it out, or it was outside what the instrument can measure (`OfficialReadingDecoder`).
+/// For display only: nothing here is read by scoring, the weights or the bias correction.
 public struct OfficialReading: Codable, Hashable, Sendable {
     public var time: Date
     public var temperatureC: Double
+    /// Sustained wind (km/h).
+    public var windKmh: Double?
+    /// Gust (km/h), never below `windKmh`. Nil when the station reported no gust.
+    public var windGustKmh: Double?
+    /// Degrees the wind comes from. Nil when calm or variable.
+    public var windDirection: Double?
+    /// Relative humidity (%).
+    public var humidity: Double?
+    public var dewPointC: Double?
+    /// Pressure reduced to sea level (hPa), the quantity the forecast's pressure is.
+    public var pressureHPa: Double?
+    /// Altimeter setting (hPa). Not the same reduction, so never shown as the pressure: two of them three
+    /// hours apart still give the tendency.
+    public var altimeterHPa: Double?
+    /// Visibility (metres). At or above `ObservedConditions.visibilityCeilingM` it means "at least this far".
+    public var visibilityM: Double?
 
-    public init(time: Date, temperatureC: Double) {
+    public init(time: Date, temperatureC: Double, windKmh: Double? = nil, windGustKmh: Double? = nil,
+                windDirection: Double? = nil, humidity: Double? = nil, dewPointC: Double? = nil,
+                pressureHPa: Double? = nil, altimeterHPa: Double? = nil, visibilityM: Double? = nil) {
         self.time = time
         self.temperatureC = temperatureC
+        self.windKmh = windKmh
+        self.windGustKmh = windGustKmh
+        self.windDirection = windDirection
+        self.humidity = humidity
+        self.dewPointC = dewPointC
+        self.pressureHPa = pressureHPa
+        self.altimeterHPa = altimeterHPa
+        self.visibilityM = visibilityM
+    }
+
+    /// Short names: a day of readings per city is saved (`OfficialObservationFeed`), and they add up.
+    enum CodingKeys: String, CodingKey {
+        case time = "t", temperatureC = "c", windKmh = "w", windGustKmh = "g", windDirection = "d"
+        case humidity = "h", dewPointC = "dp", pressureHPa = "p", altimeterHPa = "a", visibilityM = "v"
     }
 }
 
@@ -70,6 +106,40 @@ public struct OfficialObservationBadge: Codable, Hashable, Sendable {
     public func ageMinutes(at now: Date) -> Int {
         max(0, Int((now.timeIntervalSince(observedAt) / 60).rounded()))
     }
+
+    /// Past this the reading no longer says anything about "now", and the caption goes: a report that stays
+    /// on screen for hours (no network) shouldn't keep pointing at a reading from the morning.
+    public static let captionMaxAge: TimeInterval = 3 * 3600
+
+    /// "Observed at KNYC, 12 min ago", for one small line under the temperature. Nil when there is no
+    /// station id, or the reading is older than `captionMaxAge`.
+    public func caption(at now: Date) -> String? {
+        let station = observedAtStation.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let age = now.timeIntervalSince(observedAt)
+        guard !station.isEmpty, age <= Self.captionMaxAge else { return nil }
+        return "Observed at \(station), \(DataAge.relative(age))"
+    }
+
+    /// The same for VoiceOver, in whole words, with the station's name when it has one and its id spelled
+    /// out: "Temperature observed at LaGuardia Airport, station K L G A, 12 minutes ago."
+    public func accessibilityText(at now: Date) -> String? {
+        let station = observedAtStation.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let age = now.timeIntervalSince(observedAt)
+        guard !station.isEmpty, age <= Self.captionMaxAge else { return nil }
+        let spelled = station.map(String.init).joined(separator: " ")
+        let name = stationName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let place = name.isEmpty ? "station \(spelled)" : "\(name), station \(spelled)"
+        let minutes = max(0, Int(age / 60))
+        let when: String
+        switch minutes {
+        case 0: when = "just now"
+        case 1: when = "1 minute ago"
+        case 2..<60: when = "\(minutes) minutes ago"
+        case 60..<120: when = "1 hour ago"
+        default: when = "\(minutes / 60) hours ago"
+        }
+        return "Temperature observed at \(place), \(when)."
+    }
 }
 
 /// Pulls what is shown toward what the official station just measured (temperature review, T1 and T3).
@@ -81,6 +151,7 @@ public struct OfficialObservationBadge: Codable, Hashable, Sendable {
 ///   off the hours ahead with a weight that decays with lead. A forecast's error persists: against the
 ///   stations it was still 0.64 of itself three hours on and 0.40 after six.
 /// * T3: today's high is never below, and today's low never above, a temperature already measured today.
+///   Once the day's peak has passed, the high is the measured maximum.
 public enum ObservationAnchor {
     public static let defaultsKey = "SkylineObservationAnchor"
 
@@ -275,21 +346,66 @@ public enum ObservationAnchor {
         return (high, low)
     }
 
-    /// Today's row can't show a high below, or a low above, what the station has already measured today.
+    /// The readings have to run through the day so far without a hole longer than this before the observed
+    /// maximum may stand in for a forecast high: a peak that fell in a longer silence was never seen.
+    public static let maxCoverageGap: TimeInterval = 2 * 3600
+    /// Every hour still to come today has to sit this far below the observed maximum (°C), and the newest
+    /// reading too, before the day's peak counts as passed.
+    public static let peakPassedMarginC = 0.5
+
+    /// Whether today's maximum is behind us: the station has been heard from all day, it has cooled off from
+    /// its maximum, and no hour left in the day is forecast to get back there.
     ///
-    /// The high is floored. The low is only capped: the day's minimum is often still ahead (after 6 PM on
-    /// 11 to 45% of days), so a low forecast below the coldest reading so far is left alone.
+    /// - Parameter remaining: the displayed temperatures of today's hours still to come. Empty late in the
+    ///   evening, when no hour of today is left.
+    static func peakHasPassed(observedHigh: Double, today: [OfficialReading], remaining: [Double],
+                              now: Date, dayStart: Date) -> Bool {
+        guard let newest = today.last else { return false }
+        // Heard from since midnight with no long silence, and recently.
+        var previous = dayStart
+        for reading in today {
+            guard reading.time.timeIntervalSince(previous) <= maxCoverageGap else { return false }
+            previous = reading.time
+        }
+        guard now.timeIntervalSince(previous) <= maxCoverageGap else { return false }
+        guard newest.temperatureC <= observedHigh - peakPassedMarginC else { return false }
+        return remaining.allSatisfy { $0.isFinite && $0 <= observedHigh - peakPassedMarginC }
+    }
+
+    /// Today's row agrees with what the station has already measured today.
+    ///
+    /// * The low is only capped: the day's minimum is often still ahead (after 6 PM on 11 to 45% of days), so
+    ///   a low forecast below the coldest reading so far is left alone.
+    /// * The high is floored: it is never below the warmest reading so far.
+    /// * Once the day's peak has passed (`peakHasPassed`), the high is the observed maximum, also when the
+    ///   forecast high was above it. Before this an evening "High" could be one the day never reached. This
+    ///   needs `hourly`, the displayed hours: without them, and whenever the readings can't show that the
+    ///   peak is behind, the high stays a floor.
     /// - Returns: true when the row changed.
     @discardableResult
     public static func applyObservedExtremes(daily: inout [DailyForecast], readings: [OfficialReading],
-                                             now: Date, timeZone: TimeZone) -> Bool {
+                                             now: Date, timeZone: TimeZone,
+                                             hourly: [HourlyForecast]? = nil) -> Bool {
         guard let observed = observedExtremes(readings, now: now, timeZone: timeZone) else { return false }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
         guard let index = daily.firstIndex(where: { calendar.isDate($0.date, inSameDayAs: now) }) else { return false }
         let was = daily[index]
         // observed.high ≥ observed.low, so the high ends at or above the low whatever the row held.
-        daily[index].high = max(was.high, observed.high)
+        var high = max(was.high, observed.high)
+        if let hourly, was.high > observed.high {
+            let window = LocalDayAggregator.window(forDay: now, timeZone: timeZone)
+            let today = readings.filter {
+                $0.time >= window.start && $0.time < window.end && $0.time <= now.addingTimeInterval(maxFutureSkew)
+                    && isPlausible($0.temperatureC)
+            }.sorted { $0.time < $1.time }
+            let remaining = hourly.filter { $0.time > now && $0.time < window.end }.map(\.temperature)
+            if peakHasPassed(observedHigh: observed.high, today: today, remaining: remaining, now: now,
+                             dayStart: window.start) {
+                high = observed.high
+            }
+        }
+        daily[index].high = high
         daily[index].low = min(was.low, observed.low)
         let changed = daily[index].high != was.high || daily[index].low != was.low
         if changed, daily[index].condition.isPrecipitation {

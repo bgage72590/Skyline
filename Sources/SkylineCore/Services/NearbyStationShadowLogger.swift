@@ -256,6 +256,20 @@ public actor NearbyStationShadowLogger {
         trim(&attempts) { $0 }
     }
 
+    /// Forgets every round, station list and throttle, and deletes the file ("Reset Accuracy Data").
+    /// A round that is out may still write its one line afterwards.
+    public func reset() {
+        loaded = true
+        attempts = [:]
+        stationLists = [:]
+        history = [:]
+        size = nil
+        agePruned = .distantPast
+        if let directory {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(NearbyStationShadow.file))
+        }
+    }
+
     /// Keeps a throttle from growing with every place ever looked at: past `maxPlaces`, the older half goes.
     private func trim<Value>(_ places: inout [String: Value], time: (Value) -> Date) {
         guard places.count > NearbyStationShadow.maxPlaces else { return }

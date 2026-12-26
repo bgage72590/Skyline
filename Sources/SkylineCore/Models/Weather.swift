@@ -425,6 +425,12 @@ public struct WeatherReport: Codable, Hashable, Sendable {
     /// The official station reading "now" and the next hours were anchored to. Nil, and omitted, when there
     /// was none young enough, and on reports saved by older builds.
     public var officialObservation: OfficialObservationBadge? = nil
+    /// What else that station measured and "now" shows: wind, gust, humidity, dew point, pressure,
+    /// visibility, and its own 3-hour pressure change. Nil, and omitted, when no reading was young enough.
+    public var observedNow: ObservedNow? = nil
+    /// The station's temperature at today's hours that have passed, for the day chart. Display only. Nil, and
+    /// omitted, when there are none.
+    public var observedHourlyTemperatures: [HourlyValue]? = nil
 
     /// False when an empty list doesn't mean there are no warnings.
     public var knowsAlerts: Bool {
@@ -565,6 +571,7 @@ extension WeatherReport {
         case airQuality, sources, nwsOffice, dataAsOf, isOfflineFallback, forecastAsOf, fallbackCause
         case nwsGridID, earlierOutlook, severeOutlooks, modelSeries, forecastMode, winterStorm
         case nwsAsOf, metAsOf, openMeteoDegraded, sourceNotice, alertCheck, officialObservation
+        case observedNow, observedHourlyTemperatures
     }
 
     public init(from decoder: Decoder) throws {
@@ -596,6 +603,8 @@ extension WeatherReport {
         sourceNotice = try c.decodeIfPresent(String.self, forKey: .sourceNotice)
         alertCheck = (try? c.decodeIfPresent(AlertCheck.self, forKey: .alertCheck)) ?? nil
         officialObservation = (try? c.decodeIfPresent(OfficialObservationBadge.self, forKey: .officialObservation)) ?? nil
+        observedNow = (try? c.decodeIfPresent(ObservedNow.self, forKey: .observedNow)) ?? nil
+        observedHourlyTemperatures = (try? c.decodeIfPresent([HourlyValue].self, forKey: .observedHourlyTemperatures)) ?? nil
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -627,6 +636,8 @@ extension WeatherReport {
         try c.encodeIfPresent(sourceNotice, forKey: .sourceNotice)
         try c.encodeIfPresent(alertCheck, forKey: .alertCheck)
         try c.encodeIfPresent(officialObservation, forKey: .officialObservation)
+        try c.encodeIfPresent(observedNow, forKey: .observedNow)
+        try c.encodeIfPresent(observedHourlyTemperatures, forKey: .observedHourlyTemperatures)
     }
 }
 
