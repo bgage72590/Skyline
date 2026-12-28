@@ -1,3 +1,4 @@
+import AppKit
 import Observation
 import SwiftUI
 import SkylineCore
@@ -10,13 +11,14 @@ struct AskSkylineCard: View {
     @Bindable var model: AskSkylineModel
     @Environment(WeatherStore.self) private var store
     @FocusState private var isFieldFocused: Bool
+    @State private var isPressingPreset = false
 
     private var exchanges: [AskSkylineThread.Exchange] {
         model.exchanges(about: report.location.id)
     }
 
     private var showsPresets: Bool {
-        isFieldFocused && exchanges.isEmpty && !model.starterPrompts.isEmpty
+        (isFieldFocused || isPressingPreset) && exchanges.isEmpty && !model.starterPrompts.isEmpty
     }
 
     var body: some View {
@@ -31,7 +33,7 @@ struct AskSkylineCard: View {
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, isFieldFocused || !exchanges.isEmpty ? 12 : 10)
+        .padding(.vertical, isFieldFocused || isPressingPreset || !exchanges.isEmpty ? 12 : 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .glassCard()
         .animation(.easeOut(duration: 0.16), value: isFieldFocused)
@@ -94,15 +96,21 @@ struct AskSkylineCard: View {
             spacing: 8
         ) {
             ForEach(model.starterPrompts, id: \.self) { question in
-                Button(question) { ask(question) }
-                    .buttonStyle(.plain)
-                    .font(.caption)
-                    .multilineTextAlignment(.leading)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.10)))
-                    .disabled(model.isWaiting)
+                Button { ask(question) } label: {
+                    Text(question)
+                        .font(.caption)
+                        .multilineTextAlignment(.leading)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.10)))
+                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .background(PresetPressObserver(enabled: !model.isWaiting) { pressing in
+                    isPressingPreset = pressing
+                })
+                .disabled(model.isWaiting)
             }
         }
     }
@@ -179,6 +187,106 @@ struct AskSkylineCard: View {
                      others: AskSkylineModel.otherCities(store, besides: report.location),
                      verifier: store.service.verifier)
         isFieldFocused = true
+    }
+}
+
+/// Pressing a suggestion takes focus away from the text field before the mouse is released.
+/// Keep the button mounted until that press ends, without intercepting its mouse, keyboard, or accessibility events.
+private struct PresetPressObserver: NSViewRepresentable {
+    let enabled: Bool
+    let onChange: (Bool) -> Void
+
+    func makeNSView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.enabled = enabled
+        view.onChange = onChange
+        return view
+    }
+
+    func updateNSView(_ view: ProbeView, context: Context) {
+        view.enabled = enabled
+        view.onChange = onChange
+    }
+
+    static func dismantleNSView(_ view: ProbeView, coordinator: ()) {
+        view.stop()
+    }
+
+    final class ProbeView: NSView {
+        var enabled = true
+        var onChange: ((Bool) -> Void)?
+        private var monitor: Any?
+        private var observers: [NSObjectProtocol] = []
+        private var pressing = false
+        private var pressGeneration = 0
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func isAccessibilityElement() -> Bool { false }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stop()
+            guard let window else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
+                MainActor.assumeIsolated {
+                    self?.handle(event)
+                }
+                return event
+            }
+            let center = NotificationCenter.default
+            for (name, object) in [
+                (NSWindow.willCloseNotification, window as AnyObject),
+                (NSWindow.didResignKeyNotification, window as AnyObject),
+                (NSApplication.didResignActiveNotification, NSApp as AnyObject)
+            ] {
+                observers.append(center.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.finish() }
+                })
+            }
+        }
+
+        private func handle(_ event: NSEvent) {
+            switch event.type {
+            case .leftMouseDown:
+                finish()
+                guard enabled, let window, event.window === window,
+                      !isHiddenOrHasHiddenAncestor else { return }
+                let point = convert(event.locationInWindow, from: nil)
+                guard bounds.contains(point), visibleRect.contains(point),
+                      RoundedRectangle(cornerRadius: 8, style: .continuous).path(in: bounds).contains(point) else { return }
+                pressing = true
+                pressGeneration += 1
+                onChange?(true)
+            case .leftMouseUp:
+                guard pressing else { return }
+                // The monitor runs before the event reaches the button. End tracking after delivery.
+                let generation = pressGeneration
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.pressGeneration == generation else { return }
+                    self.finish()
+                }
+            default:
+                break
+            }
+        }
+
+        private func finish() {
+            guard pressing else { return }
+            pressing = false
+            onChange?(false)
+        }
+
+        func stop() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+            observers.forEach { NotificationCenter.default.removeObserver($0) }
+            observers.removeAll()
+            if pressing {
+                pressing = false
+                let callback = onChange
+                DispatchQueue.main.async { callback?(false) }
+            }
+        }
     }
 }
 
