@@ -331,6 +331,70 @@ public actor BenchmarkStore {
         saveMeta()
     }
 
+    /// A station was found for the place after all (`ForecastVerifier.adoptFallbackStation`): the list is
+    /// looked at again when the station is due, not a day after the failure.
+    public func clearUSStationSeedFailure(key: String) {
+        loadMetadata()
+        guard meta[key]?.noUSStationSeedUntil != nil else { return }
+        meta[key]?.noUSStationSeedUntil = nil
+        saveMeta()
+    }
+
+    /// The airport that can stand in for a US place whose gridpoint list has no official station on it.
+    /// Nothing is saved here: the caller seeds what it takes (`seedStation`).
+    ///
+    /// A station has to report METARs and pass the siting rule (`BiasCorrection.sitingPasses`: 25 km and
+    /// 100 m, or 15 km while the city's elevation isn't known), which keeps it inside the 50 km any truth
+    /// station is held to. `preferred` is the station the city's pairs are already scored against. It is
+    /// taken when it passes, so the truth series goes on unbroken. Otherwise the nearest one that has
+    /// reported in the last 6 hours is, and the nearest of all when none has or AWC can't say.
+    ///
+    /// No request when the station already seeded is the preferred one and passes. Otherwise one for the
+    /// stations around the point, and a second, for their METARs, only to choose between several.
+    /// Nil when nothing passes or the stations can't be asked for.
+    public func usFallbackStation(key: String, near point: Coordinate, cityElevationM: Double?,
+                                  preferring preferred: String?) async -> MetarStationPick? {
+        loadMetadata()
+        assertOffMain()
+        let cityZ = cityElevationM ?? meta[key]?.cityElevationM
+        func passes(_ distanceKm: Double, _ elevationM: Double?) -> Bool {
+            distanceKm <= METARClient.maxStationDistanceKm
+                && BiasCorrection.sitingPasses(distanceKm: distanceKm, stationElevationM: elevationM, cityElevationM: cityZ)
+        }
+        let preferred = TruthStation.normalized(preferred)
+        if let seeded = meta[key]?.station, seeded.stationID.uppercased() == preferred,
+           NWSObservationParser.hasICAOStyleID(seeded.stationID), passes(seeded.distanceKm, seeded.elevationM) {
+            return seeded
+        }
+        let box = METARClient.searchBBox(around: point)
+        guard noteRequest(),
+              let result = try? await client.fetch(Endpoints.awcStationInfo(bbox: box.0, box.1, box.2, box.3),
+                                                   headers: ["Accept": "application/json"]),
+              (200..<300).contains(result.statusCode), !result.isNoContent else { return nil }
+        let dead = activeDeadStationIDs(key: key)
+        let eligible = METARClient.rankCandidates(METARClient.decodeStations(result.data), near: point).filter {
+            !dead.contains($0.id) && passes(NexradStation.distanceKm(point, $0.coordinate), $0.elevationM)
+        }
+        guard var chosen = eligible.first else { return nil }
+        if let match = eligible.first(where: { $0.id == preferred }) {
+            chosen = match
+        } else if eligible.count > 1 {
+            let top = Array(eligible.prefix(Self.livenessCandidateCount))
+            if noteRequest(),
+               let live = try? await client.fetch(Endpoints.awcMetar(ids: top.map(\.id), hours: 6),
+                                                  headers: ["Accept": "application/json"]),
+               (200..<300).contains(live.statusCode), !live.isNoContent {
+                let reported = Set(METARClient.decodeMetars(live.data, loc: key, reference: now()).map(\.stationID))
+                chosen = top.first { reported.contains($0.id) } ?? chosen
+            }
+        }
+        let distance = NexradStation.distanceKm(point, chosen.coordinate)
+        let delta = cityZ.flatMap { city in chosen.elevationM.map { $0 - city } }
+        return MetarStationPick(stationID: chosen.id, name: chosen.name, coordinate: chosen.coordinate,
+                                elevationM: chosen.elevationM, distanceKm: distance, elevationDeltaM: delta,
+                                pickedAt: now())
+    }
+
     // MARK: Fix 4 — MET Norway pending
 
     public func metNorwayFetchedAt(for key: String) -> Date? {
