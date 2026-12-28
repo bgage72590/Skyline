@@ -9,18 +9,21 @@ public actor WinterCollector {
     private let now: @Sendable () -> Date
     private let settings: WinterSettings
     private let scorecardInterval: TimeInterval
+    private let log: @Sendable (String) -> Void
     private var networks: [String: String] = [:]
     private var obsAt: [String: Date] = [:]
 
     public init(directory: URL, client: HTTPClient, now: @escaping @Sendable () -> Date = { Date() },
                 settings: WinterSettings = WinterSettings(), caps: WinterCaps = .production,
                 scorecardInterval: TimeInterval = WinterConstants.scorecardInterval,
-                gridProvider: WinterGridProvider? = nil) {
+                gridProvider: WinterGridProvider? = nil,
+                log: @escaping @Sendable (String) -> Void = { BiasCorrection.accuracyLog($0) }) {
         self.store = WinterStore(directory: directory, now: now, caps: caps)
         self.client = client
         self.now = now
         self.settings = settings
         self.scorecardInterval = scorecardInterval
+        self.log = log
         self.gridProvider = gridProvider ?? WinterGridProvider(client: client, now: now, settings: settings)
     }
 
@@ -107,12 +110,18 @@ public actor WinterCollector {
         return WinterDisplay.kindString(grid, firstHourEnding: first, count: 48)
     }
 
+    /// What went wrong in one pass is logged in one line at its end (`failureLine`). The observed side of
+    /// the scorecard once stayed empty for weeks with nothing to show why.
     private func fillObservations(_ snapshot: WinterSnapshot, days: [String], icao: String, candidates: [String], timeZone: TimeZone, generation: Int) async {
-        guard let network = await asosNetwork(candidates) else { return }
+        var failures: [String] = []
+        defer {
+            if let line = Self.failureLine(station: icao, failures: failures) { log(line) }
+        }
+        guard let network = await asosNetwork(candidates, failures: &failures) else { return }
         for day in days {
             let when = WinterObservations.timing(day: day, timeZone: timeZone, now: now(), factory: settings.factory)
             if when == .tooSoon { continue }
-            let parsed = await dailyRow(candidates: candidates, network: network, day: day)
+            let parsed = await dailyRow(candidates: candidates, network: network, day: day, failures: &failures)
             switch parsed {
             case .row(let snow, let precip):
                 let final = snow != nil || when == .deadline
@@ -128,7 +137,14 @@ public actor WinterCollector {
             }
         }
         let metarURL = Endpoints.awcMetar(ids: [icao], hours: 36)
-        if case .success(let data) = await fetch(metarURL) {
+        switch await fetch(metarURL) {
+        case .failure(let error):
+            failures.append("METARs: \(Self.failureReason(error))")
+        case .success(let data):
+            // An empty body is a station with nothing to report. Anything else that is not a list is an error page.
+            if !data.isEmpty, !((try? JSONSerialization.jsonObject(with: data)) is [Any]) {
+                failures.append("METARs: answer not readable")
+            }
             let obs = WinterObservations.parseMetars(data)
             var hours: [String: String] = [:]
             for (end, kind) in WinterObservations.hourlyKinds(obs) {
@@ -140,26 +156,71 @@ public actor WinterCollector {
         }
     }
 
-    private func asosNetwork(_ candidates: [String]) async -> String? {
+    /// `failures` gets a note per id only when no id gave a network: an id IEM doesn't know (PHL is known,
+    /// KPHL is a 404) is not a failure while another one answers.
+    private func asosNetwork(_ candidates: [String], failures: inout [String]) async -> String? {
+        var notes: [String] = []
         for id in candidates {
             if let cached = networks[id] { return cached }
             guard let url = Endpoints.iemStation(id) else { continue }
-            guard case .success(let data) = await fetch(url), let network = WinterObservations.asosNetwork(data) else { continue }
-            networks[id] = network
-            return network
+            switch await fetch(url) {
+            case .failure(let error):
+                notes.append("IEM station \(id): \(Self.failureReason(error))")
+            case .success(let data):
+                guard let network = WinterObservations.asosNetwork(data) else {
+                    notes.append("IEM station \(id): no _ASOS network in the answer")
+                    continue
+                }
+                networks[id] = network
+                return network
+            }
         }
+        failures.append(contentsOf: notes.isEmpty ? ["IEM station: no usable id"] : notes)
         return nil
     }
 
     /// Empty `data` tries the next id (FAI, then PAFA). A row, even with null snow, stops the search.
-    private func dailyRow(candidates: [String], network: String, day: String) async -> IEMDailyFetch? {
+    private func dailyRow(candidates: [String], network: String, day: String,
+                          failures: inout [String]) async -> IEMDailyFetch? {
         for id in candidates {
             guard let url = Endpoints.iemDaily(station: id, network: network, date: day) else { continue }
-            guard case .success(let data) = await fetch(url), let parsed = WinterObservations.parseDaily(data) else { continue }
-            if case .empty = parsed { continue }
-            return parsed
+            switch await fetch(url) {
+            case .failure(let error):
+                failures.append("IEM daily \(id) \(day): \(Self.failureReason(error))")
+            case .success(let data):
+                guard let parsed = WinterObservations.parseDaily(data) else {
+                    failures.append("IEM daily \(id) \(day): answer not readable")
+                    continue
+                }
+                if case .empty = parsed { continue }
+                return parsed
+            }
         }
         return nil
+    }
+
+    /// One log line for everything that failed while collecting a station's observations, or nil when
+    /// nothing did. The first few failures are spelled out and the rest counted, so a pass over five days
+    /// and two ids stays one short line.
+    static func failureLine(station: String, failures: [String]) -> String? {
+        guard !failures.isEmpty else { return nil }
+        let shown = failures.prefix(3).joined(separator: "; ")
+        let rest = failures.count > 3 ? "; and \(failures.count - 3) more" : ""
+        return "winter observations \(station) incomplete: \(shown)\(rest)"
+    }
+
+    /// A few words for the log. No URL: the line already names the station.
+    static func failureReason(_ error: Error) -> String {
+        if let error = error as? HTTPError {
+            switch error {
+            case .status(let code, _), .throttled(let code, _, _): return "HTTP \(code)"
+            case .invalidResponse: return "no usable answer in time"
+            case .backingOff: return "host is backing off"
+            case .dailyLimit, .disallowedHost: return "request refused"
+            }
+        }
+        if let error = error as? URLError { return "network error \(error.code.rawValue)" }
+        return "request failed"
     }
 
     private func rewriteScorecardIfDue(timeZone: TimeZone, generation: Int) async {

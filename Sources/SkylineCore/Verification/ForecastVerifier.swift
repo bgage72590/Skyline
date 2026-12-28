@@ -1389,7 +1389,11 @@ public actor ForecastVerifier {
             return
         }
         guard let chosen = picked.station else {
-            await forgetStation(key)
+            if await adoptFallbackStation(key: key, near: forecastPoint, cityElevationM: cityElevationM) != nil {
+                await invalidateStatusesAfterSeed(key: key, cityElevationM: cityElevationM)
+            } else {
+                await forgetStation(key)
+            }
             return
         }
         meta[key, default: Meta()].stationID = chosen.id
@@ -1437,6 +1441,9 @@ public actor ForecastVerifier {
             return lastOfficialStationID(key)
         }
         guard let chosen = picked.station else {
+            if let id = await adoptFallbackStation(key: key, near: forecastPoint, cityElevationM: cityElevationM) {
+                return id
+            }
             await forgetStation(key)
             return nil
         }
@@ -1487,7 +1494,39 @@ public actor ForecastVerifier {
         return pick
     }
 
-    /// The list was read and has no official station: this place has no truth. The cached station goes, so
+    /// The list was read and has no official station on it, which is not always a place without one:
+    /// api.weather.gov can answer 200 with no stations at all for a gridpoint that has an airport 3 km away.
+    /// Before the place is left with no truth (`forgetStation`), a nearby airport is looked for
+    /// (`BenchmarkStore.usFallbackStation`), the city's own truth station first. An airport's METAR id is
+    /// also the id api.weather.gov serves its readings under (`observationsURL`).
+    ///
+    /// The station is written the way a station from the list is: to this verifier's state and to the
+    /// benchmark store. What `forgetStation` may have left behind earlier is undone: the day's back-off, and
+    /// the failed siting verdict, which the station that stands in has just passed.
+    /// - Returns: the station's id, or nil when none passes or none can be asked for.
+    private func adoptFallbackStation(key: String, near forecastPoint: Coordinate?,
+                                      cityElevationM: Double?) async -> String? {
+        guard let forecastPoint else { return nil }
+        let known = [truthTimeline(key).current, meta[key]?.truthStationID, meta[key]?.stationID]
+        let preferred = known.compactMap { TruthStation.normalized($0) }.first(where: NWSObservationParser.hasICAOStyleID)
+        guard let pick = await benchmark.usFallbackStation(key: key, near: forecastPoint, cityElevationM: cityElevationM,
+                                                           preferring: preferred) else { return nil }
+        await benchmark.seedStation(pick, key: key)
+        if let cityElevationM { await benchmark.seedCityElevation(cityElevationM, key: key) }
+        await benchmark.clearUSStationSeedFailure(key: key)
+        let km = String(format: "%.1f", pick.distanceKm)
+        BiasCorrection.accuracyLog("no official station on the list for \(key): checked against \(pick.stationID) nearby (\(km) km)")
+        let kept = TruthStation.normalized(meta[key]?.stationID) == pick.stationID ? meta[key]?.stationName : nil
+        meta[key, default: Meta()].stationID = pick.stationID
+        meta[key]?.stationName = kept ?? pick.name
+        meta[key]?.stationFetched = now()
+        saveMeta()
+        await noteUSSiting(await benchmark.sitingOK(for: key, cityElevationM: cityElevationM), key: key)
+        return pick.stationID
+    }
+
+    /// The list was read and has no official station, and no airport nearby can stand in
+    /// (`adoptFallbackStation`): this place has no truth. The cached station goes, so
     /// nothing is checked against it, and the list is looked at again after a day. What was learned from a
     /// station that stood in is let go as well: the weights go back to the shipped ones (`learnedWeights`),
     /// and with no benchmark station the siting rule fails, so no correction is applied.

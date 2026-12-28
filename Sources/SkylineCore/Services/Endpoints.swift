@@ -205,23 +205,33 @@ public enum Endpoints {
     }
 
     /// Station metadata used to find the `_ASOS` network. Cached by the collector per station.
+    /// The id is part of the path (`/api/1/station/PANC.json`): the older `/api/1/stations?station=` form
+    /// answers 404 for every id. An id IEM doesn't know is a 404 here as well.
     public static func iemStation(_ id: String) -> URL? {
         guard id.allSatisfy({ $0.isLetter || $0.isNumber }), !id.isEmpty else { return nil }
-        var u = URLComponents(string: "https://mesonet.agron.iastate.edu/api/1/stations")!
-        u.queryItems = [.init(name: "station", value: id)]
-        return u.url
+        return URL(string: "https://mesonet.agron.iastate.edu/api/1/station/\(id).json")
     }
 
     /// Batched METARs from aviationweather.gov. `ids` is a comma-separated ICAO list (≤ 400).
     /// Winter observations call this with `hours: 36`.
+    ///
+    /// `hours` is sent as a whole number: AWC answers 400 "Invalid value for hours" to `hours=6.0`. A
+    /// fraction is rounded up, so the window is never shorter than the one asked for.
     public static func awcMetar(ids: [String], hours: Double = 3) -> URL {
         var u = URLComponents(string: "https://aviationweather.gov/api/data/metar")!
         u.queryItems = [
             .init(name: "ids", value: ids.joined(separator: ",")),
             .init(name: "format", value: "json"),
-            .init(name: "hours", value: String(format: "%.1f", hours)),
+            .init(name: "hours", value: String(awcWholeHours(hours))),
         ]
         return u.url!
+    }
+
+    /// At least one hour, and one hour for a value that is not a number. Capped at 30 days, far past
+    /// anything AWC keeps, so the conversion can't overflow.
+    static func awcWholeHours(_ hours: Double) -> Int {
+        guard hours.isFinite, hours > 1 else { return 1 }
+        return Int(min(hours, 24 * 30).rounded(.up))
     }
 
     /// Station metadata by ICAO ids.

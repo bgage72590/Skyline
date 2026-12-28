@@ -437,7 +437,7 @@ final class WinterForecastPathTests: XCTestCase {
         let dailyBody = DailyBody(pending)
         let client = RecordingHTTPClient { url in
             let s = url.absoluteString
-            if s.contains("stations") { return Data(#"{"data":[{"network":"NY_ASOS"}]}"#.utf8) }
+            if s.contains("/api/1/station/") { return Data(#"{"data":[{"network":"NY_ASOS"}]}"#.utf8) }
             if s.contains("/daily") { return dailyBody.data }
             return Data("[]".utf8)
         }
@@ -521,7 +521,7 @@ final class WinterForecastPathTests: XCTestCase {
         let clock = TestClock(WinterDates.startOfDay("2026-01-23", timeZone: ny)!.addingTimeInterval(15 * 3600))
         let client = RecordingHTTPClient { url in
             let s = url.absoluteString
-            if s.contains("stations") { return Data(#"{"data":[{"network":"NY_ASOS"}]}"#.utf8) }
+            if s.contains("/api/1/station/") { return Data(#"{"data":[{"network":"NY_ASOS"}]}"#.utf8) }
             if s.contains("date=2026-01-19") { return Data(#"{"data":[]}"#.utf8) }
             if s.contains("date=2026-01-20") { return Data("not-json".utf8) }
             return Data(#"{"data":[{"snow":1.0,"precip":0.2}]}"#.utf8)
@@ -611,7 +611,7 @@ final class WinterForecastPathTests: XCTestCase {
         let snow = try JSONSerialization.data(withJSONObject: root["phl_20260125"]!)
         let client = RecordingHTTPClient { url in
             let s = url.absoluteString
-            if s.contains("stations") { return Data(#"{"data":[{"network":"NY_ASOS"}]}"#.utf8) }
+            if s.contains("/api/1/station/") { return Data(#"{"data":[{"network":"NY_ASOS"}]}"#.utf8) }
             if s.contains("station=PHL") { return empty }
             if s.contains("station=KPHL") { return snow }
             return Data("[]".utf8)
